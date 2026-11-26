@@ -33,6 +33,7 @@ export function moduleFunctionReferences(mod: IrModule): string[] {
 function metadataReferences(mod: IrModule, jsEntries: boolean): string[] {
   const names = [mod.entry];
   for (const entry of mod.lib?.exports ?? []) names.push(entry.fnName);
+  for (const name of mod.exportedFunctions ?? []) names.push(name);
   if (jsEntries)
     for (const fn of mod.functions) if (fn.jsEntry !== undefined) names.push(fn.jsEntry);
   for (const cls of mod.classes ?? []) {

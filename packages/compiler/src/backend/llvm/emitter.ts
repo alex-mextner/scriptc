@@ -669,6 +669,10 @@ export interface LlvmTargetOptions {
   /** Program objects carry a strong reference to the matching runtime ABI
    * marker so a manual link against an incompatible runtime fails. */
   runtimeAbiMarker?: boolean;
+  /** `--keep-exports`: emit global external-linkage symbols for `mod.exportedFunctions`. */
+  keepExports?: boolean;
+  /** Omit `@main` / runtime init glue (used with `--keep-exports` on obj/asm/llvm). */
+  omitMain?: boolean;
   /** Emit live-object audit notes in emitted new/free helpers. Only the
    * sanitized lane's SCR_RC_AUDIT runtime counts them; production plain
    * builds pass false so release/dev objects carry no empty calls.
@@ -1719,6 +1723,9 @@ export class LlEmitter {
   private readonly stackGuardTsd: "aarch64" | "x86_64" | null;
   readonly emitLibraryIdentity: boolean;
   readonly runtimeAbiMarker: boolean;
+  readonly keepExports: boolean;
+  readonly omitMain: boolean;
+  readonly exportedFunctions: ReadonlySet<string>;
   readonly detachedExit: boolean;
   readonly stdoutBuffering: boolean;
   readonly nodeIslandModuleData: Uint8Array | null;
@@ -2424,6 +2431,9 @@ export class LlEmitter {
   int32Locals = new Map<string, Int32Local>();
   /** The written values (and `++`/`--` nodes) the int32 proof covers. */
   int32LocalWrites: ReadonlySet<IrExpr> = new Set();
+  /** Bigint locals of the current function stored as unboxed `i64`
+   * (UInt64 contract, uint64-values.ts); their slots are `alloca i64`. */
+  uint64Locals = new Set<string>();
   /** Enclosing try-with-FINALLY regions, innermost last: a `return`
    * inside one runs every crossed finally (innermost first) before the
    * actual ret — the runtime ABI’s pending-return path, with the finally
@@ -2455,6 +2465,8 @@ export class LlEmitter {
   currentReturnType: IrType = VOID;
   /** The current body returns its number result as i32. */
   currentInt32Result = false;
+  /** The current body returns its bigint result as unboxed i64 (UInt64). */
+  currentUInt64Result = false;
   /** The function's i32 entry returns its scalar union result as tag and
    * payload bits (Int32Abi.union). */
   currentUnionResult = false;
@@ -2657,6 +2669,10 @@ export class LlEmitter {
         : null;
     this.emitLibraryIdentity = options.emitLibraryIdentity !== false;
     this.runtimeAbiMarker = options.runtimeAbiMarker === true;
+    this.keepExports = options.keepExports === true;
+    this.omitMain = options.omitMain === true;
+    this.exportedFunctions = new Set(mod.exportedFunctions ?? []);
+    if (this.omitMain) this.stackTraces = false;
     this.detachedExit = options.detachedExit === true;
     this.stdoutBuffering = options.stdoutBuffering === true;
     this.nodeIslandModuleData = options.nodeIslandModuleData ?? null;
@@ -5179,7 +5195,9 @@ export class LlEmitter {
           ? "ret void"
           : this.currentInt32Result
             ? "ret i32 0"
-            : this.currentUnionResult
+            : this.currentUInt64Result
+              ? "ret i64 0"
+              : this.currentUnionResult
               ? `ret ${SCALAR_UNION_DUMMY}`
               : t === "double"
                 ? `ret double ${f64Lit(0)}`
@@ -5203,7 +5221,8 @@ export class LlEmitter {
         !target &&
         this.currentCoro === null &&
         !this.currentUnwindAbi &&
-        !this.currentInt32Result
+        !this.currentInt32Result &&
+        !this.currentUInt64Result
       ) {
         const t = this.llType(this.currentReturnType);
         if (t === "double" || t === "i1") terminator = `ret ${t} ${passThrough}`;
@@ -7736,6 +7755,10 @@ export class LlEmitter {
       if (abi.params[index]) {
         lines.push(`  %a${index} = fptosi double %p${index} to i32`);
         args.push(`i32 %a${index}`);
+      } else if (abi.uint64Params?.[index]) {
+        this.declare(`declare i64 @scr_bigint_to_u64(ptr)`);
+        lines.push(`  %a${index} = call i64 @scr_bigint_to_u64(ptr %p${index})`);
+        args.push(`i64 %a${index}`);
       } else args.push(`${type} %p${index}`);
     });
     const ret = this.llType(fn.returnType);
@@ -7750,11 +7773,19 @@ export class LlEmitter {
       B.terminate(`ret ptr ${this.boxScalarUnion(pair, fn.returnType)}`);
       return `define internal ptr @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
     }
-    const call = `call ${abi.result ? "i32" : ret} ${entry}`;
+    const callRet = abi.result ? "i32" : abi.uint64Result ? "i64" : ret;
+    const call = `call ${callRet} ${entry}`;
     if (ret === "void") lines.push(`  ${call}`, "  ret void");
     else if (abi.result)
       lines.push(`  %r = ${call}`, `  %d = sitofp i32 %r to double`, `  ret double %d`);
-    else lines.push(`  %r = ${call}`, `  ret ${ret} %r`);
+    else if (abi.uint64Result) {
+      this.declare(`declare ptr @scr_bigint_from_mag64(i64, i1 zeroext)`);
+      lines.push(
+        `  %r = ${call}`,
+        `  %b = call ptr @scr_bigint_from_mag64(i64 %r, i1 zeroext false)`,
+        `  ret ptr %b`,
+      );
+    } else lines.push(`  %r = ${call}`, `  ret ${ret} %r`);
     return `define internal ${ret} @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
   }
 
@@ -8222,7 +8253,9 @@ export class LlEmitter {
     value: IrExpr | null,
   ): { scope: LlScopeEntry[]; entry: LlScopeEntry; index: number } | null {
     if (value === null || value.kind !== "varRef" || !isRefCounted(value.type)) return null;
-    if (this.currentBorrowedReturn || this.currentCoro !== null) return null;
+    if (this.currentBorrowedReturn || this.currentCoro !== null || this.currentUInt64Result)
+      return null;
+    if (this.uint64Locals.has(value.localId)) return null;
     const binding = this.binding(value.localId);
     if (binding.kind !== "local" || binding.local === undefined || binding.local.boxed) return null;
     if (!typeEquals(binding.type, value.type) || !typeEquals(this.currentReturnType, value.type))
@@ -8923,6 +8956,7 @@ export class LlEmitter {
 
   emitIntrinsicExpr(e: ExprOf<"intrinsic">): LlValue {
     if (e.name === "threads.publish") return this.emitPublish(e);
+    if (e.name === "experimental.comptimeHoleU32") return this.emitComptimeHoleU32(e);
     if (
       e.name === "region.create" ||
       e.name === "region.enter" ||
@@ -8934,6 +8968,41 @@ export class LlEmitter {
     if (e.name.startsWith("slots.")) return emitThreadSlotsIntrinsic(this, e);
     if (e.name.startsWith("par.")) return emitParallelIntrinsic(this, e);
     return emitIntrinsicExpr(this, e);
+  }
+
+  emitComptimeHoleU32(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    const rawLo = e.args[0]?.kind === "numLit" ? e.args[0].value : 0;
+    const rawHi = e.args[1]?.kind === "numLit" ? e.args[1].value : 0;
+    const tagLo = rawLo & 0xffff;
+    const tagHi = rawHi & 0xffff;
+    const triple = this.targetTriple;
+    const isArm64 =
+      /^(arm64|aarch64)/i.test(triple) ||
+      (triple === "" && !this.wasi && process.arch === "arm64");
+    if (isArm64) {
+      const hexLo = `0x${tagLo.toString(16).toUpperCase()}`;
+      const hexHi = `0x${tagHi.toString(16).toUpperCase()}`;
+      const bits = B.tmp();
+      const num = B.tmp();
+      B.line(
+        `${bits} = call i32 asm "movz \${0:w}, #${hexLo}\\0A\\09movk \${0:w}, #${hexHi}, lsl #16", "=r"()`,
+      );
+      B.line(`${num} = uitofp i32 ${bits} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        uint32: bits,
+        integer: { name: bits, type: "i32", signed: false, range: { min: 0, max: 4294967295 } },
+      };
+    }
+    const packed = (((tagHi & 0xffff) << 16) | (tagLo & 0xffff)) >>> 0;
+    return {
+      name: f64Lit(packed),
+      type: { kind: "f64" },
+      uint32: String(packed),
+      integer: { name: String(packed), type: "i32", signed: false, range: { min: packed, max: packed } },
+    };
   }
 
   /** The ScrSlots block of the ThreadSlots family `name`. */

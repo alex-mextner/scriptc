@@ -703,6 +703,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values["shape-overlay"] === false ? { shapeOverlay: false } : {}),
       ...(ffiProfilePath !== undefined ? { ffiProfilePath } : {}),
       ...(printNativeLinkInfo ? { nativeLinkInfo: true } : {}),
+      ...(values["keep-exports"] ? { keepExports: true } : {}),
       ...(tier !== undefined ? { tier } : {}),
       ...(values["emit-lowered"] === undefined
         ? {}

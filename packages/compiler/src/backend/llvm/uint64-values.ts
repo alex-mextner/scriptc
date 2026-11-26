@@ -1,0 +1,642 @@
+/* Unboxed UInt64 (@scriptc/types) support in the LLVM backend.
+ *
+ * UInt64 locals, parameters and function results hold unsigned 64-bit integers
+ * directly in LLVM `i64` registers and stack slots with zero heap allocation
+ * and zero reference counting. Operations on UInt64 values lower directly to
+ * LLVM `i64` instructions (`add`, `sub`, `mul`, `udiv`, `urem`, `and`, `or`,
+ * `xor`, `shl`, `lshr`, `icmp`, `zext`, `uitofp`). Crossing into a plain
+ * `bigint` boundary boxes once via `@scr_bigint_from_mag64`. */
+import {
+  F64,
+  isIntegerBytesElem,
+  type IrExpr,
+  type IrFunction,
+  type IrModule,
+  type IrType,
+} from "../../ir/ir.js";
+import { emitCallExpr } from "./expr-calls.js";
+import { noteBytesReceiver } from "./expr-bytes.js";
+import { bytesElementAlias, bytesHeaderAlias } from "./bytes-alias.js";
+import type { LibCallExpr, LlValue, LlvmEmitterContext } from "./expr-context.js";
+import { alwaysExactInteger, exactInteger, widenInteger } from "./integer-values.js";
+import { f64Lit } from "./common.js";
+import { mangleLocal } from "../mangle.js";
+
+const U64_MAX = (1n << 64n) - 1n;
+
+/** Parse a `bigint.parse("...")` literal (including unary negation `-1n`),
+ * or null if not a constant literal. */
+export function bigintLiteralValue(e: IrExpr): bigint | null {
+  if (e.kind === "libCall" && e.fn === "bigint.neg" && e.args.length === 1) {
+    const inner = bigintLiteralValue(e.args[0]!);
+    return inner !== null ? -inner : null;
+  }
+  if (e.kind !== "libCall" || e.fn !== "bigint.parse") return null;
+  const text = e.args[0];
+  if (text?.kind !== "strLit") return null;
+  try {
+    return BigInt(text.value);
+  } catch {
+    return null;
+  }
+}
+
+/** Signed LLVM i64 literal spelling of an unsigned 64-bit value. */
+export function u64Const(value: bigint): string {
+  return BigInt.asIntN(64, value).toString();
+}
+
+/** Local bindings of `fn` stored as unboxed `i64` slots. */
+export function findUInt64Locals(fn: IrFunction, mod: IrModule): Set<string> {
+  const result = new Set<string>();
+  if (fn.async || fn.generator) return result;
+  const list = mod.contracts?.uint64Locals;
+  const params = mod.contracts?.uint64Params;
+  if ((!list || list.length === 0) && (!params || params.length === 0)) return result;
+  const allowed = new Set<string>([...(list ?? []), ...(params ?? [])]);
+  const captured = new Set(
+    [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
+  );
+  for (const local of fn.locals) {
+    if (local.type.kind !== "bigint" || local.boxed || local.tdz) continue;
+    if (captured.has(local.id)) continue;
+    if (allowed.has(`${fn.name}\0${local.id}`)) result.add(local.id);
+  }
+  return result;
+}
+
+/** Whether `e` carries an unboxed UInt64 value (a UInt64 local, a direct call
+ * returning UInt64, or a pure UInt64 operator tree). */
+export function isUInt64Expr(host: LlvmEmitterContext, e: IrExpr): boolean {
+  switch (e.kind) {
+    case "varRef":
+      return host.uint64Locals.has(e.localId);
+    case "assignExpr":
+      return host.uint64Locals.has(e.localId);
+    case "call":
+      return host.int32Abis.get(e.callee)?.uint64Result === true;
+    case "ternary":
+      return (
+        e.type.kind === "bigint" &&
+        (isUInt64Expr(host, e.then) || isUInt64Expr(host, e.else_))
+      );
+    case "libCall": {
+      if (
+        e.fn === "bigint.add" ||
+        e.fn === "bigint.sub" ||
+        e.fn === "bigint.mul" ||
+        e.fn === "bigint.div" ||
+        e.fn === "bigint.mod" ||
+        e.fn === "bigint.and" ||
+        e.fn === "bigint.or" ||
+        e.fn === "bigint.xor" ||
+        e.fn === "bigint.shl" ||
+        e.fn === "bigint.shr"
+      ) {
+        return e.args.some((arg) => isUInt64Expr(host, arg));
+      }
+      if (e.fn === "bigint.asUintN") {
+        const bits = e.args[0]?.kind === "numLit" ? e.args[0].value : null;
+        return bits !== null && Number.isInteger(bits) && bits >= 1 && bits <= 64 && isUInt64Expr(host, e.args[1]!);
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+/** Box an unboxed unsigned `i64` into a frame-owned `%ScrBigInt*`. */
+export function boxUInt64(host: LlvmEmitterContext, i64Val: string, type: IrType): LlValue {
+  host.declare(`declare ptr @scr_bigint_from_mag64(i64, i1 zeroext)`);
+  const boxed = host.B.tmp();
+  host.B.line(`${boxed} = call ptr @scr_bigint_from_mag64(i64 ${i64Val}, i1 zeroext false)`);
+  return host.own({ name: boxed, type });
+}
+
+/** Unbox a `%ScrBigInt*` into its low 64-bit unsigned `i64`. */
+export function unboxUInt64(host: LlvmEmitterContext, ptrVal: string): string {
+  host.declare(`declare i64 @scr_bigint_to_u64(ptr)`);
+  const out = host.B.tmp();
+  host.B.line(`${out} = call i64 @scr_bigint_to_u64(ptr ${ptrVal})`);
+  return out;
+}
+
+/** Throw a named Error (TypeError / RangeError) and unwind the current frame. */
+function emitNamedThrow(host: LlvmEmitterContext, kind: string, message: string): void {
+  host.declare(`declare void @scr_throw_error_named(ptr, ptr)`);
+  host.B.line(
+    `call void @scr_throw_error_named(ptr ${host.cstr(kind)}, ptr ${host.cstr(message)})`,
+  );
+  host.emitUnwind();
+}
+
+/** Convert an emitted numeric `LlValue` to an unboxed `i64` without boxing. */
+function numberToUInt64(host: LlvmEmitterContext, val: LlValue, expr: IrExpr): string {
+  const B = host.B;
+  const int = exactInteger(host, val, expr);
+  if (int !== null) {
+    if (int.type === "i64") return int.name;
+    const wide = B.tmp();
+    const ext = !int.signed || int.range.min >= 0 ? "zext" : "sext";
+    B.line(`${wide} = ${ext} i32 ${int.name} to i64`);
+    return wide;
+  }
+  if (val.nanInteger !== undefined && val.ordered === "true") return val.nanInteger;
+  if (val.uint32 !== undefined) {
+    // Unsigned bitwise (`>>>`) or integer typed-array element read already holds the exact u32 bits.
+    if (
+      (expr.kind === "bin" && expr.op === ">>>") ||
+      (expr.kind === "bytesIntrinsic" &&
+        expr.method === "get" &&
+        expr.receiver.type.kind === "bytes" &&
+        isIntegerBytesElem(expr.receiver.type.elem))
+    ) {
+      const signed =
+        expr.kind === "bytesIntrinsic" &&
+        expr.receiver.type.kind === "bytes" &&
+        (expr.receiver.type.elem === "i8" ||
+          expr.receiver.type.elem === "i16" ||
+          expr.receiver.type.elem === "i32");
+      const wide = B.tmp();
+      B.line(`${wide} = ${signed ? "sext" : "zext"} i32 ${val.uint32} to i64`);
+      return wide;
+    }
+    if (expr.kind === "bin" && (expr.op === "|" || expr.op === "&" || expr.op === "^" || expr.op === "<<" || expr.op === ">>")) {
+      const wide = B.tmp();
+      B.line(`${wide} = sext i32 ${val.uint32} to i64`);
+      return wide;
+    }
+  }
+  if (val.nanInteger !== undefined && val.ordered !== undefined) return val.nanInteger;
+  const out = B.tmp();
+  B.line(`${out} = fptoui double ${val.name} to i64`);
+  return out;
+}
+
+/** Match the frontend's NaN-coded `BigInt(local)` wrapper:
+ * `ternary(libCall("num.isNaN", [inner]), unionWrap(unitLit("undefined")), unionWrap(inner))`
+ * (or with branches swapped). */
+function matchNanCodedNumberArg(e: IrExpr): IrExpr | null {
+  if (e.kind !== "ternary") return null;
+  if (e.cond.kind !== "libCall" || e.cond.fn !== "num.isNaN" || e.cond.args.length !== 1)
+    return null;
+  const inner = e.cond.args[0]!;
+  if (
+    e.then.kind === "unionWrap" &&
+    e.then.value.kind === "unitLit" &&
+    e.then.value.unit === "undefined" &&
+    e.else_.kind === "unionWrap" &&
+    e.else_.value.type.kind === "f64"
+  ) {
+    return e.else_.value;
+  }
+  void inner;
+  return null;
+}
+
+/** Emit `BigInt(counts[i])` where `arg` is `%bytes.idxOr.*(bytes, idx)`. */
+function emitBytesIdxOrToUInt64(
+  host: LlvmEmitterContext,
+  idxOrCall: Extract<IrExpr, { kind: "call" }>,
+): string | null {
+  if (idxOrCall.args.length !== 2) return null;
+  const bytesExpr = idxOrCall.args[0]!;
+  const idxExpr = idxOrCall.args[1]!;
+  if (bytesExpr.type.kind !== "bytes") return null;
+  const elem = bytesExpr.type.elem;
+  const B = host.B;
+  const recv = host.canBorrowCallArgument(bytesExpr)
+    ? host.emitReadReceiver(bytesExpr)
+    : host.emitExpr(bytesExpr);
+  noteBytesReceiver(host, bytesExpr, recv.name);
+  const idx = host.emitExpr(idxExpr);
+  const inBounds = host.bytesBounds.has(idxOrCall);
+  const owned = host.bytesOwned.has(idxOrCall);
+  const scope = host.bytesAliasScopes.get(idxOrCall) ?? "";
+  if (inBounds && alwaysExactInteger(host, idx, exactInteger(host, idx, idxExpr)) !== null) {
+    const loaded = host.emitBytesGet(elem, recv.name, idx, idxExpr, true, false, owned, scope);
+    if (loaded.uint32 !== undefined) {
+      const signed = elem === "i8" || elem === "i16" || elem === "i32";
+      const wide = B.tmp();
+      B.line(`${wide} = ${signed ? "sext" : "zext"} i32 ${loaded.uint32} to i64`);
+      return wide;
+    }
+    const out = B.tmp();
+    B.line(`${out} = fptoui double ${loaded.name} to i64`);
+    return out;
+  }
+  // Not proven in-bounds: check bounds inline, throw Node's TypeError on OOB.
+  const loaded = host.emitBytesGet(elem, recv.name, idx, idxExpr, inBounds, true, owned, scope);
+  const ordered = loaded.ordered ?? (() => {
+    const t = B.tmp();
+    B.line(`${t} = fcmp ord double ${loaded.name}, 0.0`);
+    return t;
+  })();
+  if (ordered !== "true") {
+    host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
+    const exp = B.tmp();
+    B.line(`${exp} = call i1 @llvm.expect.i1(i1 ${ordered}, i1 true)`);
+    const ok = B.newLabel("u64.bytes.ok");
+    const oob = B.newLabel("u64.bytes.oob");
+    B.condBr(exp, ok, oob);
+    B.startBlock(oob);
+    emitNamedThrow(host, "TypeError", "Cannot convert undefined to a BigInt");
+    B.startBlock(ok);
+  }
+  if (loaded.nanInteger !== undefined) return loaded.nanInteger;
+  if (loaded.uint32 !== undefined) {
+    const signed = elem === "i8" || elem === "i16" || elem === "i32";
+    const wide = B.tmp();
+    B.line(`${wide} = ${signed ? "sext" : "zext"} i32 ${loaded.uint32} to i64`);
+    return wide;
+  }
+  const out = B.tmp();
+  B.line(`${out} = fptoui double ${loaded.name} to i64`);
+  return out;
+}
+
+/** Emit an unboxed 64-bit little/big-endian unsigned read from a DataView or
+ * Buffer (`bigint.dataViewGet` / `bigint.bufferRead`, `sign === false`) as a
+ * direct `load i64` (+ `llvm.bswap.i64` for big-endian), falling back to the
+ * runtime call only on out-of-bounds offsets. */
+function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | null {
+  if (host.mod.workers) return null;
+  if ((e.fn !== "bigint.dataViewGet" && e.fn !== "bigint.bufferRead") || e.args.length !== 4)
+    return null;
+  // Unsigned 64-bit only (`getBigUint64`, `readBigUInt64LE`, `readBigUInt64BE`).
+  if (e.args[2]?.kind !== "boolLit" || e.args[2].value !== false) return null;
+  const B = host.B;
+  const size = host.sizeType;
+  const recvExpr = e.args[0]!;
+  const offExpr = e.args[1]!;
+  const leExpr = e.args[3]!;
+  const recv = host.canBorrowCallArgument(recvExpr)
+    ? host.emitReadReceiver(recvExpr)
+    : host.emitExpr(recvExpr);
+  noteBytesReceiver(host, recvExpr, recv.name);
+  const off = host.emitExpr(offExpr);
+  const leConst =
+    leExpr.kind === "boolLit" ? (leExpr.value ? "true" : "false") : host.emitExpr(leExpr).name;
+  const integer = exactInteger(host, off, offExpr);
+  const emitLoad64 = (idxSize: string): string => {
+    const dataPtr = B.tmp();
+    const data = B.tmp();
+    const addr = B.tmp();
+    const raw = B.tmp();
+    B.line(`${dataPtr} = getelementptr inbounds %ScrBytes, ptr ${recv.name}, i64 0, i32 3`);
+    B.line(`${data} = load ptr, ptr ${dataPtr}${bytesHeaderAlias(host)}`);
+    B.line(`${addr} = getelementptr inbounds i8, ptr ${data}, ${size} ${idxSize}`);
+    B.line(`${raw} = load i64, ptr ${addr}, align 1${bytesElementAlias(host)}`);
+    if (leConst === "true") return raw;
+    host.declare(`declare i64 @llvm.bswap.i64(i64)`);
+    const swapped = B.tmp();
+    B.line(`${swapped} = call i64 @llvm.bswap.i64(i64 ${raw})`);
+    if (leConst === "false") return swapped;
+    const sel = B.tmp();
+    B.line(`${sel} = select i1 ${leConst}, i64 ${raw}, i64 ${swapped}`);
+    return sel;
+  };
+  if (integer !== null && host.bytesBounds.has(e)) {
+    const wide = widenInteger(host, integer);
+    const idx = size === "i64" ? wide : B.tmp();
+    if (size !== "i64") B.line(`${idx} = trunc i64 ${wide} to ${size}`);
+    return emitLoad64(idx);
+  }
+  if (integer === null) {
+    // Non-integer offset: preserve full runtime ToIndex / RangeError semantics.
+    const sym = e.fn === "bigint.dataViewGet" ? "scr_bigint_dataview_get" : "scr_bigint_buffer_read";
+    host.declare(`declare ptr @${sym}(ptr, double, i1 zeroext, i1 zeroext)`);
+    const boxed = B.tmp();
+    B.line(
+      `${boxed} = call ptr @${sym}(ptr ${recv.name}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
+    );
+    host.emitPendingCheck();
+    const val = unboxUInt64(host, boxed);
+    host.declare(`declare void @scr_bigint_release(ptr)`);
+    B.line(`call void @scr_bigint_release(ptr ${boxed})`);
+    return val;
+  }
+  const lenPtr = B.tmp();
+  const len = B.tmp();
+  const room = B.tmp();
+  const cap = B.tmp();
+  B.line(`${lenPtr} = getelementptr inbounds %ScrBytes, ptr ${recv.name}, i64 0, i32 1`);
+  B.line(`${len} = load ${size}, ptr ${lenPtr}${bytesHeaderAlias(host)}`);
+  B.line(`${room} = icmp uge ${size} ${len}, 8`);
+  B.line(`${cap} = sub ${size} ${len}, 8`);
+  const wide = widenInteger(host, integer);
+  const wideCap = size === "i64" ? cap : B.tmp();
+  if (size !== "i64") B.line(`${wideCap} = zext ${size} ${cap} to i64`);
+  const fits = B.tmp();
+  let ok = B.tmp();
+  B.line(`${fits} = icmp ule i64 ${wide}, ${wideCap}`);
+  B.line(`${ok} = and i1 ${room}, ${fits}`);
+  if (e.fn === "bigint.dataViewGet" && integer.range.max > Number.MAX_SAFE_INTEGER) {
+    const safe = B.tmp();
+    const both = B.tmp();
+    B.line(`${safe} = icmp ule i64 ${wide}, ${Number.MAX_SAFE_INTEGER}`);
+    B.line(`${both} = and i1 ${ok}, ${safe}`);
+    ok = both;
+  }
+  host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
+  const exp = B.tmp();
+  B.line(`${exp} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)`);
+  const fastLbl = B.newLabel("u64.read.fast");
+  const slowLbl = B.newLabel("u64.read.slow");
+  const doneLbl = B.newLabel("u64.read.done");
+  B.condBr(exp, fastLbl, slowLbl);
+  B.startBlock(fastLbl);
+  const idx = size === "i64" ? wide : B.tmp();
+  if (size !== "i64") B.line(`${idx} = trunc i64 ${wide} to ${size}`);
+  const fastVal = emitLoad64(idx);
+  const fastEnd = B.currentLabel();
+  B.br(doneLbl);
+  B.startBlock(slowLbl);
+  const sym = e.fn === "bigint.dataViewGet" ? "scr_bigint_dataview_get" : "scr_bigint_buffer_read";
+  host.declare(`declare ptr @${sym}(ptr, double, i1 zeroext, i1 zeroext)`);
+  const boxed = B.tmp();
+  B.line(
+    `${boxed} = call ptr @${sym}(ptr ${recv.name}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
+  );
+  host.emitPendingCheck();
+  const slowVal = unboxUInt64(host, boxed);
+  host.declare(`declare void @scr_bigint_release(ptr)`);
+  B.line(`call void @scr_bigint_release(ptr ${boxed})`);
+  const slowEnd = B.currentLabel();
+  B.br(doneLbl);
+  B.startBlock(doneLbl);
+  const out = B.tmp();
+  B.line(`${out} = phi i64 [ ${fastVal}, %${fastEnd} ], [ ${slowVal}, %${slowEnd} ]`);
+  return out;
+}
+
+/** Emit any `bigint`-typed IR expression directly to an unboxed LLVM `i64`. */
+export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
+  const B = host.B;
+  switch (e.kind) {
+    case "varRef": {
+      if (host.uint64Locals.has(e.localId)) {
+        const val = B.tmp();
+        B.line(`${val} = load i64, ptr %${mangleLocal(e.localId)}`);
+        return val;
+      }
+      break;
+    }
+    case "assignExpr": {
+      if (host.uint64Locals.has(e.localId)) {
+        const val = emitUInt64(host, e.value);
+        B.line(`store i64 ${val}, ptr %${mangleLocal(e.localId)}`);
+        return val;
+      }
+      break;
+    }
+    case "ternary": {
+      const cond = host.emitExpr(e.cond);
+      const thenLbl = B.newLabel("u64.then");
+      const elseLbl = B.newLabel("u64.else");
+      const doneLbl = B.newLabel("u64.done");
+      B.condBr(cond.name, thenLbl, elseLbl);
+      B.startBlock(thenLbl);
+      const tv = emitUInt64(host, e.then);
+      const thenEnd = B.currentLabel();
+      B.br(doneLbl);
+      B.startBlock(elseLbl);
+      const ev = emitUInt64(host, e.else_);
+      const elseEnd = B.currentLabel();
+      B.br(doneLbl);
+      B.startBlock(doneLbl);
+      const res = B.tmp();
+      B.line(`${res} = phi i64 [ ${tv}, %${thenEnd} ], [ ${ev}, %${elseEnd} ]`);
+      return res;
+    }
+    case "call": {
+      if (host.int32Abis.get(e.callee)?.uint64Result === true) {
+        return emitCallExpr(host, e, false, false, undefined, false, true).name;
+      }
+      // `BigInt(expr)` lowered through `%bigint.scalar.*(union)`.
+      if (e.callee.startsWith("%bigint.scalar.") && e.args.length === 1) {
+        const arg = e.args[0]!;
+        if (arg.kind === "call" && arg.callee.startsWith("%bytes.idxOr.")) {
+          const direct = emitBytesIdxOrToUInt64(host, arg);
+          if (direct !== null) return direct;
+        }
+        const nanArg = matchNanCodedNumberArg(arg);
+        if (nanArg !== null) {
+          const v = host.emitExpr(nanArg);
+          const int = exactInteger(host, v, nanArg);
+          if (int !== null) return numberToUInt64(host, v, nanArg);
+          if (v.ordered !== "true") {
+            const ord = v.ordered ?? (() => {
+              const t = B.tmp();
+              B.line(`${t} = fcmp ord double ${v.name}, 0.0`);
+              return t;
+            })();
+            host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
+            const exp = B.tmp();
+            B.line(`${exp} = call i1 @llvm.expect.i1(i1 ${ord}, i1 true)`);
+            const ok = B.newLabel("u64.num.ok");
+            const oob = B.newLabel("u64.num.oob");
+            B.condBr(exp, ok, oob);
+            B.startBlock(oob);
+            emitNamedThrow(host, "TypeError", "Cannot convert undefined to a BigInt");
+            B.startBlock(ok);
+          }
+          if (v.nanInteger !== undefined) return v.nanInteger;
+          return numberToUInt64(host, v, nanArg);
+        }
+      }
+      break;
+    }
+    case "libCall": {
+      const lit = bigintLiteralValue(e);
+      if (lit !== null && lit >= 0n && lit <= U64_MAX) return u64Const(lit);
+      if (e.fn === "bigint.dataViewGet" || e.fn === "bigint.bufferRead") {
+        const direct = emitBytesReadU64(host, e);
+        if (direct !== null) return direct;
+      }
+      if (e.fn === "bigint.fromF64" && e.args.length === 1) {
+        const arg = e.args[0]!;
+        const v = host.emitExpr(arg);
+        return numberToUInt64(host, v, arg);
+      }
+      if (e.fn === "bigint.asUintN" && e.args.length === 2) {
+        const bits = e.args[0]?.kind === "numLit" ? e.args[0].value : null;
+        if (bits !== null && Number.isInteger(bits) && bits >= 1 && bits <= 64) {
+          const v = emitUInt64(host, e.args[1]!);
+          if (bits === 64) return v;
+          const masked = B.tmp();
+          B.line(`${masked} = and i64 ${v}, ${u64Const((1n << BigInt(bits)) - 1n)}`);
+          return masked;
+        }
+      }
+      const binOps: Partial<Record<string, string>> = {
+        "bigint.add": "add",
+        "bigint.sub": "sub",
+        "bigint.mul": "mul",
+        "bigint.and": "and",
+        "bigint.or": "or",
+        "bigint.xor": "xor",
+        "bigint.shl": "shl",
+        "bigint.shr": "lshr",
+      };
+      const op = binOps[e.fn];
+      if (op !== undefined && e.args.length === 2) {
+        const l = emitUInt64(host, e.args[0]!);
+        const r = emitUInt64(host, e.args[1]!);
+        const res = B.tmp();
+        B.line(`${res} = ${op} i64 ${l}, ${r}`);
+        return res;
+      }
+      if ((e.fn === "bigint.div" || e.fn === "bigint.mod") && e.args.length === 2) {
+        const l = emitUInt64(host, e.args[0]!);
+        const r = emitUInt64(host, e.args[1]!);
+        const rLit = bigintLiteralValue(e.args[1]!);
+        if (rLit === null || rLit === 0n) {
+          const isZero = B.tmp();
+          B.line(`${isZero} = icmp eq i64 ${r}, 0`);
+          host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
+          const exp = B.tmp();
+          B.line(`${exp} = call i1 @llvm.expect.i1(i1 ${isZero}, i1 false)`);
+          const zeroLbl = B.newLabel("u64.divzero");
+          const okLbl = B.newLabel("u64.divok");
+          B.condBr(exp, zeroLbl, okLbl);
+          B.startBlock(zeroLbl);
+          emitNamedThrow(host, "RangeError", "Division by zero");
+          B.startBlock(okLbl);
+        }
+        const res = B.tmp();
+        B.line(`${res} = ${e.fn === "bigint.div" ? "udiv" : "urem"} i64 ${l}, ${r}`);
+        return res;
+      }
+      if (e.fn === "bigint.not" && e.args.length === 1) {
+        const v = emitUInt64(host, e.args[0]!);
+        const res = B.tmp();
+        B.line(`${res} = xor i64 ${v}, -1`);
+        return res;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  // Fallback: evaluate boxed bigint expression and extract low 64 bits.
+  const boxed = host.emitExpr(e);
+  return unboxUInt64(host, boxed.name);
+}
+
+/** Whether a bigint operand can be compared as UInt64: either a UInt64
+ * expression or a constant bigint literal (even out-of-range, handled by
+ * `compareUInt64`). */
+function canCompareWithUInt64(host: LlvmEmitterContext, e: IrExpr): boolean {
+  return isUInt64Expr(host, e) || bigintLiteralValue(e) !== null;
+}
+
+/** Emit an unboxed `bigint.cmp(l, r) <op> 0` relational comparison when at
+ * least one side is a UInt64 expression and the other is UInt64 or a literal. */
+export function emitUInt64Compare(
+  host: LlvmEmitterContext,
+  op: "<" | "<=" | ">" | ">=" | "===" | "!==",
+  leftExpr: IrExpr,
+  rightExpr: IrExpr,
+): string | null {
+  const lU64 = isUInt64Expr(host, leftExpr);
+  const rU64 = isUInt64Expr(host, rightExpr);
+  if (!lU64 && !rU64) return null;
+  if (!canCompareWithUInt64(host, leftExpr) || !canCompareWithUInt64(host, rightExpr)) return null;
+  const lLit = !lU64 ? bigintLiteralValue(leftExpr) : null;
+  const rLit = !rU64 ? bigintLiteralValue(rightExpr) : null;
+  const B = host.B;
+  // Handle literals outside [0, 2^64 - 1] exactly (e.g. `r === -1n`).
+  if (rLit !== null && (rLit < 0n || rLit > U64_MAX)) {
+    emitUInt64(host, leftExpr); // preserve evaluation / side effects
+    const res =
+      rLit < 0n
+        ? op === ">" || op === ">=" || op === "!=="
+        : op === "<" || op === "<=" || op === "!==";
+    return res ? "true" : "false";
+  }
+  if (lLit !== null && (lLit < 0n || lLit > U64_MAX)) {
+    emitUInt64(host, rightExpr);
+    const res =
+      lLit < 0n
+        ? op === "<" || op === "<=" || op === "!=="
+        : op === ">" || op === ">=" || op === "!==";
+    return res ? "true" : "false";
+  }
+  const l = emitUInt64(host, leftExpr);
+  const r = emitUInt64(host, rightExpr);
+  const preds: Record<typeof op, string> = {
+    "<": "ult",
+    "<=": "ule",
+    ">": "ugt",
+    ">=": "uge",
+    "===": "eq",
+    "!==": "ne",
+  };
+  const cmp = B.tmp();
+  B.line(`${cmp} = icmp ${preds[op]} i64 ${l}, ${r}`);
+  return cmp;
+}
+
+/** Intercept `bigint.*` library calls when operating on UInt64 values so they
+ * stay in unboxed `i64` registers and avoid heap allocation. */
+export function emitUInt64LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue | null {
+  const B = host.B;
+  if (e.fn === "bigint.toF64" && e.args.length === 1 && isUInt64Expr(host, e.args[0]!)) {
+    const v = emitUInt64(host, e.args[0]!);
+    const out = B.tmp();
+    B.line(`${out} = uitofp i64 ${v} to double`);
+    return { name: out, type: F64 };
+  }
+  if (e.fn === "bigint.truthy" && e.args.length === 1 && isUInt64Expr(host, e.args[0]!)) {
+    const v = emitUInt64(host, e.args[0]!);
+    const out = B.tmp();
+    B.line(`${out} = icmp ne i64 ${v}, 0`);
+    return { name: out, type: e.type };
+  }
+  if (e.fn === "bigint.eq" && e.args.length === 2) {
+    const cmp = emitUInt64Compare(host, "===", e.args[0]!, e.args[1]!);
+    if (cmp !== null) return { name: cmp, type: e.type };
+  }
+  if (e.fn === "bigint.cmp" && e.args.length === 2) {
+    const lU64 = isUInt64Expr(host, e.args[0]!);
+    const rU64 = isUInt64Expr(host, e.args[1]!);
+    if (
+      (lU64 || rU64) &&
+      canCompareWithUInt64(host, e.args[0]!) &&
+      canCompareWithUInt64(host, e.args[1]!)
+    ) {
+      const lLit = !lU64 ? bigintLiteralValue(e.args[0]!) : null;
+      const rLit = !rU64 ? bigintLiteralValue(e.args[1]!) : null;
+      if (rLit !== null && rLit < 0n) {
+        emitUInt64(host, e.args[0]!);
+        return { name: f64Lit(1), type: F64 };
+      }
+      if (rLit !== null && rLit > U64_MAX) {
+        emitUInt64(host, e.args[0]!);
+        return { name: f64Lit(-1), type: F64 };
+      }
+      if (lLit !== null && lLit < 0n) {
+        emitUInt64(host, e.args[1]!);
+        return { name: f64Lit(-1), type: F64 };
+      }
+      if (lLit !== null && lLit > U64_MAX) {
+        emitUInt64(host, e.args[1]!);
+        return { name: f64Lit(1), type: F64 };
+      }
+      const l = emitUInt64(host, e.args[0]!);
+      const r = emitUInt64(host, e.args[1]!);
+      const isLt = B.tmp();
+      const isGt = B.tmp();
+      const gtOrZero = B.tmp();
+      const out = B.tmp();
+      B.line(`${isLt} = icmp ult i64 ${l}, ${r}`);
+      B.line(`${isGt} = icmp ugt i64 ${l}, ${r}`);
+      B.line(`${gtOrZero} = select i1 ${isGt}, double ${f64Lit(1)}, double ${f64Lit(0)}`);
+      B.line(`${out} = select i1 ${isLt}, double ${f64Lit(-1)}, double ${gtOrZero}`);
+      return { name: out, type: F64 };
+    }
+  }
+  return null;
+}

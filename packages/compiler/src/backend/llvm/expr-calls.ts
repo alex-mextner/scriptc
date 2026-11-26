@@ -20,6 +20,7 @@ import { DYN_KIND } from "./dyn.js";
 import { liveRefView } from "./expr-stream-bridges.js";
 import { typedRefConstructor, vAdapters } from "./shapes.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
+import { boxUInt64, emitUInt64 } from "./uint64-values.js";
 import { dispatchesCall, INTEGER_DISPATCH_SUFFIX } from "./integer-clones.js";
 import {
   canStackObject,
@@ -104,6 +105,8 @@ export function emitCallExpr(
   resultSlot?: LlValue,
   /** The slow path of a numeric index read: emit the helper call itself. */
   plainCall = false,
+  /** Caller consumes an unboxed UInt64 `i64` directly without boxing. */
+  unboxedU64 = false,
 ): LlValue {
   const B = host.B;
   switch (e.kind) {
@@ -138,12 +141,16 @@ export function emitCallExpr(
             host.referenceWrites?.summary(e.callee),
           )
         : [];
+      const abi = awaitEntry ? undefined : host.int32Abis.get(e.callee);
       // Borrowed snapshots live through this call, not through the whole
       // enclosing expression. Otherwise a large initializer accumulates
       // owners and repeats their cleanup at every later throwing call.
       if (borrowed) host.frames.push([]);
       let suffixes: Writes[] | undefined;
       const args = e.args.map((a, index) => {
+        if (abi?.uint64Params?.[index]) {
+          return { name: emitUInt64(host, a), type: a.type };
+        }
         // A fresh instance of a frame class that the parameter keeps in the
         // callee's frame (frame-escapes.ts) is built in the caller's frame;
         // the call's statement frame releases its reference fields.
@@ -216,14 +223,15 @@ export function emitCallExpr(
       // This also preserves snapshots when a later argument mutates its
       // source, and releases earlier arguments if evaluation throws.
       args.forEach((a, index) => {
-        if (!borrowed?.has(index)) host.toFrame(a);
+        if (!borrowed?.has(index) && !abi?.uint64Params?.[index]) host.toFrame(a);
       });
-      const abi = awaitEntry ? undefined : host.int32Abis.get(e.callee);
       const argList = args
         .map((a, i) =>
           abi?.params[i]
             ? `i32 ${host.int32Argument(a, e.args[i]!)}`
-            : `${host.llType(callee.params[i]!.type)} ${a.name}`,
+            : abi?.uint64Params?.[i]
+              ? `i64 ${a.name}`
+              : `${host.llType(callee.params[i]!.type)} ${a.name}`,
         )
         .join(", ");
       if (awaitEntry === "direct") {
@@ -305,6 +313,13 @@ export function emitCallExpr(
         if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck(out);
         if (borrowed) host.releaseTemps(host.frames.pop()!);
         return out;
+      }
+      if (abi?.uint64Result) {
+        const invoked = host.emitDirectCall(`${t} = call i64 ${target}(${argList})`, e.callee);
+        if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck();
+        if (borrowed) host.releaseTemps(host.frames.pop()!);
+        if (unboxedU64) return { name: t, type: e.type };
+        return boxUInt64(host, t, e.type);
       }
       const invoked = host.emitDirectCall(
         `${t} = call ${host.llType(e.type)} ${target}(${argList})`,

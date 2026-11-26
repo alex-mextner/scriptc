@@ -16,6 +16,10 @@
 
 import { publish } from "@scriptc/threads";
 
+export function comptimeHoleU32(tagLo, tagHi) {
+  return (((tagHi & 0xffff) << 16) | (tagLo & 0xffff)) >>> 0;
+}
+
 export class LifetimeRegion {
   /** Calls `fn` and returns its result. */
   run(fn) {

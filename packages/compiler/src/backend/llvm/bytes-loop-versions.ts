@@ -688,6 +688,14 @@ function matchVersion(
         scope(e, e.receiver, false);
       }
     } else if (
+      e.kind === "call" &&
+      e.callee.startsWith("%bytes.idxOr.") &&
+      e.args.length === 2 &&
+      e.args[0]!.type.kind === "bytes"
+    ) {
+      access(e, e.args[0]!, e.args[1]!, 1);
+      scope(e, e.args[0]!, false);
+    } else if (
       e.kind === "strIntrinsic" &&
       (e.method === "charCodeAt" || e.method === "charAt") &&
       e.args[0]
@@ -1153,6 +1161,14 @@ function findWhileCounterAccesses(
           ? e.args[0]
           : undefined;
       if (index) record(e, index, clean);
+    }
+    if (
+      e.kind === "call" &&
+      e.callee.startsWith("%bytes.idxOr.") &&
+      e.args.length === 2 &&
+      e.args[0]!.type.kind === "bytes"
+    ) {
+      record(e, e.args[1]!, clean);
     }
     if (
       e.kind === "strIntrinsic" &&

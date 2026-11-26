@@ -428,6 +428,7 @@ export function guardedLoopCounterFacts(
     if (step <= 0) continue;
     passes = Math.min(passes, Math.floor((hi - range.min) / step) + 1);
   }
+  binarySearchLoopFacts(loop, locals, initial, result);
   if (!Number.isSafeInteger(passes) || passes < 0) return result;
   const repeated = new Set<string>();
   for (const inner of nested) for (const id of writtenLocals(inner.body)) repeated.add(id);
@@ -441,6 +442,129 @@ export function guardedLoopCounterFacts(
       result.set(id, { min: start.min, max });
   }
   return result;
+}
+
+/** Unwrap a bitwise `x | 0` identity wrapper. */
+function unwrapOrZero(e: IrExpr): IrExpr {
+  if (e.kind === "bin" && e.op === "|") {
+    if (e.right.kind === "numLit" && e.right.value === 0) return e.left;
+    if (e.left.kind === "numLit" && e.left.value === 0) return e.right;
+  }
+  return e;
+}
+
+/** Match the binary-search midpoint expression over `lo` and `hi`:
+ * `lo + ((hi - lo) >>> 1)`, `lo + ((hi - lo) >> 1)`, or `(lo + hi) >>> 1`
+ * (optionally wrapped in `| 0`). */
+function isBinarySearchMidpoint(raw: IrExpr, loId: string, hiId: string): boolean {
+  const e = unwrapOrZero(raw);
+  if (e.kind !== "bin") return false;
+  const isRef = (x: IrExpr, id: string): boolean => x.kind === "varRef" && x.localId === id;
+  const isOne = (x: IrExpr): boolean => x.kind === "numLit" && x.value === 1;
+  // `(lo + hi) >>> 1`
+  if (e.op === ">>>" && isOne(e.right) && e.left.kind === "bin" && e.left.op === "+") {
+    return (
+      (isRef(e.left.left, loId) && isRef(e.left.right, hiId)) ||
+      (isRef(e.left.left, hiId) && isRef(e.left.right, loId))
+    );
+  }
+  // `lo + ((hi - lo) >>> 1)` or `lo + ((hi - lo) >> 1)` (either operand order)
+  if (e.op === "+") {
+    const check = (base: IrExpr, half: IrExpr): boolean =>
+      isRef(base, loId) &&
+      half.kind === "bin" &&
+      (half.op === ">>>" || half.op === ">>") &&
+      isOne(half.right) &&
+      half.left.kind === "bin" &&
+      half.left.op === "-" &&
+      isRef(half.left.left, hiId) &&
+      isRef(half.left.right, loId);
+    return check(e.left, e.right) || check(e.right, e.left);
+  }
+  return false;
+}
+
+/** Prove int32 bounds for binary-search `while (lo < hi)` loops:
+ * when `0 <= lo, hi <= INT32_MAX` on entry, `mid = lo + ((hi - lo) >>> 1)`
+ * satisfies `lo <= mid <= hi - 1`, so `lo = mid + 1` and `hi = mid` keep
+ * `lo`, `hi` and `mid` strictly inside `[min, max]` on every iteration. */
+function binarySearchLoopFacts(
+  loop: IrStmt & { kind: "while" },
+  locals: ReadonlyMap<string, IrLocal>,
+  initial: ReadonlyMap<string, IntegerRange>,
+  result: Map<string, IntegerRange>,
+): void {
+  const cond = loop.cond;
+  if (cond.kind !== "bin" || cond.left.kind !== "varRef" || cond.right.kind !== "varRef") return;
+  if (cond.op !== "<" && cond.op !== ">") return;
+  const loId = cond.op === "<" ? cond.left.localId : cond.right.localId;
+  const hiId = cond.op === "<" ? cond.right.localId : cond.left.localId;
+  if (loId === hiId || result.has(loId) || result.has(hiId)) return;
+  const loLocal = locals.get(loId);
+  const hiLocal = locals.get(hiId);
+  const loStart = initial.get(loId);
+  const hiStart = initial.get(hiId);
+  if (
+    !loLocal ||
+    !hiLocal ||
+    loLocal.boxed ||
+    loLocal.tdz ||
+    hiLocal.boxed ||
+    hiLocal.tdz ||
+    !loStart ||
+    !hiStart
+  )
+    return;
+  if (loStart.min < 0 || loStart.max > 2147483647 || hiStart.min < -2147483648 || hiStart.max > 2147483647)
+    return;
+  const hiMin = Math.min(loStart.min, hiStart.min);
+  const max = Math.max(loStart.max, hiStart.max);
+  const first = loop.body[0];
+  if (first?.kind !== "varDecl" || !first.init) return;
+  const midId = first.localId;
+  if (midId === loId || midId === hiId) return;
+  const midLocal = locals.get(midId);
+  if (!midLocal || midLocal.boxed || midLocal.tdz) return;
+  if (!isBinarySearchMidpoint(first.init, loId, hiId)) return;
+  const isMid = (raw: IrExpr): boolean => {
+    const e = unwrapOrZero(raw);
+    return e.kind === "varRef" && e.localId === midId;
+  };
+  const isMidPlusOne = (raw: IrExpr): boolean => {
+    const e = unwrapOrZero(raw);
+    return (
+      e.kind === "bin" &&
+      e.op === "+" &&
+      ((isMid(e.left) && e.right.kind === "numLit" && e.right.value === 1) ||
+        (isMid(e.right) && e.left.kind === "numLit" && e.left.value === 1))
+    );
+  };
+  let ok = true;
+  const checkWrite = (id: string, value: IrExpr | null): void => {
+    if (id === midId) ok = false;
+    else if (id === loId) {
+      if (!value || (!isMid(value) && !isMidPlusOne(value))) ok = false;
+    } else if (id === hiId) {
+      if (!value || !isMid(value)) ok = false;
+    }
+  };
+  const expr = (e: IrExpr): boolean => {
+    if (e.kind === "assignExpr") checkWrite(e.localId, e.value);
+    else if (e.kind === "incDec") checkWrite(e.localId, null);
+    return ok && everyExprChild(e, expr, stmt);
+  };
+  const stmt = (s: IrStmt): boolean => {
+    if (s === first) return true;
+    if (s.kind === "assign") checkWrite(s.localId, s.value);
+    else if (s.kind === "varDecl" || s.kind === "forOf") checkWrite(s.localId, null);
+    else if (s.kind === "tryCatch" && s.catchLocalId) checkWrite(s.catchLocalId, null);
+    return ok && everyStmtChild(s, expr, stmt);
+  };
+  for (let i = 1; i < loop.body.length && ok; i++) stmt(loop.body[i]!);
+  if (!ok) return;
+  result.set(loId, { min: loStart.min, max });
+  result.set(hiId, { min: hiMin, max });
+  result.set(midId, { min: loStart.min, max: Math.max(loStart.min, hiStart.max - 1) });
 }
 
 /** The increments of counter `id` that every pass of `body` makes before it

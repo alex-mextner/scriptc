@@ -40,6 +40,7 @@ export const CLI_OPTIONS = {
   "npm-static": { type: "string", multiple: true },
   define: { type: "string", multiple: true },
   "shape-overlay": { type: "boolean" },
+  "keep-exports": { type: "boolean", default: false },
   "provenance-sources": { type: "boolean", default: false },
   "external-types": { type: "string", multiple: true },
   tier: { type: "string" },
@@ -472,6 +473,17 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  "keep-exports": {
+    entries: [
+      {
+        term: "--keep-exports",
+        help: [
+          "keep entry-module exported functions alive and emit them as",
+          "global symbols with native scalar ABI (--emit=obj/asm/llvm)",
+        ],
+      },
+    ],
+  },
   "provenance-sources": {
     entries: [
       {
@@ -725,6 +737,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "npm-static",
   "define",
   "shape-overlay",
+  "keep-exports",
   "provenance-sources",
   "tier",
   "dynamic-tier-warning",

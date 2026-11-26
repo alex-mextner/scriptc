@@ -92,6 +92,7 @@ import type { LlValue } from "./expr-context.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import { widenInteger } from "./integer-values.js";
 import { SCALAR_UNION_RESULT } from "./int32-abi.js";
+import { emitUInt64 } from "./uint64-values.js";
 import { emitLiteralSwitch } from "./switch-dispatch.js";
 import {
   SPECULATIVE_RANGE,
@@ -131,6 +132,11 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       emitter.ownArenasOf(s.localId);
       if (s.init && emitter.int32Locals.has(s.localId)) {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.init), s.init);
+        break;
+      }
+      if (emitter.uint64Locals.has(s.localId)) {
+        const val = s.init ? emitUInt64(emitter, s.init) : "0";
+        B.line(`store i64 ${val}, ptr %${mangleLocal(s.localId)}`);
         break;
       }
       const b = emitter.binding(s.localId);
@@ -421,6 +427,11 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       }
       if (emitter.int32Locals.has(s.localId)) {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.value), s.value);
+        break;
+      }
+      if (emitter.uint64Locals.has(s.localId)) {
+        const val = emitUInt64(emitter, s.value);
+        B.line(`store i64 ${val}, ptr %${mangleLocal(s.localId)}`);
         break;
       }
       const owner = emitter.reboundOwnerSlots.get(s.localId);
@@ -1979,7 +1990,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitter.finallyStack.length === 0 && !emitter.currentUnionResult
           ? emitter.movableReturn(s.value)
           : null;
-      if (s.value !== null && emitter.currentUnionResult) {
+      if (s.value !== null && emitter.currentUInt64Result) {
+        const u64Val = emitUInt64(emitter, s.value);
+        v = { name: u64Val, type: s.value.type };
+      } else if (s.value !== null && emitter.currentUnionResult) {
         // The tag and payload bits leave in registers; a heap box the
         // value needed is released with its frame below.
         const box = emitter.emitUnionProjection(s.value);
@@ -2032,7 +2046,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       }
       if (emitter.finallyStack.length > 0) {
         let pretSlot: string | null = null;
-        if (v !== null && isRefCounted(v.type) && !emitter.currentUnionResult) {
+        if (v !== null && isRefCounted(v.type) && !emitter.currentUnionResult && !emitter.currentUInt64Result) {
           pretSlot = B.slot();
           B.entryAllocas.push(`${pretSlot} = alloca ptr ; pending return (through finally)`);
           B.line(`store ptr ${v.name}, ptr ${pretSlot}`);
@@ -2068,6 +2082,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         } else if (v === null) B.terminate("ret void");
         else if (emitter.currentInt32Result)
           B.terminate(`ret i32 ${emitter.int32Argument(v, s.value!)}`);
+        else if (emitter.currentUInt64Result) B.terminate(`ret i64 ${v.name}`);
         else if (emitter.currentUnionResult) B.terminate(`ret ${SCALAR_UNION_RESULT} ${v.name}`);
         else B.terminate(`ret ${emitter.llType(s.value!.type)} ${v.name}`);
       }

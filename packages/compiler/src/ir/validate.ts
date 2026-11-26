@@ -4196,6 +4196,15 @@ function validateFunction(
       }
       return;
     }
+    if (e.name === "experimental.comptimeHoleU32") {
+      if (e.args.length !== 2) err("experimental.comptimeHoleU32 takes exactly two arguments", e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.type.kind !== "f64") err("experimental.comptimeHoleU32 arguments must be f64", a.loc);
+      }
+      if (e.type.kind !== "f64") err("experimental.comptimeHoleU32 must have type f64", e.loc);
+      return;
+    }
     if (e.name === "module.await") {
       if (e.args.length !== 1) err("module.await takes exactly one argument", e.loc);
       for (const a of e.args) {

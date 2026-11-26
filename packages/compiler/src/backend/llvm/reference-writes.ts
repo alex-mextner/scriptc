@@ -517,7 +517,8 @@ export class ReferenceWrites {
           e.name !== "threads.publish" &&
           !e.name.startsWith("itable.") &&
           e.name !== "slots.get" &&
-          e.name !== "slots.has"
+          e.name !== "slots.has" &&
+          e.name !== "experimental.comptimeHoleU32"
         )
           sink.all();
         return;

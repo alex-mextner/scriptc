@@ -1486,6 +1486,15 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       ``,
     );
   }
+  if (emitter.omitMain) {
+    for (const line of emitter.inlineRcTail(flushedDecls)) out.push(line);
+    for (const line of functionAttributes(emitter, hasNoInlineRecordClone)) out.push(line);
+    out.push(``);
+    for (const line of emitter.fieldAliasMetadata()) out.push(line);
+    for (const line of loopUnrollMetadata(out)) out.push(line);
+    if (emitter.debug !== null) out.push(emitter.debug.render());
+    return out;
+  }
   if (emitter.mod.lib !== undefined) {
     // LIBRARY mode: no @main — the profile-declared external
     // symbols specified by the library IR instead.

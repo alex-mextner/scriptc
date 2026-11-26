@@ -39,6 +39,7 @@ import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.j
 import { beginLoopEntryVersions } from "./loop-entry-versions.js";
 import { findBytesBounds } from "./bytes-bounds.js";
 import { findInt32Locals } from "./int32-locals.js";
+import { findUInt64Locals, unboxUInt64 } from "./uint64-values.js";
 import { findIntegerViews } from "./integer-views.js";
 import {
   mangleArgPack,
@@ -366,6 +367,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       : null;
   emitter.int32Locals = int32Locals?.locals ?? new Map();
   emitter.int32LocalWrites = int32Locals?.values ?? new Set();
+  emitter.uint64Locals =
+    emitter.debug === null ? findUInt64Locals(fn, emitter.mod) : new Set();
   const localizedGlobals = new Set<string>();
   for (const global of initializerLocals) {
     if (!emitter.int32Locals.has(global.id)) continue;
@@ -384,6 +387,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.currentReturnType = fn.returnType;
   const int32Abi = emitter.int32Abis.get(fn.name);
   emitter.currentInt32Result = int32Abi?.result === true;
+  emitter.currentUInt64Result = int32Abi?.uint64Result === true;
   emitter.currentUnionResult = int32Abi?.union === true;
   emitter.currentGenerator = fn.generator ?? null;
   emitter.currentAsyncGenerator = fn.async === true && fn.generator !== undefined;
@@ -508,7 +512,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         ? "ptr"
         : emitter.int32Locals.has(local.id)
           ? "i32"
-          : emitter.llType(local.type);
+          : emitter.uint64Locals.has(local.id)
+            ? "i64"
+            : emitter.llType(local.type);
     B.entryAllocas.push(`%${mangleLocal(local.id)} = alloca ${slotTy} ; ${local.name}`);
     emitter.emitDebugLocal(
       local,
@@ -521,6 +527,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     // Refcounted/boxed locals start NULL (the C prologue's `= NULL`):
     // scope-exit releases run whether or not an assign ever did.
     if (paramIds.has(local.id) || emitter.captureIds.has(local.id)) continue;
+    if (emitter.uint64Locals.has(local.id)) continue;
     if (local.boxed || isRefCounted(local.type)) {
       B.line(`store ptr null, ptr %${mangleLocal(local.id)}`);
     }
@@ -619,6 +626,18 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       emitter.boxSet(box, p.type, `%p_${mangleLocal(p.localId)}`);
       B.line(`store ptr ${box}, ptr ${slot}`);
       fnScope.push({ slot, type: p.type, boxed: true });
+      continue;
+    }
+    if (emitter.uint64Locals.has(p.localId)) {
+      if (int32Abi?.uint64Params?.[index]) {
+        B.line(`store i64 %p_${mangleLocal(p.localId)}.u64, ptr ${slot}`);
+      } else {
+        const unboxed = unboxUInt64(emitter, `%p_${mangleLocal(p.localId)}`);
+        B.line(`store i64 ${unboxed}, ptr ${slot}`);
+        if (isRefCounted(p.type) && !borrowed?.has(index)) {
+          emitter.releaseFrame(`%p_${mangleLocal(p.localId)}`, p.type);
+        }
+      }
       continue;
     }
     const incoming: LlValue = { name: `%p_${mangleLocal(p.localId)}`, type: p.type };
@@ -810,7 +829,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const params = fn.params.map((p, index) =>
     int32Abi?.params[index]
       ? `i32 %p_${mangleLocal(p.localId)}${INT32_ABI_SUFFIX}`
-      : `${emitter.llType(p.type)} %p_${mangleLocal(p.localId)}`,
+      : int32Abi?.uint64Params?.[index]
+        ? `i64 %p_${mangleLocal(p.localId)}.u64`
+        : `${emitter.llType(p.type)} %p_${mangleLocal(p.localId)}`,
   );
   // The i32 entry widens its i32 parameters once; the proof makes the
   // double exact, so readers of the incoming number see the same value.
@@ -824,9 +845,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   if (fn.captures !== undefined) params.unshift("ptr %sc_env");
   const ret = int32Abi?.result
     ? "i32"
-    : int32Abi?.union
-      ? SCALAR_UNION_RESULT
-      : emitter.llType(fn.returnType);
+    : int32Abi?.uint64Result
+      ? "i64"
+      : int32Abi?.union
+        ? SCALAR_UNION_RESULT
+        : emitter.llType(fn.returnType);
   let attrs = coro !== null ? "#1" : FN_ATTRS;
   // The shared indexed-read helper (lowerSafeIndexRead) is a dense bounds
   // test, a state test and a load behind cold runtime fallbacks, called
@@ -873,6 +896,29 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   }
   let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) ${attrs}${personality}${debug} { ; ${fn.name}\n${B.render()}\n}`;
   if (int32Abi) body += "\n" + emitter.emitInt32AbiWrapper(fn, symbol, int32Abi);
+  if (emitter.keepExports && emitter.exportedFunctions.has(fn.name)) {
+    const extParams = fn.params.map((p, index) =>
+      int32Abi?.params[index]
+        ? `i32 %a${index}`
+        : int32Abi?.uint64Params?.[index]
+          ? `i64 %a${index}`
+          : `${emitter.llType(p.type)} %a${index}`,
+    );
+    const extArgs = fn.params.map((p, index) =>
+      int32Abi?.params[index]
+        ? `i32 %a${index}`
+        : int32Abi?.uint64Params?.[index]
+          ? `i64 %a${index}`
+          : `${emitter.llType(p.type)} %a${index}`,
+    );
+    const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
+    const extSym = /^[A-Za-z_][A-Za-z0-9_]*$/.test(fn.name) ? fn.name : `"${fn.name}"`;
+    const callLine =
+      ret === "void"
+        ? `  tail call void @${targetSym}(${extArgs.join(", ")})\n  ret void`
+        : `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})\n  ret ${ret} %r`;
+    body += `\ndefine ${ret} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${callLine}\n}`;
+  }
   if (emitter.integerClones.members.has(fn.name)) {
     const cloneHost = emitter.integerCloneHost();
     body += "\n" + emitIntegerClone(fn, cloneHost, emitter.stackChecks?.has(fn.name) === true);

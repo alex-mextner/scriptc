@@ -1,6 +1,7 @@
 import { arrayClassDescriptor } from "./classes.js";
 import { mangleRecordNew } from "../mangle.js";
 import { emitBigIntWrap } from "./bigint-wrap.js";
+import { emitUInt64LibCall } from "./uint64-values.js";
 import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
 import { borrowsIteratorInputs, borrowsJsonInputs } from "./checked-value-lifetimes.js";
 import { emitTlsLibCall } from "./lib-tls.js";
@@ -1581,6 +1582,8 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     if (sym) return host.own({ name: host.retainFrame(sym, e.type), type: e.type });
   }
   if (e.fn.startsWith("bigint.")) {
+    const u64 = emitUInt64LibCall(host, e);
+    if (u64) return u64;
     // Small-value operator trees run in 64-bit registers (bigint-wrap.ts).
     const fused = emitBigIntWrap(host, e);
     if (fused) return fused;

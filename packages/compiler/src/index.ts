@@ -1355,7 +1355,8 @@ async function prepareExecutableInput(
         ...(await readFunctionLayout(opts)),
         pointerBits: buildPlatform === "wasi" ? 32 : 64,
         wasi: buildPlatform === "wasi",
-        runtimeAbiMarker: outputKind === "obj",
+        runtimeAbiMarker: outputKind === "obj" && opts.keepExports !== true,
+        ...(opts.keepExports === true ? { keepExports: true, omitMain: true } : {}),
         // Textual output shows the code an executable gets; objects keep
         // the pending flag, since their link may not add an unwinder.
         unwindAbi: buildPlatform === "linux" && outputKind !== "obj",

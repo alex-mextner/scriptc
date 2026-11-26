@@ -301,6 +301,7 @@ export function canBorrowCallArgument(emitter: LlEmitter, value: IrExpr): boolea
   // finishes (see emitReadReceiver).
   if (value.kind === "chainRecv") return emitter.chainSlots.has(value.id);
   if (value.kind !== "varRef") return false;
+  if (emitter.uint64Locals.has(value.localId)) return false;
   const binding = emitter.binding(value.localId);
   // A module constant owns its value for the rest of the program.
   if (binding.kind === "global") return emitter.stableGlobals.has(value.localId);
@@ -324,6 +325,7 @@ export function canBorrowReceiver(emitter: LlEmitter, e: IrExpr): boolean {
     case "chainRecv":
       return emitter.chainSlots.has(e.id);
     case "varRef": {
+      if (emitter.uint64Locals.has(e.localId)) return false;
       const binding = emitter.binding(e.localId);
       return (
         binding.kind !== "boxed" ||
