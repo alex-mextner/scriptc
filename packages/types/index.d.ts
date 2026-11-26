@@ -24,6 +24,14 @@
  * changes behave as in JavaScript. */
 export type Int32 = number;
 
+/** A bigint that is always an unsigned 64-bit integer (`0n <= x < 2n ** 64n`).
+ * scriptc stores `UInt64` locals, parameters and function results in unboxed
+ * 64-bit integer (`i64`) registers and lowers arithmetic, bitwise operations,
+ * comparisons and `BigInt(x)` conversions directly to native `i64` instructions
+ * without heap allocation or reference counting. Crossing into a plain `bigint`
+ * boundary boxes once; `Number(u64)` lowers to `uitofp i64 to double`. */
+export type UInt64 = bigint;
+
 /** Return-type wrapper: the function never throws. scriptc proves that no
  * throw, throwing call or throwing operation can escape the function, or
  * reports the path that can throw. Callers then need no exception checks

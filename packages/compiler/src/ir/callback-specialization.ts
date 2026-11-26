@@ -562,6 +562,9 @@ function copyContracts(contracts: IrContracts, sourceOf: ReadonlyMap<string, str
   if (contracts.int32Params) out.int32Params = keyed(contracts.int32Params);
   if (contracts.int32Returns) out.int32Returns = keyed(contracts.int32Returns);
   if (contracts.int32Locals) out.int32Locals = keyed(contracts.int32Locals);
+  if (contracts.uint64Params) out.uint64Params = keyed(contracts.uint64Params);
+  if (contracts.uint64Returns) out.uint64Returns = keyed(contracts.uint64Returns);
+  if (contracts.uint64Locals) out.uint64Locals = keyed(contracts.uint64Locals);
   if (contracts.noThrow) out.noThrow = keyed(contracts.noThrow);
   return out;
 }

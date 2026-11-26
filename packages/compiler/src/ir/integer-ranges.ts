@@ -466,6 +466,10 @@ export function analyzeIntegerRangeFacts(
             }
             return null;
           }
+          case "intrinsic": {
+            if (e.name === "experimental.comptimeHoleU32") return UNSIGNED;
+            return null;
+          }
           case "ternary": {
             const yes = value(e.then),
               no = value(e.else_);
@@ -807,6 +811,11 @@ export function analyzeIntegerRangeFacts(
         body(e.stmts, facts);
         range = expr(e.result, facts);
         break;
+      case "intrinsic": {
+        for (const a of e.args) expr(a, facts);
+        if (e.name === "experimental.comptimeHoleU32") range = UNSIGNED;
+        break;
+      }
       case "libCall": {
         const args = e.args.map((a) => expr(a, facts));
         if (e.fn === "math.imul") range = SIGNED;
@@ -1115,10 +1124,16 @@ export function analyzeIntegerRangeFacts(
           for (const [id, range] of guarded) set(loop, id, range);
           const header = new Map(loop);
           expr(s.cond, header);
-          if (s.kind === "while") {
-            refine(s.cond, true, header);
-            body(s.body, header);
-          } else body(s.body, new Map(loop));
+          const previousCounters = counterRanges;
+          if (guarded.size > 0) counterRanges = new Map([...counterRanges, ...guarded]);
+          try {
+            if (s.kind === "while") {
+              refine(s.cond, true, header);
+              body(s.body, header);
+            } else body(s.body, new Map(loop));
+          } finally {
+            counterRanges = previousCounters;
+          }
           havocWith(facts, [s], facts, guarded);
           for (const [id, range] of guarded) set(facts, id, range);
           if (assumed) {

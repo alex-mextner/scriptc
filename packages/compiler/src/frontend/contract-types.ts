@@ -28,6 +28,7 @@ export const SINGLE_OWNER_MARKER = "SingleOwner";
 
 export type ContractMarker =
   | "Int32"
+  | "UInt64"
   | "NoThrow"
   | "Immutable"
   | "Acyclic"
@@ -36,6 +37,7 @@ export type ContractMarker =
   | typeof SINGLE_OWNER_MARKER;
 const MARKERS: ReadonlySet<string> = new Set([
   "Int32",
+  "UInt64",
   "NoThrow",
   "Immutable",
   "Acyclic",
@@ -524,9 +526,11 @@ function unsupported(out: ContractAnnotations, node: ts.Node, marker: ContractMa
       ? "NoThrow wraps a function's written return type"
       : marker === "Int32"
         ? "Int32 and Int32[] are checked on parameters, variables, class instance fields and function results"
-        : marker === "ProgramLifetime"
-          ? "ProgramLifetime is checked in the implements clause of a class declaration"
-          : "Immutable is checked on parameters, variables, class instance fields and function results";
+        : marker === "UInt64"
+          ? "UInt64 is checked on parameters, variables and function results"
+          : marker === "ProgramLifetime"
+            ? "ProgramLifetime is checked in the implements clause of a class declaration"
+            : "Immutable is checked on parameters, variables, class instance fields and function results";
   out.diagnostics.push(
     contractDiag(
       "SC7006",

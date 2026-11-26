@@ -1,0 +1,418 @@
+import { expect, test } from "vitest";
+import {
+  BIGINT_T,
+  BOOL,
+  F64,
+  STRING,
+  VOID,
+  bytesOf,
+  type IrExpr,
+  type IrFunction,
+  type IrModule,
+  type IrStmt,
+} from "../../ir/ir.js";
+import { analyzeIntegerRanges } from "../../ir/integer-ranges.js";
+import { validateModule } from "../../ir/validate.js";
+import { findBytesBounds } from "./bytes-bounds.js";
+import { emitLlvmModule } from "./emitter.js";
+
+const loc = { file: "uint64-stencils.ts", start: 0, end: 0 };
+const num = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
+const bool = (value: boolean): IrExpr => ({ kind: "boolLit", value, type: BOOL, loc });
+const str = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+const ref = (localId: string, type: IrExpr["type"] = F64): IrExpr => ({
+  kind: "varRef",
+  localId,
+  type,
+  loc,
+});
+const bigLit = (value: string): IrExpr => ({
+  kind: "libCall",
+  fn: "bigint.parse",
+  args: [str(value)],
+  type: BIGINT_T,
+  loc,
+});
+const bin = (
+  op: Extract<IrExpr, { kind: "bin" }>["op"],
+  left: IrExpr,
+  right: IrExpr,
+  type: IrExpr["type"] = F64,
+): IrExpr => ({
+  kind: "bin",
+  op,
+  left,
+  right,
+  type,
+  loc,
+});
+
+test("UInt64 locals, params, returns, arithmetic and Number() lower to unboxed i64", () => {
+  const sumKernel: IrFunction = {
+    name: "u64Kernel",
+    params: [
+      { localId: "init", name: "init", type: BIGINT_T },
+      { localId: "x", name: "x", type: F64 },
+    ],
+    locals: [
+      { id: "init", name: "init", type: BIGINT_T, mutable: false },
+      { id: "x", name: "x", type: F64, mutable: false },
+      { id: "acc", name: "acc", type: BIGINT_T, mutable: true },
+    ],
+    returnType: BIGINT_T,
+    body: [
+      {
+        kind: "varDecl",
+        localId: "acc",
+        init: {
+          kind: "libCall",
+          fn: "bigint.add",
+          args: [
+            ref("init", BIGINT_T),
+            {
+              kind: "libCall",
+              fn: "bigint.mul",
+              args: [
+                {
+                  kind: "libCall",
+                  fn: "bigint.fromF64",
+                  args: [bin(">>>", ref("x"), num(0))],
+                  type: BIGINT_T,
+                  loc,
+                },
+                bigLit("3"),
+              ],
+              type: BIGINT_T,
+              loc,
+            },
+          ],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      { kind: "return", value: ref("acc", BIGINT_T), loc },
+    ],
+    loc,
+  };
+  const caller: IrFunction = {
+    name: "main",
+    params: [],
+    locals: [
+      { id: "r", name: "r", type: BIGINT_T, mutable: false },
+      { id: "boxed", name: "boxed", type: BIGINT_T, mutable: false },
+      { id: "d", name: "d", type: F64, mutable: false },
+      { id: "isNeg", name: "isNeg", type: BOOL, mutable: false },
+    ],
+    returnType: VOID,
+    body: [
+      {
+        kind: "varDecl",
+        localId: "r",
+        init: {
+          kind: "call",
+          callee: "u64Kernel",
+          args: [bigLit("7"), num(5)],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "varDecl",
+        localId: "d",
+        init: {
+          kind: "libCall",
+          fn: "bigint.toF64",
+          args: [ref("r", BIGINT_T)],
+          type: F64,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "varDecl",
+        localId: "isNeg",
+        init: {
+          kind: "libCall",
+          fn: "bigint.eq",
+          args: [
+            ref("r", BIGINT_T),
+            {
+              kind: "libCall",
+              fn: "bigint.neg",
+              args: [bigLit("1")],
+              type: BIGINT_T,
+              loc,
+            },
+          ],
+          type: BOOL,
+          loc,
+        },
+        loc,
+      },
+      // Crossing into plain boxed `bigint` local boxes once via @scr_bigint_from_mag64.
+      { kind: "varDecl", localId: "boxed", init: ref("r", BIGINT_T), loc },
+      { kind: "return", value: null, loc },
+    ],
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [caller, sumKernel],
+    contracts: {
+      uint64Params: ["u64Kernel\0init"],
+      uint64Returns: ["u64Kernel"],
+      uint64Locals: ["u64Kernel\0acc", "main\0r"],
+    },
+  };
+  expect(validateModule(mod)).toEqual([]);
+  const ll = emitLlvmModule(mod);
+  expect(ll).toMatch(/define internal i64 @sc_b?f_u64Kernel\.i32\(i64 %/);
+  const kernelStart = ll.search(/define internal i64 @sc_b?f_u64Kernel\.i32/);
+  const kernelIr = ll.slice(kernelStart, ll.indexOf("\n}\n", kernelStart));
+  expect(kernelIr).toContain("zext i32 ");
+  expect(kernelIr).toContain("mul i64 ");
+  expect(kernelIr).toContain("add i64 ");
+  expect(kernelIr).not.toContain("@scr_bigint_");
+  expect(ll).toContain("uitofp i64 ");
+  expect(ll).toContain("call ptr @scr_bigint_from_mag64(i64 ");
+  expect(ll).not.toContain("@scr_bigint_eq");
+});
+
+test("UInt64 DataView getBigUint64 lowers to direct load i64 (+ bswap for big-endian)", () => {
+  const fn: IrFunction = {
+    name: "read64",
+    params: [{ localId: "dv", name: "dv", type: bytesOf("u8") }],
+    locals: [
+      { id: "dv", name: "dv", type: bytesOf("u8"), mutable: false },
+      { id: "le", name: "le", type: BIGINT_T, mutable: false },
+      { id: "be", name: "be", type: BIGINT_T, mutable: false },
+    ],
+    returnType: BIGINT_T,
+    body: [
+      {
+        kind: "varDecl",
+        localId: "le",
+        init: {
+          kind: "libCall",
+          fn: "bigint.dataViewGet",
+          args: [ref("dv", bytesOf("u8")), num(0), bool(false), bool(true)],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "varDecl",
+        localId: "be",
+        init: {
+          kind: "libCall",
+          fn: "bigint.dataViewGet",
+          args: [ref("dv", bytesOf("u8")), num(8), bool(false), bool(false)],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "return",
+        value: {
+          kind: "libCall",
+          fn: "bigint.xor",
+          args: [ref("le", BIGINT_T), ref("be", BIGINT_T)],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+    ],
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "read64",
+    functions: [fn],
+    contracts: {
+      uint64Returns: ["read64"],
+      uint64Locals: ["read64\0le", "read64\0be"],
+    },
+  };
+  expect(validateModule(mod)).toEqual([]);
+  const ll = emitLlvmModule(mod);
+  expect(ll).toContain("load i64, ptr ");
+  expect(ll).toContain("call i64 @llvm.bswap.i64(i64 ");
+  expect(ll).toContain("xor i64 ");
+});
+
+test("binary search while (lo < hi) keeps lo, hi, mid in exact int32 ranges and LLVM i32 slots", () => {
+  const midExpr = bin("|", bin("+", ref("lo"), bin(">>>", bin("-", ref("hi"), ref("lo")), num(1))), num(0));
+  const midUse = ref("mid");
+  const loUse = ref("lo");
+  const hiUse = ref("hi");
+  const fn: IrFunction = {
+    name: "lowerBound",
+    params: [{ localId: "n", name: "n", type: F64 }],
+    locals: [
+      { id: "n", name: "n", type: F64, mutable: false },
+      { id: "lo", name: "lo", type: F64, mutable: true },
+      { id: "hi", name: "hi", type: F64, mutable: true },
+      { id: "mid", name: "mid", type: F64, mutable: true },
+    ],
+    returnType: F64,
+    body: [
+      { kind: "varDecl", localId: "lo", init: num(0), loc },
+      { kind: "varDecl", localId: "hi", init: bin("|", ref("n"), num(0)), loc },
+      {
+        kind: "while",
+        cond: bin("<", loUse, hiUse, BOOL),
+        body: [
+          { kind: "varDecl", localId: "mid", init: midExpr, loc },
+          {
+            kind: "if",
+            cond: bin("<", midUse, num(100), BOOL),
+            then: [{ kind: "assign", localId: "lo", value: bin("+", ref("mid"), num(1)), loc }],
+            else_: [{ kind: "assign", localId: "hi", value: ref("mid"), loc }],
+            loc,
+          },
+        ],
+        loc,
+      },
+      { kind: "return", value: ref("lo"), loc },
+    ],
+    loc,
+  };
+  const ranges = analyzeIntegerRanges(fn);
+  expect(ranges.get(loUse)).toEqual({ min: 0, max: 2147483647 });
+  expect(ranges.get(hiUse)).toEqual({ min: -2147483648, max: 2147483647 });
+  expect(ranges.get(midUse)).toEqual({ min: -2147483648, max: 2147483647 });
+  const ll = emitLlvmModule({
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "lowerBound",
+    functions: [fn],
+  });
+  expect(ll).toContain("%sc_l_lo = alloca i32");
+  expect(ll).toContain("%sc_l_hi = alloca i32");
+  expect(ll).toContain("%sc_l_mid = alloca i32");
+  const loopIr = ll.slice(ll.indexOf("loop.c4:"));
+  expect(loopIr).not.toContain("uint32.coerce");
+  expect(loopIr).not.toContain("fptosi");
+  expect(loopIr).not.toContain("fadd double");
+  expect(loopIr).not.toContain("fsub double");
+});
+
+test("comptimeHoleU32 emits ARM64 movz/movk inline asm and --keep-exports emits global symbol without main", () => {
+  const stencilFn: IrFunction = {
+    name: "stencilAdd",
+    params: [{ localId: "x", name: "x", type: F64 }],
+    locals: [
+      { id: "x", name: "x", type: F64, mutable: false },
+      { id: "hole", name: "hole", type: F64, mutable: false },
+    ],
+    returnType: F64,
+    body: [
+      {
+        kind: "varDecl",
+        localId: "hole",
+        init: {
+          kind: "intrinsic",
+          name: "experimental.comptimeHoleU32",
+          args: [num(0xbeef), num(0xcafe)],
+          type: F64,
+          loc,
+        },
+        loc,
+      },
+      { kind: "return", value: bin("|", bin("+", ref("x"), ref("hole")), num(0)), loc },
+    ],
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "stencilAdd",
+    functions: [stencilFn],
+    exportedFunctions: ["stencilAdd"],
+    contracts: {
+      int32Params: ["stencilAdd\0x"],
+      int32Returns: ["stencilAdd"],
+    },
+  };
+  expect(validateModule(mod)).toEqual([]);
+  const arm64Ll = emitLlvmModule(mod, {
+    targetTriple: "arm64-apple-darwin",
+    keepExports: true,
+    omitMain: true,
+  });
+  expect(arm64Ll).toContain(
+    'call i32 asm "movz ${0:w}, #0xBEEF\\0A\\09movk ${0:w}, #0xCAFE, lsl #16", "=r"()',
+  );
+  expect(arm64Ll).toMatch(/define i32 @stencilAdd\(i32 %a0\)/);
+  expect(arm64Ll).not.toMatch(/define i32 @main\(/);
+
+  const x64Ll = emitLlvmModule(mod, {
+    targetTriple: "x86_64-unknown-linux-gnu",
+    keepExports: true,
+    omitMain: true,
+  });
+  expect(x64Ll).not.toContain('asm "movz');
+  // 0xCAFEBEEF stored into i32 slot as signed i32 (-889274641)
+  expect(x64Ll).toContain("store i32 -889274641, ptr %sc_l_hole");
+});
+
+test("findBytesBounds elides bounds checks on arr[idx & mask] when mask === arr.length - 1 and arr is non-empty", () => {
+  const u32 = bytesOf("u32");
+  const lenExpr: IrExpr = {
+    kind: "bytesIntrinsic",
+    method: "length",
+    receiver: ref("slots", u32),
+    args: [],
+    type: F64,
+    loc,
+  };
+  const readExpr: IrExpr = {
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: ref("slots", u32),
+    args: [bin("&", ref("idx"), ref("mask"))],
+    type: F64,
+    loc,
+  };
+  const fn: IrFunction = {
+    name: "probe",
+    params: [
+      { localId: "slots", name: "slots", type: u32 },
+      { localId: "idx", name: "idx", type: F64 },
+    ],
+    locals: [
+      { id: "slots", name: "slots", type: u32, mutable: false },
+      { id: "idx", name: "idx", type: F64, mutable: false },
+      { id: "mask", name: "mask", type: F64, mutable: false },
+    ],
+    returnType: F64,
+    body: [
+      {
+        kind: "if",
+        cond: bin("===", lenExpr, num(0), BOOL),
+        then: [{ kind: "return", value: num(-1), loc }],
+        else_: [],
+        loc,
+      },
+      {
+        kind: "varDecl",
+        localId: "mask",
+        init: bin("|", bin("-", lenExpr, num(1)), num(0)),
+        loc,
+      },
+      { kind: "return", value: readExpr, loc },
+    ] as IrStmt[],
+    loc,
+  };
+  const ranges = analyzeIntegerRanges(fn);
+  const proved = findBytesBounds(fn, ranges);
+  expect(proved.has(readExpr)).toBe(true);
+});

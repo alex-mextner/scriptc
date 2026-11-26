@@ -70,6 +70,8 @@ import {
   markWrappingOperands,
 } from "./wrapping-sums.js";
 import { emitPowF64, emitPowerOfTwoQuotient, isPowerOfTwoCall } from "./lib-filesystem.js";
+import { boxUInt64, emitUInt64, emitUInt64Compare } from "./uint64-values.js";
+import { mangleLocal } from "../mangle.js";
 
 /** The signed integer predicates of the number compares. */
 const INTEGER_COMPARES: Record<string, string> = {
@@ -107,8 +109,14 @@ function emitIntegerOrNaNCompare(
   const lr = li?.range ?? integerOrNaNRange(host, e.left),
     rr = ri?.range ?? integerOrNaNRange(host, e.right);
   if (!lr || !rr) return null;
-  const signed = withinInt32(lr) && withinInt32(rr);
-  if (!signed && !(withinUint32(lr) && withinUint32(rr))) return null;
+  const lSigned = withinInt32(lr);
+  const rSigned = withinInt32(rr);
+  const lUnsigned = withinUint32(lr);
+  const rUnsigned = withinUint32(rr);
+  const signed32 = lSigned && rSigned;
+  const unsigned32 = lUnsigned && rUnsigned;
+  const mixed64 = !signed32 && !unsigned32 && (lSigned || lUnsigned) && (rSigned || rUnsigned);
+  if (!signed32 && !unsigned32 && !mixed64) return null;
   const bits = (value: LlValue, integer: LlInteger | null): string | undefined =>
     integer ? narrowInteger(host, integer) : value.uint32;
   const left = bits(l, li),
@@ -116,18 +124,29 @@ function emitIntegerOrNaNCompare(
   if (left === undefined || right === undefined) return null;
   const B = host.B;
   const compare = B.tmp();
-  B.line(
-    `${compare} = icmp ${(signed ? INTEGER_COMPARES : UNSIGNED_COMPARES)[e.op]} i32 ${left}, ${right}`,
-  );
+  if (mixed64) {
+    const lw = l.nanInteger && !li ? l.nanInteger : B.tmp();
+    if (lw !== l.nanInteger || li) B.line(`${lw} = ${lSigned ? "sext" : "zext"} i32 ${left} to i64`);
+    const rw = r.nanInteger && !ri ? r.nanInteger : B.tmp();
+    if (rw !== r.nanInteger || ri) B.line(`${rw} = ${rSigned ? "sext" : "zext"} i32 ${right} to i64`);
+    B.line(`${compare} = icmp ${INTEGER_COMPARES[e.op]} i64 ${lw}, ${rw}`);
+  } else {
+    B.line(
+      `${compare} = icmp ${(signed32 ? INTEGER_COMPARES : UNSIGNED_COMPARES)[e.op]} i32 ${left}, ${right}`,
+    );
+  }
   let result = compare;
   for (const [value, integer] of [
     [l, li],
     [r, ri],
   ] as const) {
-    if (integer) continue;
-    const ordered = B.tmp(),
-      combined = B.tmp();
-    B.line(`${ordered} = fcmp ord double ${value.name}, 0.0`);
+    if (integer || value.ordered === "true") continue;
+    const ordered = value.ordered ?? (() => {
+      const t = B.tmp();
+      B.line(`${t} = fcmp ord double ${value.name}, 0.0`);
+      return t;
+    })();
+    const combined = B.tmp();
     if (e.op === "!==") {
       const unordered = B.tmp();
       B.line(`${unordered} = xor i1 ${ordered}, true`);
@@ -213,6 +232,11 @@ export function emitLiteralExpr(
         const bits = B.tmp();
         B.line(`${bits} = load i32, ptr ${host.binding(e.localId).slot}`);
         return host.int32LocalValue(e.localId, bits, e.type);
+      }
+      if (host.uint64Locals.has(e.localId)) {
+        const bits = B.tmp();
+        B.line(`${bits} = load i64, ptr %${mangleLocal(e.localId)}`);
+        return boxUInt64(host, bits, e.type);
       }
       const b = host.binding(e.localId);
       if (b.kind === "global") host.checkGlobalTdz(e.localId);
@@ -361,6 +385,18 @@ export function emitOperatorExpr(
   const B = host.B;
   switch (e.kind) {
     case "bin": {
+      // Unboxed UInt64 relational comparisons: `bigint.cmp(a, b) <op> 0` -> `icmp ult/ule/ugt/uge i64`.
+      if (
+        (e.op === "<" || e.op === "<=" || e.op === ">" || e.op === ">=") &&
+        e.left.kind === "libCall" &&
+        e.left.fn === "bigint.cmp" &&
+        e.left.args.length === 2 &&
+        e.right.kind === "numLit" &&
+        e.right.value === 0
+      ) {
+        const cmp = emitUInt64Compare(host, e.op, e.left.args[0]!, e.left.args[1]!);
+        if (cmp !== null) return { name: cmp, type: e.type };
+      }
       // UTF-8 and UTF-16 disagree on length, but agree exactly on zero.
       // A literal comparison has no second operand effects; evaluate the
       // receiver once and keep its normal ownership through the load.
@@ -661,7 +697,15 @@ export function emitOperatorExpr(
       if (e.op === "~") markWrappingOperands(host, e.operand);
       const v = host.emitExpr(e.operand);
       const t = B.tmp();
-      if (e.op === "-") B.line(`${t} = fneg double ${v.name}`);
+      if (e.op === "-") {
+        B.line(`${t} = fneg double ${v.name}`);
+        const vi = exactInteger(host, v, e.operand);
+        if (vi && vi.range.min >= -2147483647 && vi.range.max <= 2147483647) {
+          const neg32 = B.tmp();
+          B.line(`${neg32} = sub i32 0, ${narrowInteger(host, vi)}`);
+          return { name: t, type: e.type, uint32: neg32 };
+        }
+      }
       else if (e.op === "!") B.line(`${t} = xor i1 ${v.name}, true`);
       else {
         const value = host.emitToUint32(v.name, e.operand, v.uint32);
@@ -773,6 +817,11 @@ export function emitOperatorExpr(
       const self = matchStringSelfConcat(e.localId, e.value);
       if (self) return host.emitStringSelfConcatAssign(e.localId, self.left, self.suffix, true);
       const b = host.binding(e.localId);
+      if (host.uint64Locals.has(e.localId)) {
+        const bits = emitUInt64(host, e.value);
+        B.line(`store i64 ${bits}, ptr %${mangleLocal(e.localId)}`);
+        return boxUInt64(host, bits, e.type);
+      }
       const v = host.emitExpr(e.value);
       if (host.storeInt32Local(e.localId, v, e.value)) return v;
       if (b.kind === "global") host.checkGlobalTdz(e.localId);

@@ -351,6 +351,8 @@ class ContractChecker {
     elements.analyze();
     const int32 = new Int32Contracts(this, elements);
     int32.run();
+    const uint64 = new UInt64Contracts(this);
+    uint64.run();
     const immutable = new ImmutableContracts(this);
     immutable.run();
     if (this.diagnostics.length > 0)
@@ -1008,9 +1010,10 @@ class Int32Contracts {
         return out;
       };
       const calls = functionCallFacts(mod, c.classes, subtree);
+      const exported = new Set(mod.exportedFunctions ?? []);
       for (const [key, note] of this.params) {
         const fnName = key.slice(0, key.indexOf("\0"));
-        if (calls.valueEscaped.has(fnName))
+        if (calls.valueEscaped.has(fnName) && !exported.has(fnName))
           this.refuse(
             note,
             `'${c.displayName(fnName)}' is used as a value (callback, class value or export), so its callers are not all visible`,
@@ -1159,6 +1162,87 @@ class Int32Contracts {
         e.type.kind === "f64" && withinInt32(elementRanges.get(fn.name)?.get(e));
       return proven(value) || this.elements.provenElement(fn, value, proven);
     });
+  }
+}
+
+/* ─────────────────────────────── UInt64 ────────────────────────────── */
+
+class UInt64Contracts {
+  private readonly params = new Map<string, ContractNote>();
+  private readonly returns = new Map<string, ContractNote>();
+  private readonly locals = new Map<string, ContractNote>();
+
+  constructor(private readonly c: ContractChecker) {}
+
+  run(): void {
+    const c = this.c;
+    for (const [key, list] of c.notes.functions) {
+      for (const note of list) {
+        if (note.marker !== "UInt64") continue;
+        for (const fn of c.functionsAt(key)) {
+          if (fn.async === true || fn.generator !== undefined) {
+            this.refuse(
+              note,
+              "async functions and generators return promises or iterators",
+              "annotate the awaited value where it is stored instead",
+            );
+            continue;
+          }
+          if (fn.returnType.kind !== "bigint") {
+            this.refuse(
+              note,
+              "the result is not a plain bigint",
+              "write UInt64 only on a bigint result",
+            );
+            continue;
+          }
+          this.returns.set(fn.name, note);
+        }
+      }
+    }
+    for (const [key, note] of c.notes.bindings) {
+      if (note.marker !== "UInt64") continue;
+      for (const b of c.bindingsOf(key)) {
+        const type = b.fn
+          ? b.fn.locals.find((l) => l.id === b.id)?.type
+          : c.mod.globals?.find((g) => g.id === b.id)?.type;
+        if (type?.kind !== "bigint") {
+          this.refuse(
+            note,
+            "the binding is not a plain bigint (optional and union types are not uint64 slots)",
+            "declare it as a required UInt64",
+          );
+          continue;
+        }
+        if (b.fn === null) {
+          this.locals.set(`\0${b.id}`, note);
+          continue;
+        }
+        this.locals.set(`${b.fn.name}\0${b.id}`, note);
+        if (b.fn.params.some((p) => p.localId === b.id))
+          this.params.set(`${b.fn.name}\0${b.id}`, note);
+      }
+    }
+    for (const [, note] of c.notes.fields) {
+      if (note.marker !== "UInt64") continue;
+      this.refuse(
+        note,
+        "UInt64 is checked on parameters, variables and function results",
+        "use UInt64 on local variables, parameters or function return types",
+      );
+    }
+    c.record("uint64Params", [...this.params.keys()]);
+    c.record("uint64Returns", [...this.returns.keys()]);
+    c.record("uint64Locals", [...this.locals.keys()]);
+  }
+
+  private refuse(note: ContractNote, why: string, hint: string): void {
+    this.c.report(
+      "SC7003",
+      note.loc,
+      `the UInt64 contract on '${note.name}' cannot be checked: ${why}`,
+      hint,
+    );
   }
 }
 

@@ -138,6 +138,10 @@ export interface CompileBaseOptions {
    * request a refusal (design invariant I2). Until demotion lands both modes
    * compile exactly as before. */
   tier?: TierMode;
+  /** `--keep-exports`: keep entry-module `export function` declarations alive
+   * and emit them as global `T` symbols with native scalar ABI in
+   * `--emit=obj`/`--emit=asm`/`--emit=llvm` (for copy-and-patch stencils). */
+  keepExports?: boolean;
 }
 
 /** Executable compile options. This remains the compatibility type for the

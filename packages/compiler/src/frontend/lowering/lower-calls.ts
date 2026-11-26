@@ -56,6 +56,7 @@ import { dynUndefinedExpr, nodeThrowExpr, countedFor, numLit, varRef } from "../
 import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
+import { experimentalImportOf } from "../experimental-import.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
 import { lowerIslandSuperCall, lowerIslandSuperMethodCall } from "./lower-node-island.js";
 import { lowerNodeApiCall } from "./lower-node-island.js";
@@ -1676,6 +1677,25 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         lowerer.noLowering(`publish with ${expr.arguments.nodes.length} arguments`, expr);
       const value = lowerer.lowerExpr(expr.arguments.nodes[0]!);
       return { kind: "intrinsic", name: "threads.publish", args: [value], type: value.type, loc };
+    }
+    if (experimentalImportOf(lowerer.program, named) === "comptimeHoleU32") {
+      if (
+        expr.arguments.nodes.length !== 2 ||
+        ts.isSpreadElement(expr.arguments.nodes[0]!) ||
+        ts.isSpreadElement(expr.arguments.nodes[1]!)
+      )
+        lowerer.noLowering(`comptimeHoleU32 requires 2 numeric arguments`, expr);
+      const tagLo = lowerer.lowerExpr(expr.arguments.nodes[0]!);
+      const tagHi = lowerer.lowerExpr(expr.arguments.nodes[1]!);
+      if (tagLo.type.kind !== "f64" || tagHi.type.kind !== "f64")
+        lowerer.noLowering(`comptimeHoleU32 arguments must be numbers`, expr);
+      return {
+        kind: "intrinsic",
+        name: "experimental.comptimeHoleU32",
+        args: [tagLo, tagHi],
+        type: F64,
+        loc,
+      };
     }
     const bi = lowerer.builtinImportOf(named);
     if (bi) return lowerBuiltinCall(lowerer, expr, bi, loc);

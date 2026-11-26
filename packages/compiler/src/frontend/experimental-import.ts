@@ -15,7 +15,8 @@ export type ExperimentalMember =
   | "ThreadSlots"
   | "parallelInto"
   | "parallelReduce"
-  | "parallelFor";
+  | "parallelFor"
+  | "comptimeHoleU32";
 
 /** The @scriptc/experimental export an identifier is a named-import binding of. */
 export function experimentalImportOf(
@@ -39,7 +40,8 @@ export function experimentalImportOf(
     member === "ThreadSlots" ||
     member === "parallelInto" ||
     member === "parallelReduce" ||
-    member === "parallelFor"
+    member === "parallelFor" ||
+    member === "comptimeHoleU32"
     ? member
     : null;
 }

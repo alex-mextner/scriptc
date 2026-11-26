@@ -348,6 +348,15 @@ function emitScopedBytesGet(
   // Any invalid index traps (the array runtime's discipline).
   if (!invalidNaN)
     return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned);
+  // Proven in-bounds with an exact integer index: no invalid branch is reachable.
+  if (inBounds && alwaysExactInteger(host, index, exactInteger(host, index, expr)) !== null) {
+    const loaded = emitBytesLoad(host, elem, receiver, index, expr, true, undefined, owned);
+    if (loaded.uint32 === undefined) return { ...loaded, ordered: "true" };
+    const signed = elem === "i8" || elem === "i16" || elem === "i32";
+    const integer = B.tmp();
+    B.line(`${integer} = ${signed ? "sext" : "zext"} i32 ${loaded.uint32} to i64`);
+    return { ...loaded, ordered: "true", nanInteger: integer };
+  }
   // The numeric view of an ordinary read: an invalid index never touches
   // storage and reads as NaN — ToNumber of Node's undefined.
   const invalid = B.newLabel("bytes.read.invalid");

@@ -1349,6 +1349,9 @@ export interface IrModule {
    * modules keep their custom sections (otherwise they carry none, and
    * debug sections cost nothing). */
   wasmCustomSections?: boolean;
+  /** `--keep-exports`: entry module's exported function names kept alive and
+   * emitted as global symbols in `--emit=obj`/`--emit=asm`/`--emit=llvm`. */
+  exportedFunctions?: string[];
 }
 
 /** A WebAssembly module whose bytes the build saw, validated within the
@@ -1381,6 +1384,12 @@ export interface IrContracts {
   /** Int32 locals (`${function}\0${localId}`, including every capture of a
    * captured binding) and module globals (`\0${globalId}`). */
   int32Locals?: string[];
+  /** UInt64 parameters: `${function}\0${localId}`. */
+  uint64Params?: string[];
+  /** Functions whose result is an unboxed unsigned 64-bit integer (UInt64). */
+  uint64Returns?: string[];
+  /** UInt64 locals (`${function}\0${localId}`) and module globals (`\0${globalId}`). */
+  uint64Locals?: string[];
   /** Number-array slots whose arrays hold only int32 elements (Int32[]):
    * every element store into any array that can reach them was proven an
    * int32, so a present element read through them is an int32 (holes and
@@ -4471,6 +4480,10 @@ export type IrExpr =
         /* @scriptc/threads publish(value): one argument, the result is the
          * same value (and type); its graph becomes immortal and immutable. */
         | "threads.publish"
+        /* @scriptc/experimental comptimeHoleU32(tagLo, tagHi): emits an ARM64
+         * `movz`/`movk` 32-bit immediate hole for copy-and-patch stencils, or
+         * the packed u32 constant on non-ARM64 targets. */
+        | "experimental.comptimeHoleU32"
         /* LifetimeRegion (@scriptc/experimental), in modules with
          * lifetimeRegions: region.create () → f64, a fresh region id;
          * region.enter (f64 id) → void makes it the thread's current

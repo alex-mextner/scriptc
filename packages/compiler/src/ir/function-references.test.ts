@@ -227,6 +227,9 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "contracts.int32Params[]": "other",
   "contracts.int32Returns[]": "fact",
   "contracts.int32Locals[]": "other",
+  "contracts.uint64Params[]": "other",
+  "contracts.uint64Returns[]": "fact",
+  "contracts.uint64Locals[]": "other",
   "contracts.int32Elements[]": "other",
   "int32ArrayCandidates[]": "other",
   "contracts.noThrow[]": "fact",
@@ -239,6 +242,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "wasmModules[].bytes": "other",
   "wasmUntranslated[].sha256": "other",
   "wasmUntranslated[].reason": "other",
+  "exportedFunctions[]": "reference",
   "threadSlotKeys[]": "other",
   "weakKeys[]": "other",
   "foreignElementKeys[]": "other",
@@ -396,6 +400,10 @@ const REFERENCE_FIXTURES: Record<string, () => IrModule> = {
       exports: [{ symbol: "ref_target", fnName: TARGET, params: ["f64"], returns: "void" }],
       trapOverlays: [],
     },
+  }),
+  "exportedFunctions[]": () => ({
+    ...module(),
+    exportedFunctions: [TARGET],
   }),
 };
 

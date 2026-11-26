@@ -430,6 +430,14 @@ export function matchIntegerCountedForLoop(
       if ((numeric || e.method === "get") && offset && counter(offset)) useful = true;
     }
     if (
+      e.kind === "call" &&
+      e.callee.startsWith("%bytes.idxOr.") &&
+      e.args.length === 2 &&
+      e.args[0]!.type.kind === "bytes" &&
+      counter(e.args[1]!)
+    )
+      useful = true;
+    if (
       e.kind === "libCall" &&
       (e.fn === "math.imul" || e.fn === "math.clz32") &&
       e.args.some(counter)

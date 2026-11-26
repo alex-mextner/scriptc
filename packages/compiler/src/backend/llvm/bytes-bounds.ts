@@ -94,6 +94,15 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       const offset = left ? left.offset + (e.op === "+" ? e.right.value : -e.right.value) : NaN;
       if (left && Number.isSafeInteger(offset)) return { receiver: left.receiver, offset };
     }
+    if (
+      e.kind === "bin" &&
+      e.op === "|" &&
+      e.right.kind === "numLit" &&
+      e.right.value === 0
+    ) {
+      const left = extent(e.left, cache);
+      if (left && left.offset <= 0) return left;
+    }
     return null;
   }
   function affine(e: IrExpr, counter: string): number | null {
@@ -332,11 +341,69 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
         }
       : null;
   }
+  /** Receivers proven to have length >= 1 along the current path. */
+  const nonEmptyStack: Set<string>[] = [];
+  const isNonEmpty = (receiver: string): boolean => nonEmptyStack.some((s) => s.has(receiver));
+  function nonEmptyFromCond(cond: IrExpr): { thenReceivers: string[]; elseReceivers: string[] } {
+    const thenReceivers: string[] = [];
+    const elseReceivers: string[] = [];
+    if (cond.kind !== "bin") return { thenReceivers, elseReceivers };
+    const check = (lhs: IrExpr, op: string, rhs: IrExpr) => {
+      if (rhs.kind !== "numLit" || !Number.isFinite(rhs.value)) return;
+      const ext = extent(lhs, false);
+      if (!ext) return;
+      // L + offset >= 1 - offset means L >= 1.
+      // e.g. L > 0, L >= 1, L !== 0, L - 1 >= 0, L - 1 > -1 -> then non-empty
+      // e.g. L === 0, L <= 0, L < 1, L - 1 < 0 -> else non-empty
+      const thresh = rhs.value - ext.offset; // comparison is `L <op> thresh`
+      if (
+        (op === ">" && thresh >= 0) ||
+        (op === ">=" && thresh >= 1) ||
+        ((op === "!==" || op === "!=") && thresh === 0)
+      ) {
+        thenReceivers.push(ext.receiver);
+      } else if (
+        ((op === "===" || op === "==") && thresh === 0) ||
+        (op === "<=" && thresh === 0) ||
+        (op === "<" && thresh === 1)
+      ) {
+        elseReceivers.push(ext.receiver);
+      }
+    };
+    check(cond.left, cond.op, cond.right);
+    const flipped = FLIPPED[cond.op];
+    if (flipped) check(cond.right, flipped, cond.left);
+    return { thenReceivers, elseReceivers };
+  }
+  function maskedIndexSafe(receiver: string, index: IrExpr): boolean {
+    const inner =
+      index.kind === "bin" &&
+      index.op === ">>>" &&
+      index.right.kind === "numLit" &&
+      index.right.value === 0
+        ? index.left
+        : index;
+    if (inner.kind !== "bin" || inner.op !== "&") return false;
+    for (const side of [inner.left, inner.right]) {
+      const ext = extent(side, false);
+      if (!ext || ext.receiver !== receiver || ext.offset > -1) continue;
+      const r = ranges.get(side);
+      // If `mask = (L - k)` (k >= 1) is proven in [0, 0x7fffffff], then
+      // ToInt32(x) & ToInt32(mask) has sign bit 0 and is <= mask <= L - 1.
+      if (r && r.max <= 2147483647 && (r.min >= 0 || (ext.offset === -1 && isNonEmpty(receiver)))) {
+        return true;
+      }
+    }
+    return false;
+  }
   function access(node: Node, array: IrExpr, index: IrExpr, active: Bound[], width: number): void {
     const integer = ranges.get(index);
     let safe = false;
     if (array.kind === "varRef" && eligible(array.localId)) {
-      for (const bound of active) {
+      if (width === 1 && maskedIndexSafe(array.localId, index)) {
+        safe = true;
+      }
+      if (!safe) for (const bound of active) {
         if (array.localId !== bound.receiver) continue;
         if (!integer && !affineRange(index, bound)) continue;
         const offset = affine(index, bound.counter);
@@ -365,6 +432,12 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
     const numeric = byteNumberAccess(e);
     if (numeric && e.kind === "bytesIntrinsic")
       access(e, e.receiver, e.args[numeric.offsetArg]!, active, numeric.width);
+    if (
+      e.kind === "libCall" &&
+      (e.fn === "bigint.dataViewGet" || e.fn === "bigint.bufferRead") &&
+      e.args.length === 4
+    )
+      access(e, e.args[0]!, e.args[1]!, active, 8);
     return everyExprChild(
       e,
       (child) => expr(child, active),
@@ -440,12 +513,60 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
     }
     return bound;
   }
+  function exitsList(list: IrStmt[]): boolean {
+    if (list.length === 0) return false;
+    const last = list[list.length - 1]!;
+    return (
+      last.kind === "return" ||
+      last.kind === "throw" ||
+      last.kind === "break" ||
+      last.kind === "continue"
+    );
+  }
+  function stmtList(list: IrStmt[], active: Bound[]): boolean {
+    const scope = new Set<string>();
+    nonEmptyStack.push(scope);
+    try {
+      for (const s of list) {
+        if (s.kind === "if") {
+          expr(s.cond, active);
+          const { thenReceivers, elseReceivers } = nonEmptyFromCond(s.cond);
+          if (thenReceivers.length > 0) {
+            nonEmptyStack.push(new Set(thenReceivers));
+            stmtList(s.then, active);
+            nonEmptyStack.pop();
+          } else {
+            stmtList(s.then, active);
+          }
+          if (s.else_) {
+            if (elseReceivers.length > 0) {
+              nonEmptyStack.push(new Set(elseReceivers));
+              stmtList(s.else_, active);
+              nonEmptyStack.pop();
+            } else {
+              stmtList(s.else_, active);
+            }
+          }
+          if (exitsList(s.then) && (!s.else_ || !exitsList(s.else_))) {
+            for (const r of elseReceivers) scope.add(r);
+          } else if (s.else_ && exitsList(s.else_) && !exitsList(s.then)) {
+            for (const r of thenReceivers) scope.add(r);
+          }
+          continue;
+        }
+        stmt(s, active);
+      }
+      return true;
+    } finally {
+      nonEmptyStack.pop();
+    }
+  }
   function stmt(s: IrStmt, active: Bound[]): boolean {
     if (s.kind === "bytesSet") access(s, s.arr, s.index, active, 1);
     if (s.kind === "while") {
       expr(s.cond, active);
       const bound = whileBound(s);
-      if (!bound) return s.body.every((child) => stmt(child, active));
+      if (!bound) return stmtList(s.body, active);
       flow(s.body, active, bound);
       return true;
     }
@@ -455,7 +576,10 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       if (s.update) stmt(s.update, active);
       const bound = loopBound(s);
       const body = bound ? [...active, bound] : active;
-      return s.body.every((child) => stmt(child, body));
+      return stmtList(s.body, body);
+    }
+    if (s.kind === "block") {
+      return stmtList(s.body, active);
     }
     return everyStmtChild(
       s,
@@ -463,6 +587,6 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       (child) => stmt(child, active),
     );
   }
-  fn.body.every((s) => stmt(s, []));
+  stmtList(fn.body, []);
   return new Set([...proved].filter(([, safe]) => safe).map(([node]) => node));
 }

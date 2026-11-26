@@ -1368,6 +1368,9 @@ export interface LowerOptions {
    * libExportUnit), so a re-exported function seeds the unit of the module
    * that declares it. */
   libRoots?: readonly string[];
+  /** `--keep-exports`: seed reachability with every entry-module `export function`
+   * and record their IR function names on `IrModule.exportedFunctions`. */
+  keepExports?: boolean;
   /** Outbound native FFI declarations from a validated format-1 manifest.
    * Calls of their exact ambient TypeScript bindings lower to direct C ABI
    * imports; without this option ambient declarations keep Node's ordinary
@@ -2051,8 +2054,33 @@ function lowerToIrWithIslands(
   let pushDownAborted = false;
   let reachable: Set<string>;
   let result: LowerResult;
+  const exportedRootNames: string[] = [];
+  if (options.keepExports === true) {
+    for (const st of entry.statements.nodes) {
+      if (
+        ts.isFunctionDeclaration(st) &&
+        st.name !== undefined &&
+        st.body !== undefined &&
+        ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) === true
+      ) {
+        exportedRootNames.push(st.name.text);
+      } else if (
+        ts.isExportDeclaration(st) &&
+        st.exportClause !== undefined &&
+        ts.isNamedExports(st.exportClause)
+      ) {
+        for (const spec of st.exportClause.elements.nodes) {
+          exportedRootNames.push(spec.name.text);
+        }
+      }
+    }
+  }
+  const effectiveLibRoots: readonly string[] | undefined =
+    exportedRootNames.length > 0
+      ? [...new Set([...(options.libRoots ?? []), ...exportedRootNames])]
+      : options.libRoots;
   try {
-    const emitted = pushDownEmit.emitReachable(options.libRoots, options.unitStore ?? null);
+    const emitted = pushDownEmit.emitReachable(effectiveLibRoots, options.unitStore ?? null);
     reachable = emitted.reachable;
     result = emitted.result;
   } catch (e) {
@@ -2175,7 +2203,7 @@ function lowerToIrWithIslands(
       });
       for (const d of extraModuleCycleDiags) pass.pushDiag(d);
       for (const d of ffiValidation.diagnostics) pass.pushDiag(d);
-      const emitted = pass.emitReachable(options.libRoots);
+      const emitted = pass.emitReachable(effectiveLibRoots);
       // The whole-slot comparison alone judges build errors, as it always
       // has; a comparison that involves held constructors also counts the
       // refusals deferred to run time.
@@ -2266,7 +2294,7 @@ function lowerToIrWithIslands(
     result = releasedLowerResult();
     const phase = dyn ? "dyn-streams-relower" : "general-streams-relower";
     try {
-      const generalEmitted = general.emitReachable(options.libRoots);
+      const generalEmitted = general.emitReachable(effectiveLibRoots);
       reachable = generalEmitted.reachable;
       result = generalEmitted.result;
     } catch (e) {
@@ -2392,6 +2420,14 @@ function lowerToIrWithIslands(
       if (unit !== null) libExportUnits.set(name, unit);
     }
     result = { ...result, libExportUnits };
+  }
+  if (options.keepExports === true && result.module !== null && exportedRootNames.length > 0) {
+    const exportedUnits: string[] = [];
+    for (const name of exportedRootNames) {
+      const unit = resultLowerer.libExportUnit(name);
+      if (unit !== null && !exportedUnits.includes(unit)) exportedUnits.push(unit);
+    }
+    if (exportedUnits.length > 0) result.module.exportedFunctions = exportedUnits;
   }
   // Divergence warnings over the program's own modules: computed once,
   // after lowering, from the same checker (never part of a failure).

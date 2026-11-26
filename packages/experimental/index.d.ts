@@ -146,6 +146,12 @@ export declare function parallelInto<A extends NumberArray>(
   options?: ParallelIntoOptions,
 ): void;
 
+/** Emits an ARM64 `movz`/`movk` 32-bit immediate hole (`tagLo` in bits 0..15,
+ * `tagHi` in bits 16..31) that copy-and-patch JIT engines can patch in place
+ * with zero relocations. On non-ARM64 targets and under Node.js, returns the
+ * unsigned 32-bit integer `(((tagHi & 0xffff) << 16) | (tagLo & 0xffff)) >>> 0`. */
+export declare function comptimeHoleU32(tagLo: number, tagHi: number): number;
+
 /** Computes one value per chunk of the indices `0 .. count` and folds the
  * values from left to right in chunk order:
  * `combine(... combine(combine(initial, part(c0)), part(c1)) ..., part(cn))`.

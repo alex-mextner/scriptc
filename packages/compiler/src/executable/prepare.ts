@@ -663,6 +663,7 @@ function prepareRound(
       lowered = fe.lower(
         {
           ...(islandDecision !== null ? { nodeIslands: islandDecision } : {}),
+          ...(opts.keepExports ? { keepExports: true } : {}),
           // The lowering stops as soon as one pass's failure implies a retry
           // (decideRetry above). A round that would not retry runs the full
           // pipeline, so a failing build still reports from the pass that
