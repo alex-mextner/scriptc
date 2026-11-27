@@ -24,6 +24,7 @@ import { borrowsCheckedNarrow, emitCheckedNarrowReceiver } from "./checked-narro
 import { canStackUnion, emitStackUnion } from "./stack-unions.js";
 import { emitDowncastGuard, emitUnionNarrowGuard } from "./narrow-guards.js";
 import { emitScalarOptional, isScalarOptionalSource } from "./local-union-storage.js";
+import { emitUnboxedRecordGet } from "./record-union-abi.js";
 import { borrowableInputs } from "./borrowed-inputs.js";
 import {
   borrowedRecordKeyGetOr,
@@ -154,6 +155,10 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
   // An inline array field has no array to borrow: its read makes a view.
   if (e.kind === "fieldGet" && inlineFieldTail(emitter, e.className, e.field) !== undefined)
     return emitter.emitExpr(e);
+  if (e.kind === "recordGet") {
+    const unboxed = emitUnboxedRecordGet(emitter, e, true);
+    if (unboxed !== null) return unboxed;
+  }
   if (e.kind === "recordGet" || e.kind === "fieldGet") {
     const receiver = emitter.emitReadReceiver(e.obj);
     if (e.kind === "recordGet") {
@@ -302,6 +307,7 @@ export function canBorrowCallArgument(emitter: LlEmitter, value: IrExpr): boolea
   if (value.kind === "chainRecv") return emitter.chainSlots.has(value.id);
   if (value.kind !== "varRef") return false;
   if (emitter.uint64Locals.has(value.localId)) return false;
+  if (emitter.unboxedRecordUnionLocals.has(value.localId)) return false;
   const binding = emitter.binding(value.localId);
   // A module constant owns its value for the rest of the program.
   if (binding.kind === "global") return emitter.stableGlobals.has(value.localId);
@@ -326,6 +332,7 @@ export function canBorrowReceiver(emitter: LlEmitter, e: IrExpr): boolean {
       return emitter.chainSlots.has(e.id);
     case "varRef": {
       if (emitter.uint64Locals.has(e.localId)) return false;
+      if (emitter.unboxedRecordUnionLocals.has(e.localId)) return false;
       const binding = emitter.binding(e.localId);
       return (
         binding.kind !== "boxed" ||

@@ -10,6 +10,7 @@ import { f64Lit } from "./common.js";
 import { emitRecordKeyGetOr } from "./expr-records.js";
 import { emitLocalArrayRead } from "./local-array-reads.js";
 import { NULLABLE_NULL, SHAPE_WORD_INDEX, shapeWordHeader } from "./nullable-unions.js";
+import { emitUnboxedToBool, emitUnboxedUnionTagSet } from "./record-union-abi.js";
 import { emitUnionTag } from "./union-repr.js";
 
 /** Each kind emits in a function of its own: emitting a nested chain of
@@ -35,8 +36,11 @@ export function emitControlExpr(
       return emitDynDestrCheck(host, e);
     case "dynIterN":
       return emitDynIterN(host, e);
-    case "toBool":
+    case "toBool": {
+      const unboxed = emitUnboxedToBool(host, e);
+      if (unboxed !== null) return unboxed;
       return { name: host.truthy(host.emitUnionProjection(e.operand)), type: e.type };
+    }
     case "logical":
       return emitLogical(host, e);
     case "ternary":
@@ -719,6 +723,10 @@ function unionTagSet(e: IrExpr & { kind: "logical" }): TagSet | null {
  * switch over the set; a shape union switches on the record's shape word
  * after its unit encodings. */
 function emitUnionTagSet(host: LlvmEmitterContext, set: TagSet): string {
+  if (set.value.kind === "varRef") {
+    const unboxed = emitUnboxedUnionTagSet(host, set.unionId, set.value.localId, set.tags);
+    if (unboxed !== null) return unboxed;
+  }
   const B = host.B;
   const u = host.emitUnionProjection(set.value).name;
   const nullable = host.nullableUnions.get(set.unionId);

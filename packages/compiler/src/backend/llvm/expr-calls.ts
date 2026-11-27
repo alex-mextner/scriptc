@@ -20,6 +20,7 @@ import { DYN_KIND } from "./dyn.js";
 import { liveRefView } from "./expr-stream-bridges.js";
 import { typedRefConstructor, vAdapters } from "./shapes.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
+import { boxRecordUnion } from "./record-union-abi.js";
 import { boxUInt64, emitUInt64 } from "./uint64-values.js";
 import { dispatchesCall, INTEGER_DISPATCH_SUFFIX } from "./integer-clones.js";
 import {
@@ -107,13 +108,15 @@ export function emitCallExpr(
   plainCall = false,
   /** Caller consumes an unboxed UInt64 `i64` directly without boxing. */
   unboxedU64 = false,
+  /** Caller consumes an unboxed discriminated-record union register struct directly without boxing. */
+  unboxedRecordUnion = false,
 ): LlValue {
   const B = host.B;
   switch (e.kind) {
     case "call": {
       const callee = host.fnByName.get(e.callee);
       if (!callee) throw new InternalCompilerError(`llvm emitter bug: unknown callee ${e.callee}`);
-      if (!plainCall && !awaitEntry && !resultSlot && !stackResult) {
+      if (!plainCall && !awaitEntry && !resultSlot && !stackResult && !unboxedRecordUnion) {
         // A property helper called from dynamic-tier code is an inline
         // cache site (two-tier design S4).
         const site = jsIcSiteOf(host, e);
@@ -306,6 +309,17 @@ export function emitCallExpr(
         if (borrowed) host.releaseTemps(host.frames.pop()!);
         if (stackResult) return host.stackScalarUnion(t, e.type);
         return host.own({ name: host.boxScalarUnion(t, e.type), type: e.type });
+      }
+      if (abi?.recordUnion !== undefined) {
+        const layout = abi.recordUnion;
+        const invoked = host.emitDirectCall(
+          `${t} = call ${layout.llType} ${target}(${argList})`,
+          e.callee,
+        );
+        if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck();
+        if (borrowed) host.releaseTemps(host.frames.pop()!);
+        if (unboxedRecordUnion) return { name: t, type: e.type };
+        return host.own({ name: boxRecordUnion(host, t, layout), type: e.type });
       }
       if (abi?.result) {
         const invoked = host.emitDirectCall(`${t} = call i32 ${target}(${argList})`, e.callee);

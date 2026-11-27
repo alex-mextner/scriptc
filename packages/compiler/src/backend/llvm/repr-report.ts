@@ -84,6 +84,7 @@ export function representationReport(emitter: LlEmitter): string {
       if (storage === "double")
         reason = slots.reasons.get(`ret:${fn.name}`) ?? notCandidate(emitter, fn);
     } else if (ret.kind === "union" && abi?.union === true) storage = "register pair";
+    else if (ret.kind === "union" && abi?.recordUnion !== undefined) storage = "register struct";
     else storage = unionStorage(ret) ?? scalarStorage(ret);
     row("return", fn.name, "", typeLabel(ret), storage, reason);
   }

@@ -65,6 +65,7 @@ import { classEnvironmentIndex } from "./classes.js";
 import { FN_ATTRS, boxNewCall, releaseSym, traceArg, vAdapters } from "./shapes.js";
 import type { LlValue } from "./expr-context.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
+import { findUnboxedRecordUnionLocals } from "./record-union-abi.js";
 import { f64Lit } from "./common.js";
 import { RESULT_ENTRY_PREFIX } from "./record-results.js";
 import { emitIntegerClone, emitIntegerDispatcher } from "./integer-clones.js";
@@ -448,7 +449,31 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const int32Abi = emitter.int32Abis.get(fn.name);
   emitter.currentInt32Result = int32Abi?.result === true;
   emitter.currentUInt64Result = int32Abi?.uint64Result === true;
+  emitter.currentRecordUnionLayout = int32Abi?.recordUnion ?? null;
   emitter.currentUnionResult = int32Abi?.union === true;
+  const unboxedRecordUnions =
+    emitter.debug === null && emitter.recordUnionLayouts.size > 0
+      ? findUnboxedRecordUnionLocals(
+          fn,
+          emitter.recordUnionLayouts,
+          emitter.recordsById,
+          emitter.recordUnionProducers,
+          emitter.currentRecordUnionLayout,
+        )
+      : { locals: new Map(), written: new Set<string>() };
+  emitter.unboxedRecordUnionLocals = unboxedRecordUnions.locals;
+  emitter.unboxedRecordUnionWritten = unboxedRecordUnions.written;
+  for (const id of emitter.unboxedRecordUnionLocals.keys()) {
+    emitter.localStackUnions.delete(id);
+    emitter.localUnionStorageProofs.delete(id);
+    emitter.localArrayReads.delete(id);
+    emitter.mapReadLifetimes.locals.delete(id);
+  }
+  if (emitter.walkBorrows.size > 0 && emitter.unboxedRecordUnionLocals.size > 0) {
+    emitter.walkBorrows = new Set(
+      [...emitter.walkBorrows].filter((id) => !emitter.unboxedRecordUnionLocals.has(id)),
+    );
+  }
   emitter.currentGenerator = fn.generator ?? null;
   emitter.currentAsyncGenerator = fn.async === true && fn.generator !== undefined;
   emitter.currentBorrowedReturn = emitter.borrowedReturns.has(fn.name);
@@ -565,6 +590,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     // (env-borrowed) locals bind the incoming box below. A caught-typed
     // local is a catch binding: its slot holds the ScrCaught snapshot
     // box the catch prologue takes (scr_exc_take).
+    const unboxedRecordUnion = emitter.unboxedRecordUnionLocals.get(local.id);
     const slotTy =
       local.boxed ||
       (emitter.captureIds.has(local.id) && !valueBindings.has(local.id)) ||
@@ -574,7 +600,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           ? "i32"
           : emitter.uint64Locals.has(local.id)
             ? "i64"
-            : emitter.llType(local.type);
+            : unboxedRecordUnion !== undefined
+              ? unboxedRecordUnion.llType
+              : emitter.llType(local.type);
     B.entryAllocas.push(`%${mangleLocal(local.id)} = alloca ${slotTy} ; ${local.name}`);
     emitter.emitDebugLocal(
       local,
@@ -588,6 +616,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     // scope-exit releases run whether or not an assign ever did.
     if (paramIds.has(local.id) || emitter.captureIds.has(local.id)) continue;
     if (emitter.uint64Locals.has(local.id)) continue;
+    if (unboxedRecordUnion !== undefined) {
+      if (unboxedRecordUnion.hasPtrs) {
+        B.line(`store ${unboxedRecordUnion.dummy}, ptr %${mangleLocal(local.id)}`);
+      }
+      continue;
+    }
     if (local.boxed || isRefCounted(local.type)) {
       B.line(`store ptr null, ptr %${mangleLocal(local.id)}`);
     }
@@ -1002,9 +1036,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     ? "i32"
     : int32Abi?.uint64Result
       ? "i64"
-      : int32Abi?.union
-        ? SCALAR_UNION_RESULT
-        : emitter.llType(fn.returnType);
+      : int32Abi?.recordUnion !== undefined
+        ? int32Abi.recordUnion.llType
+        : int32Abi?.union
+          ? SCALAR_UNION_RESULT
+          : emitter.llType(fn.returnType);
   let attrs = coro !== null ? "#1" : FN_ATTRS;
   // The shared indexed-read helper (lowerSafeIndexRead) is a dense bounds
   // test, a state test and a load behind cold runtime fallbacks, called
@@ -1052,27 +1088,36 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) ${attrs}${personality}${debug} { ; ${fn.name}\n${B.render()}\n}`;
   if (int32Abi) body += "\n" + emitter.emitInt32AbiWrapper(fn, symbol, int32Abi);
   if (emitter.keepExports && emitter.exportedFunctions.has(fn.name)) {
-    const extParams = fn.params.map((p, index) =>
-      int32Abi?.params[index]
-        ? `i32 %a${index}`
-        : int32Abi?.uint64Params?.[index]
-          ? `i64 %a${index}`
-          : `${emitter.llType(p.type)} %a${index}`,
-    );
-    const extArgs = fn.params.map((p, index) =>
-      int32Abi?.params[index]
-        ? `i32 %a${index}`
-        : int32Abi?.uint64Params?.[index]
-          ? `i64 %a${index}`
-          : `${emitter.llType(p.type)} %a${index}`,
-    );
-    const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
     const extSym = /^[A-Za-z_][A-Za-z0-9_]*$/.test(fn.name) ? fn.name : `"${fn.name}"`;
-    const callLine =
-      ret === "void"
-        ? `  tail call void @${targetSym}(${extArgs.join(", ")})\n  ret void`
-        : `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})\n  ret ${ret} %r`;
-    body += `\ndefine ${ret} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${callLine}\n}`;
+    if (int32Abi?.recordUnion !== undefined) {
+      // Exported boundaries keep the boxed `ptr` ABI by forwarding through the
+      // boxed wrapper rather than exposing the internal register struct.
+      const extRet = emitter.llType(fn.returnType);
+      const extParams = fn.params.map((p, index) => `${emitter.llType(p.type)} %a${index}`);
+      const extArgs = fn.params.map((p, index) => `${emitter.llType(p.type)} %a${index}`);
+      body += `\ndefine ${extRet} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n  %r = tail call ${extRet} @${symbol}(${extArgs.join(", ")})\n  ret ${extRet} %r\n}`;
+    } else {
+      const extParams = fn.params.map((p, index) =>
+        int32Abi?.params[index]
+          ? `i32 %a${index}`
+          : int32Abi?.uint64Params?.[index]
+            ? `i64 %a${index}`
+            : `${emitter.llType(p.type)} %a${index}`,
+      );
+      const extArgs = fn.params.map((p, index) =>
+        int32Abi?.params[index]
+          ? `i32 %a${index}`
+          : int32Abi?.uint64Params?.[index]
+            ? `i64 %a${index}`
+            : `${emitter.llType(p.type)} %a${index}`,
+      );
+      const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
+      const callLine =
+        ret === "void"
+          ? `  tail call void @${targetSym}(${extArgs.join(", ")})\n  ret void`
+          : `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})\n  ret ${ret} %r`;
+      body += `\ndefine ${ret} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${callLine}\n}`;
+    }
   }
   if (emitter.integerClones.members.has(fn.name)) {
     const cloneHost = emitter.integerCloneHost();

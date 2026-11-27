@@ -92,6 +92,10 @@ import type { LlValue } from "./expr-context.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import { widenInteger } from "./integer-values.js";
 import { SCALAR_UNION_RESULT } from "./int32-abi.js";
+import {
+  emitReleaseUnboxedRecordUnion,
+  emitUnboxedRecordUnionValue,
+} from "./record-union-abi.js";
 import { emitUInt64 } from "./uint64-values.js";
 import { emitLiteralSwitch } from "./switch-dispatch.js";
 import {
@@ -137,6 +141,20 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (emitter.uint64Locals.has(s.localId)) {
         const val = s.init ? emitUInt64(emitter, s.init) : "0";
         B.line(`store i64 ${val}, ptr %${mangleLocal(s.localId)}`);
+        break;
+      }
+      const unboxedRecordUnion = emitter.unboxedRecordUnionLocals.get(s.localId);
+      if (unboxedRecordUnion !== undefined && s.init !== null) {
+        const slot = `%${mangleLocal(s.localId)}`;
+        const val = emitUnboxedRecordUnionValue(emitter, s.init, unboxedRecordUnion);
+        B.line(`store ${unboxedRecordUnion.llType} ${val}, ptr ${slot}`);
+        if (unboxedRecordUnion.hasPtrs) {
+          emitter.scopes[emitter.scopes.length - 1]!.push({
+            slot,
+            type: emitter.currentLocals.get(s.localId)!.type,
+            unboxedRecordUnion,
+          });
+        }
         break;
       }
       const b = emitter.binding(s.localId);
@@ -432,6 +450,20 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (emitter.uint64Locals.has(s.localId)) {
         const val = emitUInt64(emitter, s.value);
         B.line(`store i64 ${val}, ptr %${mangleLocal(s.localId)}`);
+        break;
+      }
+      const unboxedAssign = emitter.unboxedRecordUnionLocals.get(s.localId);
+      if (unboxedAssign !== undefined) {
+        const slot = `%${mangleLocal(s.localId)}`;
+        const val = emitUnboxedRecordUnionValue(emitter, s.value, unboxedAssign);
+        if (unboxedAssign.hasPtrs) {
+          const old = B.tmp();
+          B.line(`${old} = load ${unboxedAssign.llType}, ptr ${slot}`);
+          B.line(`store ${unboxedAssign.llType} ${val}, ptr ${slot}`);
+          emitReleaseUnboxedRecordUnion(emitter, old, unboxedAssign);
+        } else {
+          B.line(`store ${unboxedAssign.llType} ${val}, ptr ${slot}`);
+        }
         break;
       }
       const owner = emitter.reboundOwnerSlots.get(s.localId);
@@ -1987,12 +2019,21 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       }
       let v: LlValue | null = null;
       const moved =
-        emitter.finallyStack.length === 0 && !emitter.currentUnionResult
+        emitter.finallyStack.length === 0 &&
+        !emitter.currentUnionResult &&
+        emitter.currentRecordUnionLayout === null
           ? emitter.movableReturn(s.value)
           : null;
       if (s.value !== null && emitter.currentUInt64Result) {
         const u64Val = emitUInt64(emitter, s.value);
         v = { name: u64Val, type: s.value.type };
+      } else if (s.value !== null && emitter.currentRecordUnionLayout !== null) {
+        const structVal = emitUnboxedRecordUnionValue(
+          emitter,
+          s.value,
+          emitter.currentRecordUnionLayout,
+        );
+        v = { name: structVal, type: s.value.type };
       } else if (s.value !== null && emitter.currentUnionResult) {
         // The tag and payload bits leave in registers; a heap box the
         // value needed is released with its frame below.
@@ -2046,7 +2087,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       }
       if (emitter.finallyStack.length > 0) {
         let pretSlot: string | null = null;
-        if (v !== null && isRefCounted(v.type) && !emitter.currentUnionResult && !emitter.currentUInt64Result) {
+        if (
+          v !== null &&
+          isRefCounted(v.type) &&
+          !emitter.currentUnionResult &&
+          !emitter.currentUInt64Result &&
+          emitter.currentRecordUnionLayout === null
+        ) {
           pretSlot = B.slot();
           B.entryAllocas.push(`${pretSlot} = alloca ptr ; pending return (through finally)`);
           B.line(`store ptr ${v.name}, ptr ${pretSlot}`);
@@ -2083,6 +2130,8 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         else if (emitter.currentInt32Result)
           B.terminate(`ret i32 ${emitter.int32Argument(v, s.value!)}`);
         else if (emitter.currentUInt64Result) B.terminate(`ret i64 ${v.name}`);
+        else if (emitter.currentRecordUnionLayout !== null)
+          B.terminate(`ret ${emitter.currentRecordUnionLayout.llType} ${v.name}`);
         else if (emitter.currentUnionResult) B.terminate(`ret ${SCALAR_UNION_RESULT} ${v.name}`);
         else B.terminate(`ret ${emitter.llType(s.value!.type)} ${v.name}`);
       }
