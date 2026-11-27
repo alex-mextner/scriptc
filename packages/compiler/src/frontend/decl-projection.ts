@@ -786,7 +786,10 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       if (inner === null) {
         try {
           const argType = declChecker.getTypeFromTypeNode(arg);
-          inner = printer.project(argType);
+          if ((argType.flags & ts.TypeFlags.Void) !== 0) inner = "void";
+          else if ((argType.flags & ts.TypeFlags.Undefined) !== 0) inner = "undefined";
+          else if ((argType.flags & ts.TypeFlags.BooleanLike) !== 0) inner = "boolean";
+          else inner = printer.project(argType);
         } catch {
           inner = null;
         }
