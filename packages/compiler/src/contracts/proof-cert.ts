@@ -79,8 +79,7 @@ export type ParseProofCertResult =
 /* ─────────────────────────── Pure-TS BLAKE3-256 ────────────────────────── */
 
 const BLAKE3_IV = new Uint32Array([
-  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ]);
 
 const MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8] as const;
@@ -393,10 +392,7 @@ function parseFunction(v: unknown, where: string): HttscProofFunction | string {
 
 /** Parse and validate an `httsc-proof-cert/v1` JSON payload. Fails closed on
  * any schema violation, malformed BLAKE3 hex, or invalid spans/ranges. */
-export function parseProofCert(
-  raw: Uint8Array | string,
-  path?: string,
-): ParseProofCertResult {
+export function parseProofCert(raw: Uint8Array | string, path?: string): ParseProofCertResult {
   const bytes = typeof raw === "string" ? Buffer.from(raw, "utf8") : raw;
   const certHash = blake3Hex(bytes);
   let parsed: unknown;
@@ -430,7 +426,8 @@ function validateProofCertObject(
   certHash: string,
   path?: string,
 ): ParseProofCertResult {
-  if (!isRecord(parsed)) return { ok: false, error: "proof certificate root must be a JSON object" };
+  if (!isRecord(parsed))
+    return { ok: false, error: "proof certificate root must be a JSON object" };
   if (parsed["schema"] !== PROOF_CERT_SCHEMA) {
     return {
       ok: false,
@@ -541,7 +538,10 @@ function utf16ToUtf8Offset(sourceText: string, utf16Offset: number): number {
   return Buffer.byteLength(sourceText.slice(0, clamped), "utf8");
 }
 
-function byteSpanOf(loc: SrcLoc, sourceText: string | undefined): { startByte: number; endByte: number } {
+function byteSpanOf(
+  loc: SrcLoc,
+  sourceText: string | undefined,
+): { startByte: number; endByte: number } {
   if (sourceText === undefined) return { startByte: loc.start, endByte: loc.end };
   return {
     startByte: utf16ToUtf8Offset(sourceText, loc.start),
@@ -554,6 +554,116 @@ export interface StaleProofMismatch {
   certPath: string;
   expectedBlake3: string;
   actualBlake3: string;
+}
+
+/** A simple linear relational precondition extracted from a BLAKE3-verified
+ * `@checkfree` function's leading JSDoc `@requires` clause. Lowered to
+ * `@llvm.assume` at function entry so LLVM can discharge explicit in-loop
+ * length guards without runtime overhead. */
+export type VerifiedRequire =
+  | { kind: "nonNeg"; paramIndex: number }
+  | {
+      kind: "leBytesLength";
+      paramIndex: number;
+      offset: number;
+      shift: number;
+      bytesParamIndex: number;
+      byteLength: boolean;
+    };
+
+/** Extract the JSDoc block immediately preceding `fnStartUtf16` in `source`,
+ * returning null if any non-whitespace/non-export/non-decorator token intervenes. */
+function leadingJsDocBlock(source: string, fnStartUtf16: number): string | null {
+  const cursor = Math.min(Math.max(0, fnStartUtf16), source.length);
+  // Skip whitespace and optional `export`/`default`/`declare` prefix between JSDoc and `function`.
+  const prefixSlice = source.slice(0, cursor);
+  const trimmedEnd = prefixSlice.replace(/(?:\b(?:export|default|async|declare)\b|\s)+$/, "");
+  if (!trimmedEnd.endsWith("*/")) return null;
+  const open = trimmedEnd.lastIndexOf("/**");
+  if (open < 0) return null;
+  // Ensure there is no earlier closing `*/` inside the matched span.
+  const inner = trimmedEnd.slice(open + 3, -2);
+  if (inner.includes("*/")) return null;
+  return inner;
+}
+
+function parseSingleRequireClause(
+  rawClause: string,
+  paramIndexByName: ReadonlyMap<string, number>,
+  bytesParamIndices: ReadonlySet<number>,
+): VerifiedRequire[] {
+  const clause = rawClause.trim();
+  if (clause.length === 0) return [];
+  // `ValidSlice(arr, 0, len)` -> `0 <= len` and `len <= arr.byteLength`
+  const vs = /^ValidSlice\(\s*([A-Za-z_$][\w$]*)\s*,\s*0\s*,\s*([A-Za-z_$][\w$]*)\s*\)$/.exec(
+    clause,
+  );
+  if (vs) {
+    const arrIdx = paramIndexByName.get(vs[1]!);
+    const lenIdx = paramIndexByName.get(vs[2]!);
+    if (arrIdx !== undefined && lenIdx !== undefined && bytesParamIndices.has(arrIdx)) {
+      return [
+        { kind: "nonNeg", paramIndex: lenIdx },
+        {
+          kind: "leBytesLength",
+          paramIndex: lenIdx,
+          offset: 0,
+          shift: 0,
+          bytesParamIndex: arrIdx,
+          byteLength: true,
+        },
+      ];
+    }
+    return [];
+  }
+  // `0 <= p` or `p >= 0`
+  const nonNeg1 = /^0\s*<=\s*([A-Za-z_$][\w$]*)$/.exec(clause);
+  const nonNeg2 = /^([A-Za-z_$][\w$]*)\s*>=\s*0$/.exec(clause);
+  const nnName = nonNeg1?.[1] ?? nonNeg2?.[1];
+  if (nnName !== undefined) {
+    const pIdx = paramIndexByName.get(nnName);
+    if (pIdx !== undefined && !bytesParamIndices.has(pIdx)) {
+      return [{ kind: "nonNeg", paramIndex: pIdx }];
+    }
+    return [];
+  }
+  // `p <= arr.length` / `p + K <= arr.length` / `(p + K) <= arr.length`
+  // `(p << S) <= arr.byteLength` / `p << S <= arr.byteLength`
+  const leLen =
+    /^\(?\s*([A-Za-z_$][\w$]*)(?:\s*\+\s*(\d+)|\s*<<\s*(\d+))?\s*\)?\s*<=\s*([A-Za-z_$][\w$]*)\.(length|byteLength)$/.exec(
+      clause,
+    );
+  if (leLen) {
+    const pIdx = paramIndexByName.get(leLen[1]!);
+    const offset = leLen[2] !== undefined ? Number(leLen[2]) : 0;
+    const shift = leLen[3] !== undefined ? Number(leLen[3]) : 0;
+    const arrIdx = paramIndexByName.get(leLen[4]!);
+    const byteLength = leLen[5] === "byteLength";
+    if (
+      pIdx !== undefined &&
+      arrIdx !== undefined &&
+      !bytesParamIndices.has(pIdx) &&
+      bytesParamIndices.has(arrIdx) &&
+      Number.isSafeInteger(offset) &&
+      offset >= 0 &&
+      offset <= 1024 &&
+      Number.isInteger(shift) &&
+      shift >= 0 &&
+      shift <= 8
+    ) {
+      return [
+        {
+          kind: "leBytesLength",
+          paramIndex: pIdx,
+          offset,
+          shift,
+          bytesParamIndex: arrIdx,
+          byteLength,
+        },
+      ];
+    }
+  }
+  return [];
 }
 
 /** Indexed proof certificate bound against exact source texts. */
@@ -737,6 +847,12 @@ export class ProofCertIndex {
               nodes.add(e);
               recordIndexRange(e.args[0], match);
             }
+          } else if (e.method === "setFrom") {
+            const match = findMatch(e.loc, e.receiver, ["typedArraySet"], true);
+            if (match !== null) {
+              nodes.add(e);
+              recordIndexRange(e.args[1], match);
+            }
           } else if (bn !== null) {
             const kinds = bn.write
               ? bn.dataView
@@ -817,6 +933,34 @@ export class ProofCertIndex {
       },
       stmt: () => true,
     });
+    return out;
+  }
+
+  /** Extract verified `@requires` relational preconditions from the leading
+   * JSDoc of a BLAKE3-verified `@checkfree` function. Never extracts anything
+   * for uncertified functions or functions without the `"checkfree"` claim. */
+  verifiedRequires(fn: IrFunction, certFn: HttscProofFunction): VerifiedRequire[] {
+    if (!certFn.claims.includes("checkfree") || fn.async || fn.generator) return [];
+    const source = this.sources.get(fn.loc.file);
+    if (source === undefined) return [];
+    const jsdoc = leadingJsDocBlock(source, fn.loc.start);
+    if (jsdoc === null || !jsdoc.includes("@requires")) return [];
+    const paramIndexByName = new Map<string, number>();
+    const bytesParamIndices = new Set<number>();
+    for (let i = 0; i < fn.params.length; i++) {
+      const p = fn.params[i]!;
+      paramIndexByName.set(p.name, i);
+      if (p.type.kind === "bytes") bytesParamIndices.add(i);
+    }
+    const out: VerifiedRequire[] = [];
+    for (const rawLine of jsdoc.split(/\r?\n/)) {
+      const cleaned = rawLine.replace(/^\s*\*?\s*/, "");
+      const m = /^@requires\s+(.+)$/.exec(cleaned);
+      if (!m) continue;
+      for (const req of parseSingleRequireClause(m[1]!, paramIndexByName, bytesParamIndices)) {
+        out.push(req);
+      }
+    }
     return out;
   }
 }

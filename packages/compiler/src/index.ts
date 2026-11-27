@@ -1045,7 +1045,7 @@ async function emitNativeProgramObject(
       llvm,
       outputKind: "obj",
       sourcePath: entryPath,
-      optimization: opts.optimization === "dev" ? "0" : "2",
+      optimization: opts.optimization === "dev" ? "0" : opts.optimization === "speed" ? "3" : "2",
       ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
       partitions,
       ...(profile === undefined ? {} : { profile }),
@@ -1323,7 +1323,10 @@ async function prepareExecutableInput(
   if (!prepared.ok) return prepared;
   const { mod, sourceTexts } = prepared;
   let activeProofCert: LoadedProofCert | undefined = prepared.proofCert;
-  if (activeProofCert === undefined && (opts.proofsCert !== undefined || opts.proofsPath !== undefined)) {
+  if (
+    activeProofCert === undefined &&
+    (opts.proofsCert !== undefined || opts.proofsPath !== undefined)
+  ) {
     const loadedProofs =
       opts.proofsCert !== undefined
         ? loadProofCertObject(opts.proofsCert, opts.proofsPath)
@@ -1435,7 +1438,8 @@ async function prepareExecutableInput(
           llvm,
           outputKind,
           sourcePath: entryPath,
-          optimization: opts.optimization === "dev" ? "0" : "2",
+          optimization:
+            opts.optimization === "dev" ? "0" : opts.optimization === "speed" ? "3" : "2",
           ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
         });
       } catch (err) {

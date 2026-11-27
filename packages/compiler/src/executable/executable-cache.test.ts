@@ -925,6 +925,7 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   "large-pages": { keyed: (o) => ({ ...o, largePages: true }) },
   exceptions: { keyed: (o) => ({ ...o, exceptions: "rare" }) },
   "target-cpu": { keyed: (o) => ({ ...o, targetCpu: "x86-64-v3" }) },
+  cpu: { keyed: (o) => ({ ...o, targetCpu: "apple-m5" }) },
   "cpu-dispatch": { keyed: (o) => ({ ...o, cpuDispatch: true }) },
   "profile-generate": { keyed: (o) => ({ ...o, profile: "generate:/tmp/profile-%p" }) },
   "profile-use": { keyed: (o) => ({ ...o, profile: "use:0123abcd" }) },

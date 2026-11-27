@@ -317,6 +317,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (command === "coverage" && values["target-cpu"] !== undefined) {
     fail(`--target-cpu is a build/run option\n\n${USAGE}`);
   }
+  if (command === "coverage" && values.cpu !== undefined) {
+    fail(`--cpu is a build/run option\n\n${USAGE}`);
+  }
   if (command === "coverage" && values["cpu-dispatch"] !== undefined) {
     fail(`--cpu-dispatch is a build/run option\n\n${USAGE}`);
   }
@@ -513,7 +516,18 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (windowsSubsystem !== undefined && command === "coverage") {
     fail(`--windows-subsystem is only supported for executable builds\n\n${USAGE}`);
   }
-  const targetCpuOption = values["target-cpu"];
+  const envCpu = process.env["SCRIPTC_CPU"]?.trim();
+  if (
+    values["target-cpu"] !== undefined &&
+    values.cpu !== undefined &&
+    values["target-cpu"] !== values.cpu
+  ) {
+    fail(
+      `--cpu (${values.cpu}) and --target-cpu (${values["target-cpu"]}) cannot disagree\n\n${USAGE}`,
+    );
+  }
+  const targetCpuOption =
+    values.cpu ?? values["target-cpu"] ?? (envCpu && envCpu.length > 0 ? envCpu : undefined);
   if (targetCpuOption !== undefined && !isTargetCpuOption(targetCpuOption)) {
     fail(
       `unknown target CPU "${targetCpuOption}" (supported: ${TARGET_CPU_OPTIONS.join(", ")})\n\n${USAGE}`,
@@ -521,10 +535,12 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
   let targetCpu: TargetCpu | undefined = targetCpuOption === "native" ? undefined : targetCpuOption;
   if (targetCpuOption === "native") {
-    const level = hostTargetCpu();
-    if (level === null)
-      fail(`--target-cpu=native needs an x86-64 Linux or macOS build host; name a level instead`);
-    targetCpu = level;
+    const detected = hostTargetCpu();
+    if (detected === null)
+      fail(
+        `--target-cpu=native needs an x86-64 or arm64 Linux or macOS build host; name a CPU instead`,
+      );
+    targetCpu = detected;
   }
   const output =
     command === "coverage"

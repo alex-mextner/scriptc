@@ -119,11 +119,13 @@ export function emitBytesIndex(
     return narrow;
   }
   if (inBounds && host.currentCheckFree) {
-    const wide = value.nanInteger ?? (() => {
-      const t = B.tmp();
-      B.line(`${t} = fptosi double ${index} to i64`);
-      return t;
-    })();
+    const wide =
+      value.nanInteger ??
+      (() => {
+        const t = B.tmp();
+        B.line(`${t} = fptosi double ${index} to i64`);
+        return t;
+      })();
     if (host.sizeType === "i64") return wide;
     const narrow = B.tmp();
     B.line(`${narrow} = trunc i64 ${wide} to ${host.sizeType}`);
@@ -240,7 +242,9 @@ export function noteBytesReceiver(host: LlvmEmitterContext, receiver: IrExpr, va
     const header = scope.locals.get(receiver.localId);
     if (header !== undefined) scope.values.set(value, header);
   } else if (receiver.kind === "fieldGet" && receiver.obj.kind === "varRef") {
-    const header = scope.fields.get(`${receiver.obj.localId}\0${receiver.className}\0${receiver.field}`);
+    const header = scope.fields.get(
+      `${receiver.obj.localId}\0${receiver.className}\0${receiver.field}`,
+    );
     if (header !== undefined) scope.values.set(value, header);
   }
 }
@@ -266,8 +270,13 @@ export function emitBytesHeaderLength(
   const p = host.B.tmp();
   const len = host.B.tmp();
   const alias = value ? bytesHeaderValueAlias(host, invariant) : bytesHeaderAlias(host);
+  // `scr_bytes_new` caps every ScrBytes view's length to MAX_SAFE_INTEGER
+  // (2^53 - 1), so on 64-bit targets the loaded i64 length is always in
+  // [0, 2^53). Exposing that range lets LLVM prove non-negativity of header
+  // lengths without extra guards.
+  const range = host.sizeType === "i64" ? ", !range !{i64 0, i64 9007199254740992}" : "";
   host.B.line(`${p} = getelementptr inbounds %ScrBytes, ptr ${receiver}, i64 0, i32 1`);
-  host.B.line(`${len} = load ${host.sizeType}, ptr ${p}${alias}`);
+  host.B.line(`${len} = load ${host.sizeType}, ptr ${p}${alias}${range}`);
   return len;
 }
 
@@ -295,10 +304,17 @@ export function emitBytesLength(
   if (count !== len) B.line(`${count} = shl ${host.sizeType} ${len}, ${Math.log2(size)}`);
   const out = B.tmp();
   B.line(`${out} = ${sizeToDouble(host.sizeType)} ${host.sizeType} ${count} to double`);
+  let uint32: string;
+  if (host.sizeType === "i32") {
+    uint32 = count;
+  } else {
+    uint32 = B.tmp();
+    B.line(`${uint32} = trunc i64 ${count} to i32`);
+  }
   return {
     name: out,
     type: F64,
-    ...(host.sizeType === "i32" ? { uint32: count } : {}),
+    uint32,
     integer: { name: count, type: host.sizeType, signed: false, range: BYTES_LENGTH_RANGE },
   };
 }
@@ -1063,9 +1079,142 @@ export function emitBytesIntrinsic(
     case "toArray":
       return call("scr_bytes_to_arr", "ptr (ptr)", `ptr ${r.name}`, true, false);
     case "setFrom":
-    case "setFromDyn":
-      // dst.set(src, offset?) — void; throws Node's RangeError on
-      // overflow.
+    case "setFromDyn": {
+      // dst.set(src, offset?) — void; throws Node's RangeError on overflow.
+      // Same-element-type TypedArray.set() on non-worker, fixed-header builds
+      // lowers inline to llvm.memmove with a checked (or proof-elided) guard,
+      // reusing hoisted %ScrBytes headers and falling back to scr_bytes_set_from
+      // on out-of-bounds or non-integer offsets.
+      if (
+        method === "setFrom" &&
+        !host.mod.workers &&
+        host.mod.bytesHeadersMutable !== true &&
+        e.receiver.type.kind === "bytes" &&
+        e.args[0]?.type.kind === "bytes" &&
+        e.receiver.type.elem === e.args[0].type.elem
+      ) {
+        const srcExpr = e.args[0]!;
+        const srcVal = args[0]!;
+        noteBytesReceiver(host, e.receiver, r.name);
+        noteBytesReceiver(host, srcExpr, srcVal.name);
+        const offExpr = e.args[1];
+        const offVal = args[1];
+        const elemSize = BYTES_ELEMENT_SIZE[e.receiver.type.elem];
+        const sizeTy = host.sizeType;
+        const offInt = offVal !== undefined ? exactInteger(host, offVal, offExpr) : null;
+        const proven = host.bytesBounds.has(e);
+        if (offVal === undefined || offInt !== null || (proven && host.currentCheckFree)) {
+          const dstLen = emitBytesHeaderLength(host, r.name);
+          const srcLen = emitBytesHeaderLength(host, srcVal.name);
+          let offSize = "0";
+          let inBounds = "true";
+          if (offVal !== undefined) {
+            let wideOff: string;
+            if (offInt !== null) {
+              if (offInt.type === "i64") {
+                wideOff = offInt.name;
+              } else {
+                wideOff = B.tmp();
+                B.line(`${wideOff} = ${offInt.signed ? "sext" : "zext"} i32 ${offInt.name} to i64`);
+              }
+            } else {
+              wideOff =
+                offVal.nanInteger ??
+                (() => {
+                  const t = B.tmp();
+                  B.line(`${t} = fptosi double ${offVal.name} to i64`);
+                  return t;
+                })();
+            }
+            if (sizeTy === "i64") {
+              offSize = wideOff;
+            } else {
+              offSize = B.tmp();
+              B.line(`${offSize} = trunc i64 ${wideOff} to ${sizeTy}`);
+            }
+            if (!proven) {
+              const dstLen64 =
+                sizeTy === "i64"
+                  ? dstLen
+                  : (() => {
+                      const t = B.tmp();
+                      B.line(`${t} = zext ${sizeTy} ${dstLen} to i64`);
+                      return t;
+                    })();
+              const srcLen64 =
+                sizeTy === "i64"
+                  ? srcLen
+                  : (() => {
+                      const t = B.tmp();
+                      B.line(`${t} = zext ${sizeTy} ${srcLen} to i64`);
+                      return t;
+                    })();
+              // Negative signed offsets compare above dstLen64 as unsigned.
+              const offOk = B.tmp();
+              const rem = B.tmp();
+              const fits = B.tmp();
+              inBounds = B.tmp();
+              B.line(`${offOk} = icmp ule i64 ${wideOff}, ${dstLen64}`);
+              B.line(`${rem} = sub i64 ${dstLen64}, ${wideOff}`);
+              B.line(`${fits} = icmp ule i64 ${srcLen64}, ${rem}`);
+              B.line(`${inBounds} = and i1 ${offOk}, ${fits}`);
+            }
+          } else if (!proven) {
+            inBounds = B.tmp();
+            B.line(`${inBounds} = icmp ule ${sizeTy} ${srcLen}, ${dstLen}`);
+          }
+          const emitCopy = (): void => {
+            const dstData = host.emitBytesData(r.name);
+            const srcData = host.emitBytesData(srcVal.name);
+            let byteOff = offSize;
+            if (offSize !== "0" && elemSize !== 1) {
+              byteOff = B.tmp();
+              B.line(`${byteOff} = shl ${sizeTy} ${offSize}, ${Math.log2(elemSize)}`);
+            }
+            const dstPtr =
+              byteOff === "0"
+                ? dstData
+                : (() => {
+                    const t = B.tmp();
+                    B.line(
+                      `${t} = getelementptr inbounds i8, ptr ${dstData}, ${sizeTy} ${byteOff}`,
+                    );
+                    return t;
+                  })();
+            let byteCount = srcLen;
+            if (elemSize !== 1) {
+              byteCount = B.tmp();
+              B.line(`${byteCount} = shl ${sizeTy} ${srcLen}, ${Math.log2(elemSize)}`);
+            }
+            host.declare(`declare void @llvm.memmove.p0.p0.${sizeTy}(ptr, ptr, ${sizeTy}, i1)`);
+            B.line(
+              `call void @llvm.memmove.p0.p0.${sizeTy}(ptr align 1 ${dstPtr}, ptr align 1 ${srcData}, ${sizeTy} ${byteCount}, i1 false)`,
+            );
+          };
+          if (proven) {
+            emitCopy();
+            return { name: "", type: e.type };
+          }
+          const fast = B.newLabel("bytes.set.fast");
+          const slow = B.newLabel("bytes.set.slow");
+          const done = B.newLabel("bytes.set.done");
+          B.condBr(inBounds, fast, slow);
+          B.startBlock(fast);
+          emitCopy();
+          B.br(done);
+          B.startBlock(slow);
+          call(
+            "scr_bytes_set_from",
+            "void (ptr, ptr, double)",
+            `ptr ${r.name}, ptr ${srcVal.name}, double ${offVal?.name ?? f64Lit(0)}`,
+            false,
+            true,
+          );
+          B.br(done);
+          B.startBlock(done);
+          return { name: "", type: e.type };
+        }
+      }
       return call(
         method === "setFromDyn" ? "scr_bytes_set_from_dyn" : "scr_bytes_set_from",
         "void (ptr, ptr, double)",
@@ -1073,6 +1222,7 @@ export function emitBytesIntrinsic(
         false,
         true,
       );
+    }
     case "toString":
     case "toStringVar": {
       // The encoding arg is always present (the frontend completes an
