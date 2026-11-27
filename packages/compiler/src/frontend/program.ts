@@ -2043,9 +2043,15 @@ function loadProgram7(
       if (projection !== null) {
         const original = program;
         const baseline = new Map<string, number>();
+        const isProjectionNonUnused = (d: ts.Diagnostic): boolean =>
+          d.code !== 6133 && d.code !== 6192;
         for (const file of projection.files.keys()) {
           const sf = original.getSourceFile(file);
-          if (sf !== undefined) baseline.set(file, original.getSemanticDiagnostics(sf).length);
+          if (sf !== undefined)
+            baseline.set(
+              file,
+              original.getSemanticDiagnostics(sf).filter(isProjectionNonUnused).length,
+            );
         }
         for (const [file, text] of projection.files) host.addVirtualFile(file, text);
         host.addVirtualFile(projection.declFile, projection.declText);
@@ -2062,7 +2068,10 @@ function loadProgram7(
         for (const file of projection.files.keys()) {
           const sf = program.getSourceFile(file);
           if (sf === undefined) continue;
-          if (program.getSemanticDiagnostics(sf).length > (baseline.get(file) ?? 0)) {
+          if (
+            program.getSemanticDiagnostics(sf).filter(isProjectionNonUnused).length >
+            (baseline.get(file) ?? 0)
+          ) {
             dropped.push(file);
             host.addVirtualFile(file, original.getSourceFile(file)!.text);
           }

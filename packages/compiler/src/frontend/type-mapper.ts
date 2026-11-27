@@ -10723,11 +10723,11 @@ function mapErrorMetadataIntersection(type: ts.Type, ctx: TypeMapperCtx): IrType
  * with a class identity, call/construct/index signature, accessor, or a
  * non-literal value field might describe runtime behavior, so it retains the
  * SC2008 refusal instead of borrowing the primitive representation. */
-/** Whether `part` is a pure phantom HTS+ aspect brand object type
- * (`{ readonly __hts_aspects: ... }` or `{ readonly __hts_*: ... }` with no
- * call/construct/index signatures, no class identity, no accessors, and every
- * property starting with `__hts_`). Never strips objects with real data fields. */
-function isPhantomHtsAspectBrand(part: ts.Type, checker: ts.TypeChecker): boolean {
+/** Whether `part` is a pure phantom brand object type (unique-symbol brand
+ * properties `__@...` or double-underscore phantom tag properties `__*` with no
+ * call/construct/index signatures, no class identity, and no accessors). Never
+ * strips objects with real data fields. */
+function isPhantomBrandObject(part: ts.Type, checker: ts.TypeChecker): boolean {
   if ((part.flags & ts.TypeFlags.Object) === 0) return false;
   const sym = part.getSymbol();
   if (sym !== undefined && (sym.flags & ts.SymbolFlags.Class) !== 0) return false;
@@ -10744,15 +10744,15 @@ function isPhantomHtsAspectBrand(part: ts.Type, checker: ts.TypeChecker): boolea
     if ((prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0) {
       return false;
     }
-    return ts.symbolName(prop).startsWith("__hts_");
+    const name = ts.symbolName(prop);
+    return name.startsWith("__");
   });
 }
 
-/** Unwrap phantom HTS+ aspect brand intersections such as
- * `DataView & { readonly __hts_aspects: Record<"MinByteLength(8)", true> }`
- * (including stacked `WithAspect<WithAspect<T, A>, B>`). Returns the single
- * underlying runtime type `T`, or `null` if `type` is not a pure phantom
- * aspect intersection. */
+/** Unwrap phantom brand intersections such as
+ * `DataView & { readonly [BRAND]: true }` or `Uint8Array & { readonly __brand: "foo" }`.
+ * Returns the single underlying runtime type `T`, or `null` if `type` is not a
+ * pure phantom brand intersection. */
 export function stripPhantomAspectBrand(type: ts.Type, checker: ts.TypeChecker): ts.Type | null {
   if (!type.isIntersectionType()) return null;
   const nonBrand: ts.Type[] = [];
@@ -10762,7 +10762,7 @@ export function stripPhantomAspectBrand(type: ts.Type, checker: ts.TypeChecker):
       for (const part of ts.constituentTypes(t)) collect(part);
       return;
     }
-    if (isPhantomHtsAspectBrand(t, checker)) {
+    if (isPhantomBrandObject(t, checker)) {
       strippedBrand = true;
       return;
     }
