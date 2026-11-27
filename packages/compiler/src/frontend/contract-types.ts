@@ -152,16 +152,76 @@ function markerOfHeritage(checker: ts.TypeChecker, node: HeritageElement): Marke
 }
 
 /** The marker a type reference names, when it names one. */
-function markerTypeOf(checker: ts.TypeChecker, ref: ts.TypeReferenceNode): ContractMarker | null {
+export function markerTypeOf(
+  checker: ts.TypeChecker,
+  ref: ts.TypeReferenceNode,
+): ContractMarker | null {
   const resolution = markerOf(checker, ref);
   return resolution?.kind === "marker" ? resolution.marker : null;
+}
+
+/** Prefix of contract marker aliases emitted into `__scriptc_decl_boundary__.d.ts`
+ * when an npm package re-exports `@scriptc/types` markers across the
+ * declaration-typed boundary. */
+export const PROJECTED_CONTRACT_PREFIX = "__scriptc_contract_";
+
+/** Whether `ref` names a transparent type alias wrapper whose body is its
+ * first type parameter (`type W<T> = T` or `type W<T, ...> = T & Brand`) so
+ * an inner contract marker like `Int32` or `UInt64` still attaches to the
+ * enclosing declaration or return type. */
+export function isTransparentWrapperAlias(
+  checker: ts.TypeChecker,
+  ref: ts.TypeReferenceNode,
+): boolean {
+  const name = ref.typeName;
+  const ident = ts.isIdentifier(name)
+    ? name
+    : ts.isQualifiedName(name) && ts.isIdentifier(name.right)
+      ? name.right
+      : undefined;
+  if (ident === undefined) return false;
+  let current = symbolAt(checker, ident);
+  const seen = new Set<ts.Symbol>();
+  for (let step = 0; current !== undefined && step < 8; step++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const decl = current.declarations?.[0];
+    if (decl === undefined) break;
+    if (ts.isTypeAliasDeclaration(decl)) {
+      const firstParam = decl.typeParameters?.nodes[0];
+      if (firstParam === undefined) return false;
+      const paramName = firstParam.name.text;
+      const rhs = decl.type;
+      if (
+        ts.isTypeReferenceNode(rhs) &&
+        ts.isIdentifier(rhs.typeName) &&
+        rhs.typeName.text === paramName
+      ) {
+        return true;
+      }
+      if (ts.isIntersectionTypeNode(rhs)) {
+        return rhs.types.nodes.some(
+          (part) =>
+            ts.isTypeReferenceNode(part) &&
+            ts.isIdentifier(part.typeName) &&
+            part.typeName.text === paramName,
+        );
+      }
+      return false;
+    }
+    current = current.flags & ts.SymbolFlags.Alias ? aliasOf(checker, current) : undefined;
+  }
+  return false;
 }
 
 /** The module a declaration file is the entry of: the contract packages'
  * `index.d.ts`, in the workspace (`packages/<name>/index.d.ts`) or installed
  * (`node_modules/@scriptc/<name>/index.d.ts`). */
 function contractModuleOfFile(fileName: string): string | null {
-  if (/(?:^|[\\/])(?:@scriptc[\\/]types|packages[\\/]types)[\\/]index\.d\.ts$/.test(fileName))
+  if (
+    /(?:^|[\\/])(?:@scriptc[\\/]types|packages[\\/]types)[\\/]index\.d\.ts$/.test(fileName) ||
+    /(?:^|[\\/])__scriptc_decl_boundary__\.d\.ts$/.test(fileName)
+  )
     return CONTRACT_TYPES_MODULE;
   if (
     /(?:^|[\\/])(?:@scriptc[\\/]experimental|packages[\\/]experimental)[\\/]index\.d\.ts$/.test(
@@ -236,7 +296,10 @@ function markerNamed(
         current = aliasOf(checker, current);
         continue;
       }
-      const name = ts.symbolName(current);
+      const rawName = ts.symbolName(current);
+      const name = rawName.startsWith(PROJECTED_CONTRACT_PREFIX)
+        ? rawName.slice(PROJECTED_CONTRACT_PREFIX.length)
+        : rawName;
       if (!MARKERS.has(name) || markerModule(name) !== module) return null;
       return { kind: "marker", marker: name as ContractMarker };
     }
@@ -313,6 +376,9 @@ function contractFiles(
   };
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
+    if (sf.text.includes(PROJECTED_CONTRACT_PREFIX)) {
+      add(sf);
+    }
     for (const statement of sf.statements.nodes) {
       const specifier = moduleSpecifierOf(statement);
       if (specifier === null) continue;
@@ -734,8 +800,9 @@ function place(
       elements = true;
     }
   }
-  // NoThrow<Int32> / CheckFree<UInt64> / NoThrow<CheckFree<T>>: unwrap outer
-  // return-wrapper markers so the inner marker attaches to the same function.
+  // NoThrow<Int32> / CheckFree<UInt64> / NoThrow<Wrapper<Int32>>: unwrap outer
+  // return-wrapper markers and transparent identity/brand type aliases so the
+  // inner marker attaches to the same function or binding.
   while (parent !== undefined && ts.isTypeReferenceNode(parent)) {
     const wrapper = markerTypeOf(checker, parent);
     if (
@@ -745,15 +812,24 @@ function place(
     ) {
       node = parent;
       parent = parent.parent;
-    } else {
-      break;
+      continue;
     }
+    if (
+      parent.typeArguments?.nodes[0] === node &&
+      isTransparentWrapperAlias(checker, parent)
+    ) {
+      node = parent;
+      parent = parent.parent;
+      continue;
+    }
+    break;
   }
   const note = (name: string): ContractNote =>
     elements
       ? { marker, loc: locOf(ref), name, elements: true }
       : { marker, loc: locOf(ref), name };
   if (parent === undefined) return unsupported(out, ref, marker);
+  if (ts.isTypePredicateNode(parent)) return;
   if (ts.isFunctionLike(parent) && parent.type === node) {
     if (!ts.isFunctionLikeDeclaration(parent)) return unsupported(out, ref, marker);
     const key = contractLocKey(locOf(parent));
