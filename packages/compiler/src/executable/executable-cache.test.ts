@@ -942,6 +942,9 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   },
   "npm-static": { keyed: (o) => ({ ...o, npmStatic: ["a-package"] }) },
   "shape-overlay": { keyed: (o) => ({ ...o, shapeOverlay: true }) },
+  "keep-exports": { keyed: (o) => ({ ...o, keepExports: true }) },
+  proofs: { keyed: (o) => ({ ...o, proofs: { hash: "a".repeat(64), requireProofs: true } }) },
+  "require-proofs": { keyed: (o) => ({ ...o, proofs: { hash: "none", requireProofs: true } }) },
   "provenance-sources": {
     unkeyed: "a build that rewrites its sources for provenance uses no cache (cacheRoot is null)",
   },

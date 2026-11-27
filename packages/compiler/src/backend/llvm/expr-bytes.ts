@@ -7,6 +7,7 @@ import type { LlvmEmitterContext, LlValue, OffsetIndex } from "./expr-context.js
 import { F64_INF, exactIndexLines, exactOffsetIndexLines, f64Lit, sizeToDouble } from "./common.js";
 import { alwaysExactInteger, exactInteger } from "./integer-values.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
+import { BYTES_LENGTH_RANGE } from "../../ir/integer-loop-facts.js";
 import { emitByteNumber } from "./byte-numbers.js";
 import { integerOrNaNIndex, integerOrNaNRange } from "./wrapping-sums.js";
 import { bytesElementAlias, bytesHeaderAlias, bytesHeaderValueAlias } from "./bytes-alias.js";
@@ -231,12 +232,17 @@ export function emitBytesIndex(
 }
 
 /** Records that `value` is the view `receiver` reads, so the header reads of
- * an access through it use the values a loop entry read (bytes-headers.ts). */
+ * an access through it use the values a loop/function entry read (bytes-headers.ts). */
 export function noteBytesReceiver(host: LlvmEmitterContext, receiver: IrExpr, value: string): void {
   const scope = host.bytesHeaders;
-  if (scope === null || receiver.kind !== "varRef" || scope.fn !== host.currentFunctionName) return;
-  const header = scope.locals.get(receiver.localId);
-  if (header !== undefined) scope.values.set(value, header);
+  if (scope === null || scope.fn !== host.currentFunctionName) return;
+  if (receiver.kind === "varRef") {
+    const header = scope.locals.get(receiver.localId);
+    if (header !== undefined) scope.values.set(value, header);
+  } else if (receiver.kind === "fieldGet" && receiver.obj.kind === "varRef") {
+    const header = scope.fields.get(`${receiver.obj.localId}\0${receiver.className}\0${receiver.field}`);
+    if (header !== undefined) scope.values.set(value, header);
+  }
 }
 
 /** The header fields a loop entry read for the view `receiver`, if any. */
@@ -253,12 +259,13 @@ export function emitBytesHeaderLength(
   host: LlvmEmitterContext,
   receiver: string,
   value = false,
+  invariant = false,
 ): string {
   const cached = cachedHeader(host, receiver);
   if (cached !== undefined) return cached.length;
   const p = host.B.tmp();
   const len = host.B.tmp();
-  const alias = value ? bytesHeaderValueAlias(host) : bytesHeaderAlias(host);
+  const alias = value ? bytesHeaderValueAlias(host, invariant) : bytesHeaderAlias(host);
   host.B.line(`${p} = getelementptr inbounds %ScrBytes, ptr ${receiver}, i64 0, i32 1`);
   host.B.line(`${len} = load ${host.sizeType}, ptr ${p}${alias}`);
   return len;
@@ -279,15 +286,21 @@ export function emitBytesLength(
   elem: IrBytesElem,
   receiver: string,
   bytes: boolean,
+  invariant = false,
 ): LlValue {
   const B = host.B;
-  const len = emitBytesHeaderLength(host, receiver, true);
+  const len = emitBytesHeaderLength(host, receiver, true, invariant);
   const size = BYTES_ELEMENT_SIZE[elem];
   const count = bytes && size !== 1 ? B.tmp() : len;
   if (count !== len) B.line(`${count} = shl ${host.sizeType} ${len}, ${Math.log2(size)}`);
   const out = B.tmp();
   B.line(`${out} = ${sizeToDouble(host.sizeType)} ${host.sizeType} ${count} to double`);
-  return { name: out, type: F64 };
+  return {
+    name: out,
+    type: F64,
+    ...(host.sizeType === "i32" ? { uint32: count } : {}),
+    integer: { name: count, type: host.sizeType, signed: false, range: BYTES_LENGTH_RANGE },
+  };
 }
 
 /** A view's shared backing (null for a buffer this thread owns). It is
@@ -861,21 +874,28 @@ export function emitBytesIntrinsic(
         `llvm emitter bug: bytesIntrinsic ${e.method} kind must be a strLit`,
       );
     const r0 = host.emitStableReceiver(e.receiver, e.args.slice(1));
+    noteBytesReceiver(host, e.receiver, r0.name);
     const rest = e.args.slice(1).map((a) => host.emitExpr(a));
     const access = byteNumberAccess(e);
-    const numeric = (fallback: () => LlValue): LlValue =>
-      access
-        ? emitByteNumber(
-            host,
-            e,
-            access,
-            r0,
-            rest[access.offsetArg - 1]!,
-            access.write ? rest[access.valueArg - 1]! : null,
-            String(access.littleEndian),
-            fallback,
-          )
-        : fallback();
+    const numeric = (fallback: () => LlValue): LlValue => {
+      if (!access) return fallback();
+      const outerScope = host.bytesAccessScope;
+      host.bytesAccessScope = host.bytesAliasScopes.get(e) ?? outerScope;
+      try {
+        return emitByteNumber(
+          host,
+          e,
+          access,
+          r0,
+          rest[access.offsetArg - 1]!,
+          access.write ? rest[access.valueArg - 1]! : null,
+          String(access.littleEndian),
+          fallback,
+        );
+      } finally {
+        host.bytesAccessScope = outerScope;
+      }
+    };
     if (e.method === "readNum" || e.method === "writeNum") {
       const spec = BYTES_NUM_KIND[tok.value];
       if (!spec)
@@ -933,12 +953,19 @@ export function emitBytesIntrinsic(
   // independent owners, while writes retain no operand beyond the call.
   const args = e.args.map((a) => emitBorrowedInput(host, a));
   const NAN = f64Lit(NaN);
+  const invariantLength =
+    host.currentCheckFree ||
+    (e.receiver.kind === "varRef" && host.currentParameters.has(e.receiver.localId)) ||
+    (e.receiver.kind === "fieldGet" &&
+      e.receiver.obj.kind === "varRef" &&
+      host.currentParameters.has(e.receiver.obj.localId) &&
+      host.readonlyBytesFields.has(`${e.receiver.className}\0${e.receiver.field}`));
   switch (method) {
     case "length":
       if (e.receiver.type.kind !== "bytes") {
         throw new InternalCompilerError("llvm emitter bug: bytesIntrinsic length on non-bytes");
       }
-      return host.emitBytesLength(e.receiver.type.elem, r.name, false);
+      return host.emitBytesLength(e.receiver.type.elem, r.name, false, invariantLength);
     case "byteLength":
       if (e.receiver.type.kind !== "bytes") {
         throw new InternalCompilerError("llvm emitter bug: bytesIntrinsic byteLength on non-bytes");
@@ -950,7 +977,7 @@ export function emitBytesIntrinsic(
       // keeps the inline header load.
       if (host.mod.bytesHeadersMutable === true)
         return call("scr_js_bytes_byte_length", "double (ptr)", `ptr ${r.name}`, false, true);
-      return host.emitBytesLength(e.receiver.type.elem, r.name, true);
+      return host.emitBytesLength(e.receiver.type.elem, r.name, true, invariantLength);
     case "get":
       // Any invalid index traps (the array runtime's discipline).
       if (e.receiver.type.kind !== "bytes") {

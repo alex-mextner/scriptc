@@ -263,6 +263,8 @@
         version = scriptcVersion;
         src = runtimePackSrc;
 
+        hardeningDisable = [ "stackprotector" "zerocallusedregs" ];
+
         nativeBuildInputs = [
           node
           llvmPackages.llvm

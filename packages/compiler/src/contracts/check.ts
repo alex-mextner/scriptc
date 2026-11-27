@@ -70,6 +70,12 @@ import {
 } from "../frontend/contract-types.js";
 import { planInlineArrays } from "../ir/inline-arrays.js";
 import { checkInlineArraySources } from "../ir/inline-array-sources.js";
+import { ProofCertIndex, type LoadedProofCert } from "./proof-cert.js";
+
+export interface ProofCheckOptions {
+  proofCert?: LoadedProofCert;
+  requireProofs?: boolean;
+}
 
 /** The largest array index: 2^32 - 2 (ECMA-262 array index). */
 const MAX_ARRAY_INDEX = 2 ** 32 - 2;
@@ -188,9 +194,10 @@ export function checkContracts(
   mod: IrModule,
   annotations: ContractAnnotations,
   sourceTexts: ReadonlyMap<string, string>,
+  proofs?: ProofCheckOptions,
 ): ContractCheckResult {
   // Range proofs are keyed by node identity: check the module emission sees.
-  const checker = new ContractChecker(unshareNodes(mod), annotations, sourceTexts);
+  const checker = new ContractChecker(unshareNodes(mod), annotations, sourceTexts, proofs);
   return checker.run();
 }
 
@@ -208,13 +215,18 @@ class ContractChecker {
   private readonly contracts: IrContracts = {};
   /** Whether any verified fact was recorded. */
   private recorded = false;
+  private readonly proofIndex: ProofCertIndex | null;
+  private readonly requireProofs: boolean;
 
   constructor(
     readonly mod: IrModule,
     readonly notes: ContractAnnotations,
     readonly sources: ReadonlyMap<string, string>,
+    proofs?: ProofCheckOptions,
   ) {
     this.positions = new SourceLocations(sources);
+    this.proofIndex = proofs?.proofCert ? new ProofCertIndex(proofs.proofCert, sources) : null;
+    this.requireProofs = proofs?.requireProofs === true || proofs?.proofCert !== undefined;
     for (const fn of mod.functions) {
       this.functions.set(fn.name, fn);
       // Synthetic dynamic-class helpers (%dyn.*) carry the location of the
@@ -346,7 +358,6 @@ class ContractChecker {
     this.checkInlineArrays();
     this.checkSingleOwner();
     this.checkCheckFree();
-    this.checkNoThrow();
     this.checkAcyclic();
     const elements = new Int32ElementContracts(this);
     elements.analyze();
@@ -354,6 +365,7 @@ class ContractChecker {
     int32.run();
     const uint64 = new UInt64Contracts(this);
     uint64.run();
+    this.checkNoThrow();
     const immutable = new ImmutableContracts(this);
     immutable.run();
     if (this.diagnostics.length > 0)
@@ -730,14 +742,17 @@ class ContractChecker {
     // contract holds on every platform. Every function on a call cycle counts
     // as checking it, a superset of the functions the backend picks, so the
     // answer does not depend on that choice.
-    const modForMayThrow =
-      this.contracts.checkFree !== undefined
-        ? {
-            ...this.mod,
-            contracts: { ...this.mod.contracts, checkFree: this.contracts.checkFree },
-          }
-        : this.mod;
-    const mt = computeMayThrow(modForMayThrow, { stackChecks: "everyCycleMember", explain: true });
+    const modForMayThrow = this.recorded
+      ? {
+          ...this.mod,
+          contracts: { ...this.mod.contracts, ...this.contracts },
+        }
+      : this.mod;
+    const mt = computeMayThrow(modForMayThrow, {
+      stackChecks: "everyCycleMember",
+      explain: true,
+      ...(this.proofIndex !== null ? { proofCert: this.proofIndex } : {}),
+    });
     const proven: string[] = [];
     for (const { fn, note } of targets) {
       if (fn.async === true || fn.generator !== undefined) {
@@ -794,11 +809,51 @@ class ContractChecker {
   /* ── CheckFree ── */
 
   private checkCheckFree(): void {
+    // Fail closed if any compiled source file's BLAKE3 hash diverges from the
+    // supplied proof certificate (even a 1-byte edit invalidates the proof).
+    if (this.proofIndex !== null && this.proofIndex.staleMismatches.length > 0) {
+      for (const mismatch of this.proofIndex.staleMismatches) {
+        this.report(
+          "SC7005",
+          { file: mismatch.file, start: 0, end: 0 },
+          `proof certificate for '${baseName(mismatch.file)}' is stale (BLAKE3 mismatch: cert has ${mismatch.expectedBlake3.slice(0, 12)}…, source has ${mismatch.actualBlake3.slice(0, 12)}…)`,
+          "regenerate the proof certificate against the current source file",
+        );
+      }
+      return;
+    }
+
     const names = new Set<string>();
-    for (const [key, list] of this.notes.functions)
-      for (const note of list)
-        if (note.marker === "CheckFree")
-          for (const fn of this.fnByLoc.get(key) ?? []) names.add(fn.name);
+    for (const [key, list] of this.notes.functions) {
+      for (const note of list) {
+        if (note.marker !== "CheckFree") continue;
+        for (const fn of this.fnByLoc.get(key) ?? []) {
+          if (this.requireProofs) {
+            const certFn = this.proofIndex?.functionFor(fn) ?? null;
+            if (certFn === null || !certFn.claims.includes("checkfree")) {
+              this.report(
+                "SC7005",
+                note.loc,
+                `CheckFree on '${note.name}' requires a valid proof certificate`,
+                "have its prover emit a matching scriptc-proof-cert/v1 certificate and pass it via --proofs <path>",
+              );
+              continue;
+            }
+          }
+          names.add(fn.name);
+        }
+      }
+    }
+    // Also honor functions certified as `checkfree` directly by a BLAKE3-verified certificate.
+    if (this.proofIndex !== null) {
+      for (const fn of this.mod.functions) {
+        if (fn.async === true || fn.generator !== undefined) continue;
+        const certFn = this.proofIndex.functionFor(fn);
+        if (certFn !== null && certFn.claims.includes("checkfree")) {
+          names.add(fn.name);
+        }
+      }
+    }
     if (names.size > 0) this.record("checkFree", [...names]);
   }
 }

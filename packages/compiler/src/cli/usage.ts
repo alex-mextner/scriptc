@@ -41,6 +41,8 @@ export const CLI_OPTIONS = {
   define: { type: "string", multiple: true },
   "shape-overlay": { type: "boolean" },
   "keep-exports": { type: "boolean", default: false },
+  proofs: { type: "string" },
+  "require-proofs": { type: "boolean", default: false },
   "provenance-sources": { type: "boolean", default: false },
   "external-types": { type: "string", multiple: true },
   tier: { type: "string" },
@@ -484,6 +486,29 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  proofs: {
+    entries: [
+      {
+        term: "--proofs <path>",
+        help: [
+          "path to an scriptc-proof-cert/v1 JSON proof certificate;",
+          "verifies source BLAKE3 hashes and elides only span-attested",
+          "bounds checks (implies --require-proofs)",
+        ],
+      },
+    ],
+  },
+  "require-proofs": {
+    entries: [
+      {
+        term: "--require-proofs",
+        help: [
+          "fail closed with SC7005 on any @checkfree / CheckFree<T>",
+          "function without a BLAKE3-matched proof certificate",
+        ],
+      },
+    ],
+  },
   "provenance-sources": {
     entries: [
       {
@@ -738,6 +763,8 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "define",
   "shape-overlay",
   "keep-exports",
+  "proofs",
+  "require-proofs",
   "provenance-sources",
   "tier",
   "dynamic-tier-warning",
