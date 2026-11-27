@@ -362,15 +362,27 @@ export function computeMayThrow(
           // The may-throw seed hook: throwing library calls (fs.*,
           // json.parse) count exactly like a `throw` statement.
           if (
+            rec.fn === "bigint.parse" &&
+            rec.args[0]?.kind === "strLit"
+          ) {
+            try {
+              BigInt(rec.args[0].value);
+              break;
+            } catch {
+              // invalid literal still throws SyntaxError
+            }
+          }
+          if (
             rec.fn === "bigint.fromF64" &&
             rec.args[0] !== undefined &&
-            ((rec.args[0].kind === "bin" &&
-              (rec.args[0].op === ">>>" ||
-                rec.args[0].op === "|" ||
-                rec.args[0].op === "&" ||
-                rec.args[0].op === "^" ||
-                rec.args[0].op === "<<" ||
-                rec.args[0].op === ">>")) ||
+            ((rec.args[0].kind === "numLit" && Number.isInteger(rec.args[0].value)) ||
+              (rec.args[0].kind === "bin" &&
+                (rec.args[0].op === ">>>" ||
+                  rec.args[0].op === "|" ||
+                  rec.args[0].op === "&" ||
+                  rec.args[0].op === "^" ||
+                  rec.args[0].op === "<<" ||
+                  rec.args[0].op === ">>")) ||
               (fnCheckFree &&
                 rec.args[0].kind === "bytesIntrinsic" &&
                 rec.args[0].method === "get" &&
@@ -382,7 +394,9 @@ export function computeMayThrow(
             break;
           if (
             fnCheckFree &&
-            (rec.fn === "bigint.dataViewGet" ||
+            (rec.fn === "bigint.shl" ||
+              rec.fn === "bigint.shr" ||
+              rec.fn === "bigint.dataViewGet" ||
               rec.fn === "bigint.dataViewSet" ||
               rec.fn === "bigint.bufferRead" ||
               rec.fn === "bigint.bufferWrite")

@@ -586,3 +586,102 @@ test("hardware bit intrinsics popcnt32, ctz32, popcnt64, ctz64 lower to LLVM ctp
   expect(bodyIr).toContain("call i64 @llvm.cttz.i64(i64 ");
   expect(bodyIr).not.toContain("@scr_bigint_");
 });
+
+test("CheckFree + NoThrow UInt64 with DataView get/setBigUint64, bigint literals, and shl/shr is non-throwing with zero _scr_exc_active", () => {
+  const u8 = bytesOf("u8");
+  const fn: IrFunction = {
+    name: "u64ShiftRw",
+    params: [
+      { localId: "dv", name: "dv", type: u8 },
+      { localId: "off", name: "off", type: F64 },
+    ],
+    locals: [
+      { id: "dv", name: "dv", type: u8, mutable: false },
+      { id: "off", name: "off", type: F64, mutable: false },
+      { id: "w", name: "w", type: BIGINT_T, mutable: false },
+      { id: "shifted", name: "shifted", type: BIGINT_T, mutable: false },
+    ],
+    returnType: BIGINT_T,
+    body: [
+      {
+        kind: "varDecl",
+        localId: "w",
+        init: {
+          kind: "libCall",
+          fn: "bigint.dataViewGet",
+          args: [ref("dv", u8), ref("off"), bool(false), bool(true)],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "varDecl",
+        localId: "shifted",
+        init: {
+          kind: "libCall",
+          fn: "bigint.or",
+          args: [
+            {
+              kind: "libCall",
+              fn: "bigint.shl",
+              args: [ref("w", BIGINT_T), bigLit("32")],
+              type: BIGINT_T,
+              loc,
+            },
+            {
+              kind: "libCall",
+              fn: "bigint.shr",
+              args: [ref("w", BIGINT_T), bigLit("32")],
+              type: BIGINT_T,
+              loc,
+            },
+          ],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "bigint.dataViewSet",
+          args: [ref("dv", u8), ref("off"), ref("shifted", BIGINT_T), bool(true)],
+          type: VOID,
+          loc,
+        },
+        loc,
+      },
+      { kind: "return", value: ref("shifted", BIGINT_T), loc },
+    ],
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "u64ShiftRw",
+    functions: [fn],
+    exportedFunctions: ["u64ShiftRw"],
+    contracts: {
+      checkFree: ["u64ShiftRw"],
+      noThrow: ["u64ShiftRw"],
+      int32Params: ["u64ShiftRw\0off"],
+      uint64Returns: ["u64ShiftRw"],
+      uint64Locals: ["u64ShiftRw\0w", "u64ShiftRw\0shifted"],
+    },
+  };
+  expect(validateModule(mod)).toEqual([]);
+  const mt = computeMayThrow(mod);
+  expect(mt.fns.has("u64ShiftRw")).toBe(false);
+  const ll = emitLlvmModule(mod, { keepExports: true, omitMain: true });
+  const bodyStart = ll.search(/define internal i64 @sc_b?f_u64ShiftRw\.i32/);
+  const bodyIr = ll.slice(bodyStart, ll.indexOf("\n}\n", bodyStart));
+  expect(bodyIr).toContain("load i64, ptr ");
+  expect(bodyIr).toContain("shl i64 ");
+  expect(bodyIr).toContain("lshr i64 ");
+  expect(bodyIr).toContain("store i64 ");
+  expect(bodyIr).not.toContain("@scr_bigint_");
+  expect(ll).not.toContain("@scr_exc_active");
+  expect(ll).toMatch(/define i64 @u64ShiftRw\(ptr %a0, i32 %a1\)/);
+});
