@@ -58,8 +58,15 @@ function hoistFieldHeaders(
     if (objLocal.mutable && !parameters.has(ref.objLocalId)) continue;
     const B = emitter.B;
     const obj = B.tmp();
-    B.line(`${obj} = load ptr, ptr ${emitter.binding(ref.objLocalId).slot}${emitter.slotAlias(ref.objLocalId)}`);
-    const { ptr, type, inline } = emitter.classFieldPtr(obj, ref.className, ref.field, "compressed");
+    B.line(
+      `${obj} = load ptr, ptr ${emitter.binding(ref.objLocalId).slot}${emitter.slotAlias(ref.objLocalId)}`,
+    );
+    const { ptr, type, inline } = emitter.classFieldPtr(
+      obj,
+      ref.className,
+      ref.field,
+      "compressed",
+    );
     if (inline || type.kind !== "bytes") continue;
     const view = emitter.loadField(ptr, type, false);
     fields.set(key, {
@@ -158,14 +165,17 @@ export function emitFunctionBytesHeaders(
 ): BytesHeaderScope | null {
   if (emitter.mod.bytesHeadersMutable === true && !emitter.currentCheckFree) return null;
   const paramIds = new Set(fn.params.map((p) => p.localId));
-  const bytesParams = emitter.currentCheckFree
-    ? fn.params.filter((p) => p.type.kind === "bytes").map((p) => p.localId)
-    : [];
+  const bytesParamSet = new Set(
+    fn.params.filter((p) => p.type.kind === "bytes").map((p) => p.localId),
+  );
+  const accessedBytesParams = new Set<string>(emitter.currentCheckFree ? bytesParamSet : []);
   const fieldReceivers = new Map<string, FieldReceiverRef>();
   const rebound = new Set<string>();
   const mutatedFields = new Set<string>();
-  const recordFieldReceiver = (e: IrExpr): void => {
-    if (
+  const recordReceiver = (e: IrExpr): void => {
+    if (e.kind === "varRef" && bytesParamSet.has(e.localId)) {
+      accessedBytesParams.add(e.localId);
+    } else if (
       e.kind === "fieldGet" &&
       e.type.kind === "bytes" &&
       e.obj.kind === "varRef" &&
@@ -183,8 +193,10 @@ export function emitFunctionBytesHeaders(
   };
   everyStmtList(fn.body, {
     expr: (e) => {
-      if (e.kind === "bytesIntrinsic") recordFieldReceiver(e.receiver);
-      else if (
+      if (e.kind === "bytesIntrinsic") {
+        recordReceiver(e.receiver);
+        if (e.method === "setFrom" && e.args[0] !== undefined) recordReceiver(e.args[0]);
+      } else if (
         e.kind === "libCall" &&
         (e.fn === "bigint.dataViewGet" ||
           e.fn === "bigint.dataViewSet" ||
@@ -192,12 +204,12 @@ export function emitFunctionBytesHeaders(
           e.fn === "bigint.bufferWrite") &&
         e.args[0] !== undefined
       ) {
-        recordFieldReceiver(e.args[0]);
+        recordReceiver(e.args[0]);
       } else if (e.kind === "assignExpr" || e.kind === "incDec") rebound.add(e.localId);
       return true;
     },
     stmt: (s) => {
-      if (s.kind === "bytesSet") recordFieldReceiver(s.arr);
+      if (s.kind === "bytesSet") recordReceiver(s.arr);
       else if (s.kind === "fieldSet") mutatedFields.add(`${s.className}\0${s.field}`);
       else if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl")
         rebound.add(s.localId);
@@ -206,7 +218,7 @@ export function emitFunctionBytesHeaders(
     },
   });
   const locals = new Map<string, BytesHeader>();
-  for (const id of bytesParams) {
+  for (const id of accessedBytesParams) {
     if (rebound.has(id)) continue;
     const local = emitter.currentLocals.get(id);
     if (local === undefined || local.boxed === true || local.type.kind !== "bytes") continue;

@@ -4,7 +4,8 @@ import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { f64Lit } from "./common.js";
 import { exactInteger, widenInteger } from "./integer-values.js";
 import { emitTruncF64 } from "./trunc.js";
-import { bytesElementAlias, bytesHeaderAlias } from "./bytes-alias.js";
+import { bytesElementAlias } from "./bytes-alias.js";
+import { emitBytesHeaderLength } from "./expr-bytes.js";
 
 /** Supported LLVM targets are little-endian. All memory accesses use align
  * 1: Buffer fields and DataView windows can start at arbitrary byte offsets. */
@@ -102,12 +103,9 @@ function emitByteNumberScoped(
     if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
     fits = "true";
   } else {
-    const lengthPtr = B.tmp(),
-      length = B.tmp(),
+    const length = emitBytesHeaderLength(host, receiver.name),
       capacity = B.tmp();
     room = B.tmp();
-    B.line(`${lengthPtr} = getelementptr inbounds %ScrBytes, ptr ${receiver.name}, i64 0, i32 1`);
-    B.line(`${length} = load ${size}, ptr ${lengthPtr}${bytesHeaderAlias(host)}`);
     B.line(`${room} = icmp uge ${size} ${length}, ${spec.width}`);
     B.line(`${capacity} = sub ${size} ${length}, ${spec.width}`);
     if (integer) {

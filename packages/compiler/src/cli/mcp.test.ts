@@ -89,6 +89,7 @@ const SAMPLES: Record<string, Json> = {
   libnode: "beside",
   exceptions: "rare",
   target_cpu: "baseline",
+  cpu: "baseline",
   profile_generate: join(scratch, "run-%p.profraw"),
   profile_use: join(scratch, "merged.profdata"),
   emit_lowered: join(scratch, "main.lowered"),

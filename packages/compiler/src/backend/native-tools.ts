@@ -120,7 +120,7 @@ export function emitNativeObject(options: {
     "--target",
     options.target.llvmTriple,
     "--opt-level",
-    options.optimization === "dev" ? "0" : "2",
+    options.optimization === "dev" ? "0" : options.optimization === "speed" ? "3" : "2",
     "--relocation-model",
     options.target.relocationModel,
     "--diagnostic-format",

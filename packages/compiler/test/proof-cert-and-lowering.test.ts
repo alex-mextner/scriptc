@@ -114,7 +114,9 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
     const partialInvalidBlocks = partialBody.match(/bytes\.index\.invalid/g) ?? [];
     expect(partialInvalidBlocks.length).toBeGreaterThan(0);
     // And there are 2 element loads, only 1 guarded by a branch to bytes.index.invalid.
-    expect(partialBody.match(/br i1 %\w+, label %bytes\.index\.valid\d*, label %bytes\.index\.invalid/g)).toHaveLength(1);
+    expect(
+      partialBody.match(/br i1 %\w+, label %bytes\.index\.valid\d*, label %bytes\.index\.invalid/g),
+    ).toHaveLength(1);
 
     // Now attest BOTH `buf[i]` and `buf[j]` -> zero bounds checks!
     const fullCert: ProofCert = {
@@ -414,13 +416,16 @@ export function runTable(n: Int32): Int32 {
     expect(inRangeFn).toContain("!invariant.load !{}");
 
     // Table.sumAll should hoist `this.buckets` header loads ahead of the loop body.
-    const sumMatch = /define internal [^\n]*@sc_b?f_(?:_x25_)?Table_sumAll(?:\.i32)?\([^\n]*\)[^\n]*\{[\s\S]*?^\}/m.exec(
-      ll,
-    );
+    const sumMatch =
+      /define internal [^\n]*@sc_b?f_(?:_x25_)?Table_sumAll(?:\.i32)?\([^\n]*\)[^\n]*\{[\s\S]*?^\}/m.exec(
+        ll,
+      );
     expect(sumMatch).not.toBeNull();
     const sumIr = sumMatch![0];
     // Fast loop body should contain ZERO %ScrBytes header loads (hoisted ahead of loop).
-    const fastLoopMatch = /bytes\.version\.fast\d*:[\s\S]*?loop\.b\d+:([\s\S]*?)loop\.u\d+:/m.exec(sumIr);
+    const fastLoopMatch = /bytes\.version\.fast\d*:[\s\S]*?loop\.b\d+:([\s\S]*?)loop\.u\d+:/m.exec(
+      sumIr,
+    );
     expect(fastLoopMatch).not.toBeNull();
     expect(fastLoopMatch![1]).not.toContain("getelementptr inbounds %ScrBytes");
   } finally {
@@ -767,6 +772,242 @@ export function keepRealDataIntersection(v: { x: number } & { extra: number }): 
     const copyPruned = extractFn(await readFile(llPrunedPath, "utf8"), "copyTwoWords");
     expect(copyPruned).not.toContain("@scr_dyn_call");
     expect(copyPruned.match(/bytes\.number\.slow\d*:/g)).toHaveLength(1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--cpu native and SCRIPTC_CPU=native emit host target-cpu while default stays deterministic", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-cpu-native-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `import type { Int32 } from "@scriptc/types";
+export function sumU32(xs: Uint32Array): Int32 {
+  let acc: Int32 = 0;
+  for (let i: Int32 = 0; i < (xs.length | 0); i = (i + 1) | 0) {
+    acc = (acc + (xs[i]! | 0)) | 0;
+  }
+  return acc;
+}
+const a = new Uint32Array(4);
+a[0] = 10; a[1] = 20; a[2] = 30; a[3] = 40;
+console.log(sumU32(a));
+`;
+    await writeFile(entry, source);
+
+    const cli = join(repoRoot, "packages/cli/dist/main.js");
+    const defaultLl = join(dir, "default.ll");
+    const nativeLl = join(dir, "native.ll");
+    const envNativeLl = join(dir, "env-native.ll");
+    const nativeBin = join(dir, "native-bin");
+
+    const envClean = { ...process.env };
+    delete envClean["SCRIPTC_CPU"];
+
+    // 1. Default build (no --cpu, no SCRIPTC_CPU) keeps deterministic baseline IR (no target-cpu attr).
+    const rDefault = spawnSync(
+      process.execPath,
+      [cli, "build", entry, "--emit=llvm", "-o", defaultLl],
+      { encoding: "utf8", env: envClean },
+    );
+    expect(rDefault.status, rDefault.stderr).toBe(0);
+    const defaultIr = await readFile(defaultLl, "utf8");
+    expect(defaultIr).not.toContain('"target-cpu"=');
+
+    // 2. `--cpu native` emits the host target-cpu attribute (when host is non-baseline).
+    const rNative = spawnSync(
+      process.execPath,
+      [cli, "build", entry, "--emit=llvm", "--cpu", "native", "-o", nativeLl],
+      { encoding: "utf8", env: envClean },
+    );
+    expect(rNative.status, rNative.stderr).toBe(0);
+    const nativeIr = await readFile(nativeLl, "utf8");
+
+    // 3. `SCRIPTC_CPU=native` produces identical LLVM IR to `--cpu native`.
+    const rEnv = spawnSync(
+      process.execPath,
+      [cli, "build", entry, "--emit=llvm", "-o", envNativeLl],
+      { encoding: "utf8", env: { ...envClean, SCRIPTC_CPU: "native" } },
+    );
+    expect(rEnv.status, rEnv.stderr).toBe(0);
+    const envIr = await readFile(envNativeLl, "utf8");
+    expect(envIr).toBe(nativeIr);
+
+    if (process.platform === "darwin" && process.arch === "arm64") {
+      expect(nativeIr).toMatch(/"target-cpu"="apple-m\d+"/);
+    }
+
+    // 4. Native binary compiled with `--cpu native --optimization speed` runs and matches expected output.
+    const rBin = spawnSync(
+      process.execPath,
+      [cli, "build", entry, "--optimization", "speed", "--cpu", "native", "-o", nativeBin],
+      { encoding: "utf8", env: envClean },
+    );
+    expect(rBin.status, rBin.stderr).toBe(0);
+    const run = spawnSync(nativeBin, { encoding: "utf8" });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout.trim()).toBe("100");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("TypedArray header !range, zero-fptosi .length|0, verified @requires llvm.assume (with negative unproved control), and inline .set() memmove", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-typedarray-proof-opt-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const certPath = join(dir, "proofs.json");
+    const source = `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
+
+/**
+ * @checkfree
+ * @requires 0 <= n
+ * @requires n <= src.length
+ * @requires n <= dst.length
+ * @disjoint(src, dst)
+ */
+export function provedCopyChecked(src: Uint32Array, dst: Uint32Array, n: Int32): CheckFree<NoThrow<Int32>> {
+  let acc: Int32 = 0;
+  for (let i: Int32 = 0; i < n; i = (i + 1) | 0) {
+    const v: Int32 = src[i]! | 0;
+    dst[i] = v >>> 0;
+    acc = (acc + v) | 0;
+  }
+  return (acc + (src.length | 0)) | 0;
+}
+
+/**
+ * Negative control: NOT in proof certificate and not marked checkfree.
+ * Must NEVER emit @llvm.assume from @requires and MUST keep bounds checks.
+ *
+ * @requires 0 <= n
+ * @requires n <= src.length
+ * @requires n <= dst.length
+ */
+export function unprovedCopyControl(src: Uint32Array, dst: Uint32Array, n: Int32): Int32 {
+  let acc: Int32 = 0;
+  for (let i: Int32 = 0; i < n; i = (i + 1) | 0) {
+    const v: Int32 = src[i]! | 0;
+    dst[i] = v >>> 0;
+    acc = (acc + v) | 0;
+  }
+  return (acc + (src.length | 0)) | 0;
+}
+
+export function copyWithSet(dst: Uint32Array, src: Uint32Array, off: Int32): Int32 {
+  dst.set(src, off);
+  return dst[off]! | 0;
+}
+
+const a = new Uint32Array(4);
+a[0] = 3; a[1] = 5; a[2] = 7; a[3] = 11;
+const b = new Uint32Array(6);
+const r1 = provedCopyChecked(a, b, 4);
+const r2 = copyWithSet(b, a, 2);
+// Overlapping subarray copy (must behave like memmove, not clobber)
+const ov = new Uint32Array(6);
+ov[0] = 1; ov[1] = 2; ov[2] = 3; ov[3] = 4;
+ov.set(ov.subarray(0, 4), 1);
+let oobThrew = 0;
+try {
+  b.set(a, 5);
+} catch {
+  oobThrew = 1;
+}
+console.log(\`\${r1},\${r2},\${b[2]},\${b[5]},\${ov[1]},\${ov[4]},\${oobThrew}\`);
+`;
+    await writeFile(entry, source);
+
+    const cert: ProofCert = {
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "prover", version: "0.1.0" },
+      modules: [
+        {
+          path: entry,
+          blake3: blake3Hex(source),
+          functions: [
+            {
+              name: "provedCopyChecked",
+              span: spanOf(source, "export function provedCopyChecked"),
+              claims: ["checkfree", "nothrow"],
+              disjointPairs: [[0, 1]],
+              accesses: [
+                {
+                  span: spanOf(source, "src[i]"),
+                  kind: "typedArrayGet",
+                  receiver: "src",
+                  width: 4,
+                  rule: "counted-loop",
+                },
+                {
+                  span: spanOf(source, "dst[i] = v >>> 0"),
+                  kind: "typedArraySet",
+                  receiver: "dst",
+                  width: 4,
+                  rule: "counted-loop",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(certPath, JSON.stringify(cert, null, 2));
+
+    const llPath = join(dir, "out.ll");
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      proofsPath: certPath,
+      requireProofs: true,
+    });
+    if (!res.ok) {
+      throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const ll = await readFile(llPath, "utf8");
+
+    // 1. Proved function: !range on ScrBytes.len, @llvm.assume from @requires, !noalias, zero bounds checks, zero fptosi on .length | 0.
+    const provedFn = extractFn(ll, "provedCopyChecked");
+    expect(provedFn).toContain("!range !{i64 0, i64 9007199254740992}");
+    expect(provedFn).toContain("call void @llvm.assume(i1");
+    expect(provedFn).toContain("!alias.scope");
+    expect(provedFn).toContain("!noalias");
+    expect(provedFn).not.toContain("bytes.index.invalid");
+    expect(provedFn).not.toContain("fptosi double");
+
+    // 2. Negative control: unproved function has NO @llvm.assume and NO cert !noalias, and retains bounds checks.
+    const unprovedFn = extractFn(ll, "unprovedCopyControl");
+    expect(unprovedFn).not.toContain("@llvm.assume");
+    expect(unprovedFn).not.toContain("cert.");
+    expect(unprovedFn).toContain("bytes.index.invalid");
+    expect(unprovedFn).not.toContain("fptosi double");
+
+    // 3. Inline same-type TypedArray.set() lowers to llvm.memmove with checked fallback.
+    const setFn = extractFn(ll, "copyWithSet");
+    expect(setFn).toContain("@llvm.memmove.p0.p0.i64");
+    expect(setFn).toContain("bytes.set.fast");
+    expect(setFn).toContain("@scr_bytes_set_from");
+
+    // 4. Native execution verifies exact runtime semantics including overlapping subarray memmove and OOB RangeError.
+    const binPath = join(dir, "out-bin");
+    const binRes = await compile(entry, {
+      outDir: dir,
+      outPath: binPath,
+      outputKind: "exe",
+      optimization: "speed",
+      proofsPath: certPath,
+      requireProofs: true,
+    });
+    if (!binRes.ok) {
+      throw new Error(binRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const run = spawnSync(binPath, { encoding: "utf8" });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout.trim()).toBe("30,3,3,11,1,4,1");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

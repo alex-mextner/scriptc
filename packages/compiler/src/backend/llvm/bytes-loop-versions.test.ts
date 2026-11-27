@@ -301,7 +301,9 @@ test("emitted loops version the body and tag typed-array memory", () => {
   // Header loads are invariant for the view's lifetime; element accesses
   // are not.
   expect(body).toMatch(/load ptr, ptr [^\n]*, !tbaa !\d+, !invariant\.load !\{\}$/m);
-  expect(body).toMatch(/load i64, ptr [^\n]*, !tbaa !\d+, !invariant\.load !\{\}$/m);
+  expect(body).toMatch(
+    /load i64, ptr [^\n]*, !tbaa !\d+, !invariant\.load !\{\}, !range !\{i64 0, i64 9007199254740992\}$/m,
+  );
   expect(body).not.toMatch(/(load double|store double)[^\n]*invariant\.load/);
 });
 

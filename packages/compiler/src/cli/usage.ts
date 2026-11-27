@@ -24,6 +24,7 @@ export const CLI_OPTIONS = {
   "large-pages": { type: "boolean", default: false },
   exceptions: { type: "string" },
   "target-cpu": { type: "string" },
+  cpu: { type: "string" },
   "cpu-dispatch": { type: "boolean" },
   "profile-generate": { type: "string" },
   "profile-use": { type: "string" },
@@ -306,13 +307,26 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
   "target-cpu": {
     entries: [
       {
-        term: "--target-cpu <baseline|x86-64-v2|x86-64-v3|x86-64-v4|native>",
+        term: "--target-cpu <baseline|x86-64-v2|x86-64-v3|x86-64-v4|apple-m1..m5|native>",
         help: [
-          "x86-64: compile the program's code for a CPU level",
-          "(default: baseline, which runs on any x86-64 CPU). The",
-          "executable then requires that level: v3 adds AVX2, BMI2",
-          "and FMA, v4 adds AVX-512. native uses the build host's",
-          "level. The runtime keeps its baseline code",
+          "compile the program's code for a target CPU (default:",
+          "baseline, portable across CPUs). x86-64 accepts v2..v4;",
+          "ARM64 accepts concrete LLVM CPU names (apple-m1..m5,",
+          "neoverse-*, cortex-*). native selects the build host's",
+          "CPU. Also configurable via --cpu or SCRIPTC_CPU.",
+          "The runtime keeps its baseline code",
+        ],
+      },
+    ],
+  },
+  cpu: {
+    entries: [
+      {
+        term: "--cpu <name>",
+        help: [
+          "alias for --target-cpu (e.g. --cpu native, --cpu apple-m5,",
+          "--cpu x86-64-v3). Also read from SCRIPTC_CPU when unset.",
+          "Default deterministic target is unchanged when omitted",
         ],
       },
     ],
@@ -752,6 +766,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "large-pages",
   "exceptions",
   "target-cpu",
+  "cpu",
   "cpu-dispatch",
   "profile-generate",
   "profile-use",

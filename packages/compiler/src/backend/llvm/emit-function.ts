@@ -7,7 +7,16 @@ import {
   boxSlotCount,
   mentionsSuspension,
 } from "./emitter.js";
-import { type IrExpr, type IrFunction, type IrModule, type IrStmt, type IrType, isRefCounted, typeKey } from "../../ir/ir.js";
+import {
+  BYTES_ELEMENT_SIZE,
+  type IrExpr,
+  type IrFunction,
+  type IrModule,
+  type IrStmt,
+  type IrType,
+  isRefCounted,
+  typeKey,
+} from "../../ir/ir.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
@@ -40,6 +49,7 @@ import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.j
 import { beginLoopEntryVersions } from "./loop-entry-versions.js";
 import { findAllBytesAccesses, findBytesBounds } from "./bytes-bounds.js";
 import { emitFunctionBytesHeaders } from "./bytes-headers.js";
+import { emitBytesHeaderLength } from "./expr-bytes.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { findInt32Locals } from "./int32-locals.js";
 import { findUInt64Locals, unboxUInt64 } from "./uint64-values.js";
@@ -366,19 +376,13 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     return stripped !== name && emitter.checkFreeFunctions.has(stripped);
   };
   emitter.currentCheckFree =
-    emitter.debug === null &&
-    !fn.async &&
-    !fn.generator &&
-    checkFreeBase(fn.name);
+    emitter.debug === null && !fn.async && !fn.generator && checkFreeBase(fn.name);
   let mutatesBytesFields = false;
   if (emitter.currentCheckFree) {
     everyStmtList(fn.body, {
       expr: () => true,
       stmt: (s) => {
-        if (
-          (s.kind === "fieldSet" || s.kind === "recordSet") &&
-          s.value.type.kind === "bytes"
-        ) {
+        if ((s.kind === "fieldSet" || s.kind === "recordSet") && s.value.type.kind === "bytes") {
           mutatesBytesFields = true;
           return false;
         }
@@ -428,8 +432,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       : null;
   emitter.int32Locals = int32Locals?.locals ?? new Map();
   emitter.int32LocalWrites = int32Locals?.values ?? new Set();
-  emitter.uint64Locals =
-    emitter.debug === null ? findUInt64Locals(fn, emitter.mod) : new Set();
+  emitter.uint64Locals = emitter.debug === null ? findUInt64Locals(fn, emitter.mod) : new Set();
   const localizedGlobals = new Set<string>();
   for (const global of initializerLocals) {
     if (!emitter.int32Locals.has(global.id)) continue;
@@ -837,6 +840,98 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const prevBytesAliasScopes = emitter.bytesAliasScopes;
   if (emitter.currentCheckFree || emitter.debug === null) {
     emitter.bytesHeaders = emitFunctionBytesHeaders(emitter, fn) ?? prevBytesHeaders;
+  }
+  if (
+    emitter.debug === null &&
+    certFn !== null &&
+    emitter.proofCertIndex !== null &&
+    emitter.mod.bytesHeadersMutable !== true
+  ) {
+    const reqs = emitter.proofCertIndex.verifiedRequires(numericFn, certFn);
+    if (reqs.length > 0) {
+      const sizeTy = emitter.sizeType;
+      const paramI64 = new Map<number, string>();
+      const loadParamI64 = (idx: number): string | null => {
+        const cached = paramI64.get(idx);
+        if (cached !== undefined) return cached;
+        const p = fn.params[idx];
+        if (p === undefined) return null;
+        const i32Local = emitter.int32Locals.get(p.localId);
+        if (i32Local === undefined) return null;
+        const v32 = B.tmp();
+        B.line(`${v32} = load i32, ptr ${emitter.binding(p.localId).slot}`);
+        const v64 = B.tmp();
+        B.line(`${v64} = ${i32Local.signed ? "sext" : "zext"} i32 ${v32} to i64`);
+        paramI64.set(idx, v64);
+        return v64;
+      };
+      const bytesLenI64 = new Map<string, string>();
+      const loadBytesLenI64 = (idx: number, byteLength: boolean): string | null => {
+        const key = `${idx}:${byteLength ? 1 : 0}`;
+        const cached = bytesLenI64.get(key);
+        if (cached !== undefined) return cached;
+        const p = fn.params[idx];
+        if (p === undefined || p.type.kind !== "bytes") return null;
+        const local = emitter.currentLocals.get(p.localId);
+        if (local === undefined || local.boxed === true) return null;
+        const header =
+          emitter.bytesHeaders !== null && emitter.bytesHeaders.fn === emitter.currentFunctionName
+            ? emitter.bytesHeaders.locals.get(p.localId)
+            : undefined;
+        let lenSz: string;
+        if (header !== undefined) {
+          lenSz = header.length;
+        } else {
+          const view = B.tmp();
+          B.line(
+            `${view} = load ptr, ptr ${emitter.binding(p.localId).slot}${emitter.slotAlias(p.localId)}`,
+          );
+          lenSz = emitBytesHeaderLength(emitter, view);
+        }
+        const elemSize = BYTES_ELEMENT_SIZE[p.type.elem];
+        let countSz = lenSz;
+        if (byteLength && elemSize !== 1) {
+          countSz = B.tmp();
+          B.line(`${countSz} = shl ${sizeTy} ${lenSz}, ${Math.log2(elemSize)}`);
+        }
+        let len64 = countSz;
+        if (sizeTy !== "i64") {
+          len64 = B.tmp();
+          B.line(`${len64} = zext ${sizeTy} ${countSz} to i64`);
+        }
+        bytesLenI64.set(key, len64);
+        return len64;
+      };
+      for (const req of reqs) {
+        if (req.kind === "nonNeg") {
+          const val = loadParamI64(req.paramIndex);
+          if (val === null) continue;
+          emitter.declare("declare void @llvm.assume(i1)");
+          const cmp = B.tmp();
+          B.line(`${cmp} = icmp sge i64 ${val}, 0`);
+          B.line(`call void @llvm.assume(i1 ${cmp})`);
+        } else {
+          const val = loadParamI64(req.paramIndex);
+          const len = loadBytesLenI64(req.bytesParamIndex, req.byteLength);
+          if (val === null || len === null) continue;
+          let lhs = val;
+          if (req.shift > 0) {
+            const shifted = B.tmp();
+            B.line(`${shifted} = shl nsw i64 ${lhs}, ${req.shift}`);
+            lhs = shifted;
+          }
+          if (req.offset > 0) {
+            const added = B.tmp();
+            B.line(`${added} = add nsw i64 ${lhs}, ${req.offset}`);
+            lhs = added;
+          }
+          emitter.declare("declare void @llvm.assume(i1)");
+          const cmp = B.tmp();
+          B.line(`${cmp} = icmp sle i64 ${lhs}, ${len}`);
+          B.line(`call void @llvm.assume(i1 ${cmp})`);
+        }
+      }
+    }
   }
   if (
     emitter.debug === null &&

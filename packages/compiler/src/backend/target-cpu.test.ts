@@ -1,6 +1,9 @@
 import { expect, test } from "vitest";
 import {
+  darwinArm64Cpu,
+  hostTargetCpu,
   isTargetCpuOption,
+  linuxArm64Cpu,
   targetCpuAttribute,
   targetCpuField,
   targetCpuKeyParts,
@@ -43,9 +46,46 @@ test("a level is refused for targets that are not x86-64", () => {
   expect(targetCpuTargetRefusal("x86-64-v3", "wasi", "x64")).not.toBeNull();
 });
 
-test("the option accepts the levels and native", () => {
-  for (const value of ["baseline", "x86-64-v2", "x86-64-v3", "x86-64-v4", "native"])
+test("the option accepts x86-64 levels, ARM64 CPUs, and native", () => {
+  for (const value of [
+    "baseline",
+    "x86-64-v2",
+    "x86-64-v3",
+    "x86-64-v4",
+    "apple-m1",
+    "apple-m4",
+    "apple-m5",
+    "neoverse-v2",
+    "native",
+  ])
     expect(isTargetCpuOption(value)).toBe(true);
   for (const value of ["x86-64", "haswell", "", undefined])
     expect(isTargetCpuOption(value)).toBe(false);
+});
+
+test("ARM64 CPU names validate target architecture and host brand detection", () => {
+  expect(darwinArm64Cpu("Apple M1")).toBe("apple-m1");
+  expect(darwinArm64Cpu("Apple M2 Pro")).toBe("apple-m2");
+  expect(darwinArm64Cpu("Apple M3 Max")).toBe("apple-m3");
+  expect(darwinArm64Cpu("Apple M4 Ultra")).toBe("apple-m4");
+  expect(darwinArm64Cpu("Apple M5 Max")).toBe("apple-m5");
+  expect(darwinArm64Cpu("Intel Core i9")).toBeNull();
+
+  expect(linuxArm64Cpu("CPU implementer : 0x41\nCPU part : 0xd4f\n")).toBe("neoverse-v2");
+  expect(linuxArm64Cpu("CPU part : 0xd0c\n")).toBe("neoverse-n1");
+  expect(linuxArm64Cpu("model name : unknown\n")).toBeNull();
+
+  expect(targetCpuAttribute("apple-m5")).toBe(' "target-cpu"="apple-m5"');
+  expect(targetCpuKeyParts("apple-m5")).toEqual(["target-cpu-apple-m5"]);
+  expect(targetCpuTargetRefusal("apple-m5", "darwin", "arm64")).toBeNull();
+  expect(targetCpuTargetRefusal("apple-m5", "linux", "x64")).toBe(
+    "--target-cpu=apple-m5 requires an arm64 target",
+  );
+  expect(targetCpuTargetRefusal("apple-m5", "wasi", "arm64")).not.toBeNull();
+
+  if (process.platform === "darwin" && process.arch === "arm64") {
+    const detected = hostTargetCpu();
+    expect(detected).not.toBeNull();
+    expect(detected).toMatch(/^apple-m\d+$|^baseline$/);
+  }
 });
