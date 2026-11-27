@@ -468,6 +468,10 @@ export function analyzeIntegerRangeFacts(
           }
           case "intrinsic": {
             if (e.name === "experimental.comptimeHoleU32") return UNSIGNED;
+            if (e.name === "experimental.popcnt32" || e.name === "experimental.ctz32")
+              return { min: 0, max: 32 };
+            if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64")
+              return { min: 0, max: 64 };
             return null;
           }
           case "ternary": {
@@ -814,6 +818,10 @@ export function analyzeIntegerRangeFacts(
       case "intrinsic": {
         for (const a of e.args) expr(a, facts);
         if (e.name === "experimental.comptimeHoleU32") range = UNSIGNED;
+        else if (e.name === "experimental.popcnt32" || e.name === "experimental.ctz32")
+          range = { min: 0, max: 32 };
+        else if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64")
+          range = { min: 0, max: 64 };
         break;
       }
       case "libCall": {

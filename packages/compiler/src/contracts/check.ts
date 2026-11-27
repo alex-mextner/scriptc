@@ -345,6 +345,7 @@ class ContractChecker {
     this.checkProgramLifetime();
     this.checkInlineArrays();
     this.checkSingleOwner();
+    this.checkCheckFree();
     this.checkNoThrow();
     this.checkAcyclic();
     const elements = new Int32ElementContracts(this);
@@ -729,7 +730,14 @@ class ContractChecker {
     // contract holds on every platform. Every function on a call cycle counts
     // as checking it, a superset of the functions the backend picks, so the
     // answer does not depend on that choice.
-    const mt = computeMayThrow(this.mod, { stackChecks: "everyCycleMember", explain: true });
+    const modForMayThrow =
+      this.contracts.checkFree !== undefined
+        ? {
+            ...this.mod,
+            contracts: { ...this.mod.contracts, checkFree: this.contracts.checkFree },
+          }
+        : this.mod;
+    const mt = computeMayThrow(modForMayThrow, { stackChecks: "everyCycleMember", explain: true });
     const proven: string[] = [];
     for (const { fn, note } of targets) {
       if (fn.async === true || fn.generator !== undefined) {
@@ -781,6 +789,17 @@ class ContractChecker {
       );
     }
     this.record("noThrow", proven);
+  }
+
+  /* ── CheckFree ── */
+
+  private checkCheckFree(): void {
+    const names = new Set<string>();
+    for (const [key, list] of this.notes.functions)
+      for (const note of list)
+        if (note.marker === "CheckFree")
+          for (const fn of this.fnByLoc.get(key) ?? []) names.add(fn.name);
+    if (names.size > 0) this.record("checkFree", [...names]);
   }
 }
 

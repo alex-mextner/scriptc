@@ -1400,6 +1400,8 @@ export interface IrContracts {
   int32Elements?: string[];
   /** Functions that cannot throw (NoThrow). */
   noThrow?: string[];
+  /** Functions whose TypedArray / DataView accesses omit bounds checks (CheckFree / @checkfree). */
+  checkFree?: string[];
   /** Acyclic classes and object types, as cycle-analysis units
    * (`object:<class>`, `record:<id>`, `union:<id>`): proven unable to lie
    * on a reference cycle, so they carry no cycle header. */
@@ -4484,6 +4486,10 @@ export type IrExpr =
          * `movz`/`movk` 32-bit immediate hole for copy-and-patch stencils, or
          * the packed u32 constant on non-ARM64 targets. */
         | "experimental.comptimeHoleU32"
+        | "experimental.popcnt32"
+        | "experimental.ctz32"
+        | "experimental.popcnt64"
+        | "experimental.ctz64"
         /* LifetimeRegion (@scriptc/experimental), in modules with
          * lifetimeRegions: region.create () → f64, a fresh region id;
          * region.enter (f64 id) → void makes it the thread's current

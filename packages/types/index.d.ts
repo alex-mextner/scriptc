@@ -38,6 +38,14 @@ export type UInt64 = bigint;
  * after calls to it. */
 export type NoThrow<T> = T;
 
+/** Return-type wrapper: TypedArray and DataView element accesses inside this
+ * function are guaranteed in-bounds by caller or data-structure invariants
+ * (also enabled by a `/** @checkfree *\/` JSDoc tag on the function or method).
+ * scriptc elides per-access bounds checks on TypedArray and DataView reads and
+ * writes, hoists invariant `%ScrBytes` header pointers, and emits direct
+ * indexed loads and stores. Under Node.js, `CheckFree<T>` erases to `T`. */
+export type CheckFree<T> = T;
+
 /** A deeply read-only view of `T`. TypeScript already rejects direct writes
  * through it; scriptc also checks that no write reaches the value through
  * any other path (methods that write `this`, aliases, casts, dynamic code).

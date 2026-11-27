@@ -234,6 +234,7 @@ export class NanCodedReads {
   private readonly reads = new Map<ts.ElementAccessExpression, IrBytesElem>();
   /** Typed-array element reads proven to name an existing element. */
   private readonly presentReads = new Map<ts.ElementAccessExpression, IrBytesElem>();
+  private readonly checkFreeFns = new Map<ts.Node, boolean>();
   private readonly counters = new Map<ts.Symbol, boolean>();
   private readonly fixedLengths = new Map<ts.Symbol, ts.NewExpression | null>();
   private readonly stableReceivers = new Map<ts.Symbol, boolean>();
@@ -269,6 +270,12 @@ export class NanCodedReads {
   /** The read lowers to a double holding NaN for an invalid index. */
   isNumericRead(read: ts.ElementAccessExpression): boolean {
     return this.numericReads.has(read) || this.presentReads.has(read);
+  }
+
+  /** The read is inside a `CheckFree` / `@checkfree` function and guaranteed
+   * in-bounds, so it never produces undefined or NaN for integer typed arrays. */
+  isCheckFreeRead(read: ts.ElementAccessExpression): boolean {
+    return this.isCheckFreeFunction(this.containingFunction(read));
   }
 
   /** Both operands of this equality are NaN-coded values that may stand
@@ -476,7 +483,53 @@ export class NanCodedReads {
    * Code it cannot see (a getter, a conversion hook) cannot reach either
    * operand: `t` is a fixed-length typed array no other code can reach, and
    * only the reading function itself writes `i`. */
+  /** Whether `fn` carries `/** @checkfree *\/` JSDoc or a `CheckFree<...>` return wrapper. */
+  private isCheckFreeFunction(fn: ts.Node | null | undefined): boolean {
+    if (fn === null || fn === undefined) return false;
+    const cached = this.checkFreeFns.get(fn);
+    if (cached !== undefined) return cached;
+    let result = false;
+    const sf = ts.getSourceFileOfNode(fn);
+    if (sf.text.includes("@checkfree")) {
+      const leading = sf.text.slice(fn.pos, fn.getStart(sf));
+      if (/\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i.test(leading)) {
+        result = true;
+      } else {
+        const p1 = fn.parent;
+        if (p1 !== undefined && ts.isVariableDeclaration(p1) && p1.initializer === fn) {
+          const stmt = p1.parent?.parent;
+          if (stmt !== undefined && ts.isVariableStatement(stmt)) {
+            const stmtLeading = sf.text.slice(stmt.pos, stmt.getStart(sf));
+            if (/\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i.test(stmtLeading)) result = true;
+          }
+        }
+      }
+    }
+    if (!result && ts.isFunctionLikeDeclaration(fn) && fn.type !== undefined) {
+      let t: ts.TypeNode | undefined = fn.type;
+      while (t !== undefined && ts.isTypeReferenceNode(t)) {
+        const name = ts.isIdentifier(t.typeName)
+          ? t.typeName.text
+          : ts.isQualifiedName(t.typeName)
+            ? t.typeName.right.text
+            : "";
+        if (name === "CheckFree") {
+          result = true;
+          break;
+        }
+        if (name === "NoThrow" && t.typeArguments?.nodes.length === 1) {
+          t = t.typeArguments.nodes[0];
+        } else {
+          break;
+        }
+      }
+    }
+    this.checkFreeFns.set(fn, result);
+    return result;
+  }
+
   private presentRead(read: ts.ElementAccessExpression): boolean {
+    if (this.isCheckFreeFunction(this.containingFunction(read))) return true;
     const array = withoutParenthesesTypeWrappers(read.expression);
     const index = withoutParenthesesTypeWrappers(read.argumentExpression);
     if (!ts.isIdentifier(array) || !ts.isIdentifier(index)) return false;

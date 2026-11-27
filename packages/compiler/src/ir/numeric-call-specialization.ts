@@ -336,8 +336,29 @@ export function specializeNumericCalls(
     variants,
     nodes?.scan(REFERENCE_KINDS),
   );
+  let contracts = mod.contracts;
+  if (contracts !== undefined) {
+    const propagateFnList = (list: string[] | undefined): string[] | undefined => {
+      if (!list || list.length === 0) return list;
+      const out = [...list];
+      for (const [orig, variant] of variants) {
+        if (list.includes(orig) && !out.includes(variant.name)) out.push(variant.name);
+      }
+      return out;
+    };
+    const nextCheckFree = propagateFnList(contracts.checkFree);
+    const nextNoThrow = propagateFnList(contracts.noThrow);
+    if (nextCheckFree !== contracts.checkFree || nextNoThrow !== contracts.noThrow) {
+      contracts = {
+        ...contracts,
+        ...(nextCheckFree !== undefined ? { checkFree: nextCheckFree } : {}),
+        ...(nextNoThrow !== undefined ? { noThrow: nextNoThrow } : {}),
+      };
+    }
+  }
   return {
     ...mod,
+    ...(contracts !== undefined ? { contracts } : {}),
     functions: unreferenced.size ? functions.filter((fn) => !unreferenced.has(fn.name)) : functions,
   };
 }

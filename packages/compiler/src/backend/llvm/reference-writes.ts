@@ -518,7 +518,11 @@ export class ReferenceWrites {
           !e.name.startsWith("itable.") &&
           e.name !== "slots.get" &&
           e.name !== "slots.has" &&
-          e.name !== "experimental.comptimeHoleU32"
+          e.name !== "experimental.comptimeHoleU32" &&
+          e.name !== "experimental.popcnt32" &&
+          e.name !== "experimental.ctz32" &&
+          e.name !== "experimental.popcnt64" &&
+          e.name !== "experimental.ctz64"
         )
           sink.all();
         return;

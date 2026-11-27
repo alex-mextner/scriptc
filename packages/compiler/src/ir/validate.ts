@@ -4205,6 +4205,24 @@ function validateFunction(
       if (e.type.kind !== "f64") err("experimental.comptimeHoleU32 must have type f64", e.loc);
       return;
     }
+    if (e.name === "experimental.popcnt32" || e.name === "experimental.ctz32") {
+      if (e.args.length !== 1) err(`${e.name} takes exactly one argument`, e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.type.kind !== "f64") err(`${e.name} argument must be f64`, a.loc);
+      }
+      if (e.type.kind !== "f64") err(`${e.name} must have type f64`, e.loc);
+      return;
+    }
+    if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64") {
+      if (e.args.length !== 1) err(`${e.name} takes exactly one argument`, e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.type.kind !== "bigint") err(`${e.name} argument must be bigint`, a.loc);
+      }
+      if (e.type.kind !== "f64") err(`${e.name} must have type f64`, e.loc);
+      return;
+    }
     if (e.name === "module.await") {
       if (e.args.length !== 1) err("module.await takes exactly one argument", e.loc);
       for (const a of e.args) {

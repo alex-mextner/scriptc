@@ -30,6 +30,7 @@ export type ContractMarker =
   | "Int32"
   | "UInt64"
   | "NoThrow"
+  | "CheckFree"
   | "Immutable"
   | "Acyclic"
   | "ProgramLifetime"
@@ -39,6 +40,7 @@ const MARKERS: ReadonlySet<string> = new Set([
   "Int32",
   "UInt64",
   "NoThrow",
+  "CheckFree",
   "Immutable",
   "Acyclic",
   "ProgramLifetime",
@@ -441,6 +443,52 @@ export function collectContractAnnotations(
   ]);
   const interesting = contractFiles(checker, files);
   for (const sf of files) {
+    if (sf.isDeclarationFile) continue;
+    // Recognize `/** @checkfree */` JSDoc on function/method declarations even
+    // in files that do not import `@scriptc/types`.
+    if (sf.text.includes("@checkfree")) {
+      const fnKinds = new Set<ts.SyntaxKind>([
+        ts.SyntaxKind.FunctionDeclaration,
+        ts.SyntaxKind.MethodDeclaration,
+        ts.SyntaxKind.FunctionExpression,
+        ts.SyntaxKind.ArrowFunction,
+        ts.SyntaxKind.GetAccessor,
+        ts.SyntaxKind.SetAccessor,
+      ]);
+      const hasCheckFreeJsDoc = (node: ts.Node): boolean => {
+        const leading = sf.text.slice(node.pos, node.getStart(sf));
+        if (/\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i.test(leading)) return true;
+        // `/** @checkfree */ export const f = (...) => ...` attaches JSDoc to the VariableStatement.
+        const p1 = node.parent;
+        if (p1 !== undefined && ts.isVariableDeclaration(p1) && p1.initializer === node) {
+          const stmt = p1.parent?.parent;
+          if (stmt !== undefined && ts.isVariableStatement(stmt)) {
+            const stmtLeading = sf.text.slice(stmt.pos, stmt.getStart(sf));
+            if (/\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i.test(stmtLeading)) return true;
+          }
+        }
+        return false;
+      };
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (!ts.isFunctionLikeDeclaration(node)) return;
+          if (!hasCheckFreeJsDoc(node)) return;
+          const key = contractLocKey(locOf(node));
+          const list = out.functions.get(key) ?? [];
+          if (!list.some((n) => n.marker === "CheckFree")) {
+            list.push({
+              marker: "CheckFree",
+              loc: locOf(node),
+              name: ts.isConstructorDeclaration(node) ? "constructor" : nameText(node.name),
+            });
+            out.functions.set(key, list);
+            out.count++;
+          }
+        },
+        fnKinds,
+      );
+    }
     if (!interesting.has(sf)) continue;
     ts.walkPreorder(
       sf,
@@ -524,20 +572,22 @@ function unsupported(out: ContractAnnotations, node: ts.Node, marker: ContractMa
   const where =
     marker === "NoThrow"
       ? "NoThrow wraps a function's written return type"
-      : marker === "Int32"
-        ? "Int32 and Int32[] are checked on parameters, variables, class instance fields and function results"
-        : marker === "UInt64"
-          ? "UInt64 is checked on parameters, variables and function results"
-          : marker === "ProgramLifetime"
-            ? "ProgramLifetime is checked in the implements clause of a class declaration"
-            : "Immutable is checked on parameters, variables, class instance fields and function results";
+      : marker === "CheckFree"
+        ? "CheckFree wraps a function's written return type"
+        : marker === "Int32"
+          ? "Int32 and Int32[] are checked on parameters, variables, class instance fields and function results"
+          : marker === "UInt64"
+            ? "UInt64 is checked on parameters, variables and function results"
+            : marker === "ProgramLifetime"
+              ? "ProgramLifetime is checked in the implements clause of a class declaration"
+              : "Immutable is checked on parameters, variables, class instance fields and function results";
   out.diagnostics.push(
     contractDiag(
       "SC7006",
       locOf(node),
       `the ${marker} contract is not checked in this position (${where})`,
-      marker === "NoThrow"
-        ? "write it as the function's return type annotation: function f(): NoThrow<T>"
+      marker === "NoThrow" || marker === "CheckFree"
+        ? `write it as the function's return type annotation: function f(): ${marker}<T>`
         : marker === "ProgramLifetime"
           ? "declare it on the class itself: class Node implements ProgramLifetime { ... }"
           : marker === "Int32"
@@ -684,13 +734,19 @@ function place(
       elements = true;
     }
   }
-  // NoThrow<Int32> / NoThrow<Immutable<T>>: the inner marker is the result
-  // contract of the function the NoThrow annotates.
-  if (marker !== "NoThrow" && parent !== undefined && ts.isTypeReferenceNode(parent)) {
+  // NoThrow<Int32> / CheckFree<UInt64> / NoThrow<CheckFree<T>>: unwrap outer
+  // return-wrapper markers so the inner marker attaches to the same function.
+  while (parent !== undefined && ts.isTypeReferenceNode(parent)) {
     const wrapper = markerTypeOf(checker, parent);
-    if (wrapper === "NoThrow" && parent.typeArguments?.nodes[0] === node) {
+    if (
+      (wrapper === "NoThrow" || wrapper === "CheckFree") &&
+      wrapper !== marker &&
+      parent.typeArguments?.nodes[0] === node
+    ) {
       node = parent;
       parent = parent.parent;
+    } else {
+      break;
     }
   }
   const note = (name: string): ContractNote =>
@@ -706,7 +762,7 @@ function place(
     out.functions.set(key, list);
     return;
   }
-  if (marker === "NoThrow") return unsupported(out, ref, marker);
+  if (marker === "NoThrow" || marker === "CheckFree") return unsupported(out, ref, marker);
   if (
     (ts.isParameter(parent) || ts.isVariableDeclaration(parent)) &&
     parent.type === node &&

@@ -214,7 +214,11 @@ function emitBytesIdxOrToUInt64(
   const inBounds = host.bytesBounds.has(idxOrCall);
   const owned = host.bytesOwned.has(idxOrCall);
   const scope = host.bytesAliasScopes.get(idxOrCall) ?? "";
-  if (inBounds && alwaysExactInteger(host, idx, exactInteger(host, idx, idxExpr)) !== null) {
+  if (
+    inBounds &&
+    (alwaysExactInteger(host, idx, exactInteger(host, idx, idxExpr)) !== null ||
+      host.currentCheckFree)
+  ) {
     const loaded = host.emitBytesGet(elem, recv.name, idx, idxExpr, true, false, owned, scope);
     if (loaded.uint32 !== undefined) {
       const signed = elem === "i8" || elem === "i16" || elem === "i32";
@@ -297,8 +301,15 @@ function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | nu
     B.line(`${sel} = select i1 ${leConst}, i64 ${raw}, i64 ${swapped}`);
     return sel;
   };
-  if (integer !== null && host.bytesBounds.has(e)) {
-    const wide = widenInteger(host, integer);
+  if ((integer !== null || host.currentCheckFree) && host.bytesBounds.has(e)) {
+    const wide = integer
+      ? widenInteger(host, integer)
+      : (off.nanInteger ??
+        (() => {
+          const t = B.tmp();
+          B.line(`${t} = fptosi double ${off.name} to i64`);
+          return t;
+        })());
     const idx = size === "i64" ? wide : B.tmp();
     if (size !== "i64") B.line(`${idx} = trunc i64 ${wide} to ${size}`);
     return emitLoad64(idx);
@@ -579,10 +590,169 @@ export function emitUInt64Compare(
   return cmp;
 }
 
+/** Emit an unboxed 64-bit little/big-endian write to a DataView or Buffer
+ * (`bigint.dataViewSet` / `bigint.bufferWrite` unsigned) as a direct
+ * `store i64, ptr ..., align 1` (+ `@llvm.bswap.i64` for big-endian). */
+function emitBytesWriteU64(host: LlvmEmitterContext, e: LibCallExpr): LlValue | null {
+  if (host.mod.workers) return null;
+  const isDv = e.fn === "bigint.dataViewSet" && e.args.length === 4;
+  const isBuf =
+    e.fn === "bigint.bufferWrite" &&
+    e.args.length === 5 &&
+    e.args[3]?.kind === "boolLit" &&
+    e.args[3].value === false;
+  if (!isDv && !isBuf) return null;
+  const recvExpr = e.args[0]!;
+  const offExpr = isDv ? e.args[1]! : e.args[2]!;
+  const valExpr = isDv ? e.args[2]! : e.args[1]!;
+  const leExpr = isDv ? e.args[3]! : e.args[4]!;
+  if (!isUInt64Expr(host, valExpr) && bigintLiteralValue(valExpr) === null && !host.currentCheckFree)
+    return null;
+  const B = host.B;
+  const size = host.sizeType;
+  const recv = host.canBorrowCallArgument(recvExpr)
+    ? host.emitReadReceiver(recvExpr)
+    : host.emitExpr(recvExpr);
+  noteBytesReceiver(host, recvExpr, recv.name);
+  const off = host.emitExpr(offExpr);
+  const val64 = emitUInt64(host, valExpr);
+  const leConst =
+    leExpr.kind === "boolLit" ? (leExpr.value ? "true" : "false") : host.emitExpr(leExpr).name;
+  const integer = exactInteger(host, off, offExpr);
+  const emitStore64 = (idxSize: string): void => {
+    let toStore = val64;
+    if (leConst !== "true") {
+      host.declare(`declare i64 @llvm.bswap.i64(i64)`);
+      const swapped = B.tmp();
+      B.line(`${swapped} = call i64 @llvm.bswap.i64(i64 ${val64})`);
+      if (leConst === "false") {
+        toStore = swapped;
+      } else {
+        const sel = B.tmp();
+        B.line(`${sel} = select i1 ${leConst}, i64 ${val64}, i64 ${swapped}`);
+        toStore = sel;
+      }
+    }
+    const dataPtr = B.tmp();
+    const data = B.tmp();
+    const addr = B.tmp();
+    B.line(`${dataPtr} = getelementptr inbounds %ScrBytes, ptr ${recv.name}, i64 0, i32 3`);
+    B.line(`${data} = load ptr, ptr ${dataPtr}${bytesHeaderAlias(host)}`);
+    B.line(`${addr} = getelementptr inbounds i8, ptr ${data}, ${size} ${idxSize}`);
+    B.line(`store i64 ${toStore}, ptr ${addr}, align 1${bytesElementAlias(host)}`);
+  };
+  if ((integer !== null || host.currentCheckFree) && host.bytesBounds.has(e)) {
+    const wide = integer
+      ? widenInteger(host, integer)
+      : (off.nanInteger ??
+        (() => {
+          const t = B.tmp();
+          B.line(`${t} = fptosi double ${off.name} to i64`);
+          return t;
+        })());
+    const idx = size === "i64" ? wide : B.tmp();
+    if (size !== "i64") B.line(`${idx} = trunc i64 ${wide} to ${size}`);
+    emitStore64(idx);
+    if (isDv) return { name: "", type: e.type };
+    const nextOff = B.tmp();
+    const nextD = B.tmp();
+    B.line(`${nextOff} = add i64 ${wide}, 8`);
+    B.line(`${nextD} = sitofp i64 ${nextOff} to double`);
+    return { name: nextD, type: F64 };
+  }
+  if (integer === null) {
+    const boxed = boxUInt64(host, val64, valExpr.type);
+    if (isDv) {
+      host.declare(`declare void @scr_bigint_dataview_set(ptr, double, ptr, i1 zeroext)`);
+      B.line(
+        `call void @scr_bigint_dataview_set(ptr ${recv.name}, double ${off.name}, ptr ${boxed.name}, i1 zeroext ${leConst})`,
+      );
+      host.emitPendingCheck();
+      return { name: "", type: e.type };
+    }
+    host.declare(`declare double @scr_bigint_buffer_write(ptr, ptr, double, i1 zeroext, i1 zeroext)`);
+    const res = B.tmp();
+    B.line(
+      `${res} = call double @scr_bigint_buffer_write(ptr ${recv.name}, ptr ${boxed.name}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
+    );
+    host.emitPendingCheck();
+    return { name: res, type: F64 };
+  }
+  const lenPtr = B.tmp();
+  const len = B.tmp();
+  const room = B.tmp();
+  const cap = B.tmp();
+  B.line(`${lenPtr} = getelementptr inbounds %ScrBytes, ptr ${recv.name}, i64 0, i32 1`);
+  B.line(`${len} = load ${size}, ptr ${lenPtr}${bytesHeaderAlias(host)}`);
+  B.line(`${room} = icmp uge ${size} ${len}, 8`);
+  B.line(`${cap} = sub ${size} ${len}, 8`);
+  const wide = widenInteger(host, integer);
+  const wideCap = size === "i64" ? cap : B.tmp();
+  if (size !== "i64") B.line(`${wideCap} = zext ${size} ${cap} to i64`);
+  const fits = B.tmp();
+  let ok = B.tmp();
+  B.line(`${fits} = icmp ule i64 ${wide}, ${wideCap}`);
+  B.line(`${ok} = and i1 ${room}, ${fits}`);
+  if (isDv && integer.range.max > Number.MAX_SAFE_INTEGER) {
+    const safe = B.tmp();
+    const both = B.tmp();
+    B.line(`${safe} = icmp ule i64 ${wide}, ${Number.MAX_SAFE_INTEGER}`);
+    B.line(`${both} = and i1 ${ok}, ${safe}`);
+    ok = both;
+  }
+  host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
+  const exp = B.tmp();
+  B.line(`${exp} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)`);
+  const fastLbl = B.newLabel("u64.write.fast");
+  const slowLbl = B.newLabel("u64.write.slow");
+  const doneLbl = B.newLabel("u64.write.done");
+  B.condBr(exp, fastLbl, slowLbl);
+  B.startBlock(fastLbl);
+  const idx = size === "i64" ? wide : B.tmp();
+  if (size !== "i64") B.line(`${idx} = trunc i64 ${wide} to ${size}`);
+  emitStore64(idx);
+  let fastRes = "";
+  if (!isDv) {
+    const nextOff = B.tmp();
+    fastRes = B.tmp();
+    B.line(`${nextOff} = add i64 ${wide}, 8`);
+    B.line(`${fastRes} = sitofp i64 ${nextOff} to double`);
+  }
+  const fastEnd = B.currentLabel();
+  B.br(doneLbl);
+  B.startBlock(slowLbl);
+  const boxed = boxUInt64(host, val64, valExpr.type);
+  let slowRes = "";
+  if (isDv) {
+    host.declare(`declare void @scr_bigint_dataview_set(ptr, double, ptr, i1 zeroext)`);
+    B.line(
+      `call void @scr_bigint_dataview_set(ptr ${recv.name}, double ${off.name}, ptr ${boxed.name}, i1 zeroext ${leConst})`,
+    );
+    host.emitPendingCheck();
+  } else {
+    host.declare(`declare double @scr_bigint_buffer_write(ptr, ptr, double, i1 zeroext, i1 zeroext)`);
+    slowRes = B.tmp();
+    B.line(
+      `${slowRes} = call double @scr_bigint_buffer_write(ptr ${recv.name}, ptr ${boxed.name}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
+    );
+    host.emitPendingCheck();
+  }
+  const slowEnd = B.currentLabel();
+  B.br(doneLbl);
+  B.startBlock(doneLbl);
+  if (isDv) return { name: "", type: e.type };
+  const out = B.tmp();
+  B.line(`${out} = phi double [ ${fastRes}, %${fastEnd} ], [ ${slowRes}, %${slowEnd} ]`);
+  return { name: out, type: F64 };
+}
+
 /** Intercept `bigint.*` library calls when operating on UInt64 values so they
  * stay in unboxed `i64` registers and avoid heap allocation. */
 export function emitUInt64LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue | null {
   const B = host.B;
+  if (e.fn === "bigint.dataViewSet" || e.fn === "bigint.bufferWrite") {
+    return emitBytesWriteU64(host, e);
+  }
   if (e.fn === "bigint.toF64" && e.args.length === 1 && isUInt64Expr(host, e.args[0]!)) {
     const v = emitUInt64(host, e.args[0]!);
     const out = B.tmp();

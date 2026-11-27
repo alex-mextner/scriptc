@@ -13,6 +13,7 @@ import { type ArraySearchKind } from "./array-search.js";
 import { emitStringInputs } from "./string-lifetimes.js";
 import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
+import { emitUInt64 } from "./uint64-values.js";
 import {
   CYC_BUF,
   CYC_HDR,
@@ -1726,6 +1727,9 @@ export class LlEmitter {
   readonly keepExports: boolean;
   readonly omitMain: boolean;
   readonly exportedFunctions: ReadonlySet<string>;
+  readonly checkFreeFunctions: ReadonlySet<string>;
+  currentCheckFree = false;
+  currentCheckFreeMutatesBytesFields = false;
   readonly detachedExit: boolean;
   readonly stdoutBuffering: boolean;
   readonly nodeIslandModuleData: Uint8Array | null;
@@ -2672,6 +2676,7 @@ export class LlEmitter {
     this.keepExports = options.keepExports === true;
     this.omitMain = options.omitMain === true;
     this.exportedFunctions = new Set(mod.exportedFunctions ?? []);
+    this.checkFreeFunctions = new Set(mod.contracts?.checkFree ?? []);
     if (this.omitMain) this.stackTraces = false;
     this.detachedExit = options.detachedExit === true;
     this.stdoutBuffering = options.stdoutBuffering === true;
@@ -6707,7 +6712,11 @@ export class LlEmitter {
     if (this.compressedFieldPtrs.has(ptr)) return this.loadRef(ptr);
     const fieldTy = llFieldType(t, false);
     const raw = B.tmp();
-    B.line(`${raw} = load ${fieldTy}, ptr ${ptr}${this.fieldAliasAttachment(ptr)}`);
+    const inv =
+      this.currentCheckFree && t.kind === "bytes" && !this.currentCheckFreeMutatesBytesFields
+        ? ", !invariant.load !{}"
+        : "";
+    B.line(`${raw} = load ${fieldTy}, ptr ${ptr}${this.fieldAliasAttachment(ptr)}${inv}`);
     if (fieldTy !== "i8") return raw;
     const b = B.tmp();
     B.line(`${b} = trunc i8 ${raw} to i1`);
@@ -8958,6 +8967,13 @@ export class LlEmitter {
     if (e.name === "threads.publish") return this.emitPublish(e);
     if (e.name === "experimental.comptimeHoleU32") return this.emitComptimeHoleU32(e);
     if (
+      e.name === "experimental.popcnt32" ||
+      e.name === "experimental.ctz32" ||
+      e.name === "experimental.popcnt64" ||
+      e.name === "experimental.ctz64"
+    )
+      return this.emitBitIntrinsic(e);
+    if (
       e.name === "region.create" ||
       e.name === "region.enter" ||
       e.name === "region.leave" ||
@@ -9002,6 +9018,49 @@ export class LlEmitter {
       type: { kind: "f64" },
       uint32: String(packed),
       integer: { name: String(packed), type: "i32", signed: false, range: { min: packed, max: packed } },
+    };
+  }
+
+  emitBitIntrinsic(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    if (e.name === "experimental.popcnt32" || e.name === "experimental.ctz32") {
+      const arg = this.emitExpr(e.args[0]!);
+      const x = this.emitToUint32(arg.name, e.args[0]!, arg.uint32);
+      const bits = B.tmp();
+      const num = B.tmp();
+      if (e.name === "experimental.popcnt32") {
+        this.declare(`declare i32 @llvm.ctpop.i32(i32)`);
+        B.line(`${bits} = call i32 @llvm.ctpop.i32(i32 ${x})`);
+      } else {
+        this.declare(`declare i32 @llvm.cttz.i32(i32, i1 immarg)`);
+        B.line(`${bits} = call i32 @llvm.cttz.i32(i32 ${x}, i1 false)`);
+      }
+      B.line(`${num} = sitofp i32 ${bits} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        uint32: bits,
+        integer: { name: bits, type: "i32", signed: true, range: { min: 0, max: 32 } },
+      };
+    }
+    const x64 = emitUInt64(this, e.args[0]!);
+    const wide = B.tmp();
+    const bits = B.tmp();
+    const num = B.tmp();
+    if (e.name === "experimental.popcnt64") {
+      this.declare(`declare i64 @llvm.ctpop.i64(i64)`);
+      B.line(`${wide} = call i64 @llvm.ctpop.i64(i64 ${x64})`);
+    } else {
+      this.declare(`declare i64 @llvm.cttz.i64(i64, i1 immarg)`);
+      B.line(`${wide} = call i64 @llvm.cttz.i64(i64 ${x64}, i1 false)`);
+    }
+    B.line(`${bits} = trunc i64 ${wide} to i32`);
+    B.line(`${num} = sitofp i32 ${bits} to double`);
+    return {
+      name: num,
+      type: { kind: "f64" },
+      uint32: bits,
+      integer: { name: bits, type: "i32", signed: true, range: { min: 0, max: 64 } },
     };
   }
 

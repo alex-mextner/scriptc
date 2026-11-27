@@ -1678,7 +1678,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       const value = lowerer.lowerExpr(expr.arguments.nodes[0]!);
       return { kind: "intrinsic", name: "threads.publish", args: [value], type: value.type, loc };
     }
-    if (experimentalImportOf(lowerer.program, named) === "comptimeHoleU32") {
+    const expMember = experimentalImportOf(lowerer.program, named);
+    if (expMember === "comptimeHoleU32") {
       if (
         expr.arguments.nodes.length !== 2 ||
         ts.isSpreadElement(expr.arguments.nodes[0]!) ||
@@ -1693,6 +1694,33 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         kind: "intrinsic",
         name: "experimental.comptimeHoleU32",
         args: [tagLo, tagHi],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "popcnt32" || expMember === "ctz32") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`${expMember} requires 1 numeric argument`, expr);
+      const arg = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
+      if (arg.type.kind !== "f64") lowerer.noLowering(`${expMember} argument must be a number`, expr);
+      return {
+        kind: "intrinsic",
+        name: expMember === "popcnt32" ? "experimental.popcnt32" : "experimental.ctz32",
+        args: [arg],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "popcnt64" || expMember === "ctz64") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`${expMember} requires 1 bigint argument`, expr);
+      const arg = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, BIGINT_T);
+      if (arg.type.kind !== "bigint")
+        lowerer.noLowering(`${expMember} argument must be a bigint`, expr);
+      return {
+        kind: "intrinsic",
+        name: expMember === "popcnt64" ? "experimental.popcnt64" : "experimental.ctz64",
+        args: [arg],
         type: F64,
         loc,
       };

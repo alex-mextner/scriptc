@@ -16,7 +16,11 @@ export type ExperimentalMember =
   | "parallelInto"
   | "parallelReduce"
   | "parallelFor"
-  | "comptimeHoleU32";
+  | "comptimeHoleU32"
+  | "popcnt32"
+  | "ctz32"
+  | "popcnt64"
+  | "ctz64";
 
 /** The @scriptc/experimental export an identifier is a named-import binding of. */
 export function experimentalImportOf(
@@ -41,7 +45,11 @@ export function experimentalImportOf(
     member === "parallelInto" ||
     member === "parallelReduce" ||
     member === "parallelFor" ||
-    member === "comptimeHoleU32"
+    member === "comptimeHoleU32" ||
+    member === "popcnt32" ||
+    member === "ctz32" ||
+    member === "popcnt64" ||
+    member === "ctz64"
     ? member
     : null;
 }

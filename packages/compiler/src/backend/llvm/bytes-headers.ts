@@ -9,8 +9,8 @@
  * load PRE to move ahead of the fast copy's exits: such a move keeps the
  * fast loop's first iteration in the loop, with the checks that one
  * iteration of it makes redundant. */
-import type { IrExpr, IrStmt } from "../../ir/ir.js";
-import { everyStmt } from "../../ir/traverse.js";
+import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
+import { everyStmt, everyStmtList } from "../../ir/traverse.js";
 import { emitBytesData, emitBytesHeaderLength, emitBytesSharedStorage } from "./expr-bytes.js";
 import type { LlEmitter } from "./emitter.js";
 
@@ -68,6 +68,45 @@ export function emitLoopBytesHeaders(
     if (local === undefined || local.boxed === true || local.type.kind !== "bytes") continue;
     if (local.mutable && !parameters.has(id)) continue;
     if (emitter.integerLoopBindings.has(id) || emitter.int32Locals.has(id)) continue;
+    const B = emitter.B;
+    const view = B.tmp();
+    B.line(`${view} = load ptr, ptr ${emitter.binding(id).slot}${emitter.slotAlias(id)}`);
+    locals.set(id, {
+      length: emitBytesHeaderLength(emitter, view),
+      data: emitBytesData(emitter, view),
+      shared: emitter.mod.workers ? emitBytesSharedStorage(emitter, view) : null,
+    });
+  }
+  if (locals.size === 0) return null;
+  return { fn: emitter.currentFunctionName, locals, values: new Map() };
+}
+
+/** Hoists `%ScrBytes` header loads (length + data pointer) at function entry
+ * for every unreassigned `bytes` parameter of a `CheckFree` function so inner
+ * while/switch loops never reload header fields. */
+export function emitFunctionBytesHeaders(
+  emitter: LlEmitter,
+  fn: IrFunction,
+): BytesHeaderScope | null {
+  const bytesParams = fn.params.filter((p) => p.type.kind === "bytes").map((p) => p.localId);
+  if (bytesParams.length === 0) return null;
+  const rebound = new Set<string>();
+  everyStmtList(fn.body, {
+    expr: (e) => {
+      if (e.kind === "assignExpr" || e.kind === "incDec") rebound.add(e.localId);
+      return true;
+    },
+    stmt: (s) => {
+      if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl") rebound.add(s.localId);
+      else if (s.kind === "tryCatch" && s.catchLocalId !== null) rebound.add(s.catchLocalId);
+      return true;
+    },
+  });
+  const locals = new Map<string, BytesHeader>();
+  for (const id of bytesParams) {
+    if (rebound.has(id)) continue;
+    const local = emitter.currentLocals.get(id);
+    if (local === undefined || local.boxed === true || local.type.kind !== "bytes") continue;
     const B = emitter.B;
     const view = B.tmp();
     B.line(`${view} = load ptr, ptr ${emitter.binding(id).slot}${emitter.slotAlias(id)}`);
