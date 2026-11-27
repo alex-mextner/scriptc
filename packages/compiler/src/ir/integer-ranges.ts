@@ -472,6 +472,7 @@ export function analyzeIntegerRangeFacts(
               return { min: 0, max: 32 };
             if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64")
               return { min: 0, max: 64 };
+            if (e.name === "experimental.probeEnabled") return SIGNED;
             return null;
           }
           case "ternary": {
@@ -822,6 +823,7 @@ export function analyzeIntegerRangeFacts(
           range = { min: 0, max: 32 };
         else if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64")
           range = { min: 0, max: 64 };
+        else if (e.name === "experimental.probeEnabled") range = SIGNED;
         break;
       }
       case "libCall": {

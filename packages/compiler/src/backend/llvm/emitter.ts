@@ -1728,6 +1728,7 @@ export class LlEmitter {
   readonly omitMain: boolean;
   readonly exportedFunctions: ReadonlySet<string>;
   readonly checkFreeFunctions: ReadonlySet<string>;
+  readonly elfProbeSemaphores = new Set<string>();
   currentCheckFree = false;
   currentCheckFreeMutatesBytesFields = false;
   readonly detachedExit: boolean;
@@ -8973,6 +8974,8 @@ export class LlEmitter {
       e.name === "experimental.ctz64"
     )
       return this.emitBitIntrinsic(e);
+    if (e.name === "experimental.probeEnabled") return this.emitProbeEnabled(e);
+    if (e.name === "experimental.probeFire") return this.emitProbeFire(e);
     if (
       e.name === "region.create" ||
       e.name === "region.enter" ||
@@ -9062,6 +9065,136 @@ export class LlEmitter {
       uint32: bits,
       integer: { name: bits, type: "i32", signed: true, range: { min: 0, max: 64 } },
     };
+  }
+
+  private usdtTargetKind(): "wasm" | "darwin" | "elf" {
+    const triple = this.targetTriple;
+    if (this.wasi || /wasm/i.test(triple)) return "wasm";
+    if (/apple|darwin/i.test(triple) || (triple === "" && process.platform === "darwin"))
+      return "darwin";
+    return "elf";
+  }
+
+  private elfSemaSymbol(provider: string, name: string): string {
+    const safeP = provider.replace(/[^A-Za-z0-9_]/g, "_");
+    const safeN = name.replace(/[^A-Za-z0-9_]/g, "_");
+    const sym = `__usdt_sema_${safeP}_${safeN}`;
+    this.elfProbeSemaphores.add(sym);
+    return sym;
+  }
+
+  emitProbeEnabled(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    const provider = e.args[0]?.kind === "strLit" ? e.args[0].value : "scriptc";
+    const name = e.args[1]?.kind === "strLit" ? e.args[1].value : "probe";
+    const kind = this.usdtTargetKind();
+    if (kind === "wasm") {
+      return {
+        name: f64Lit(0),
+        type: { kind: "f64" },
+        uint32: "0",
+        integer: { name: "0", type: "i32", signed: true, range: { min: 0, max: 0 } },
+      };
+    }
+    if (kind === "darwin") {
+      const symProv = provider.replace(/-/g, "__");
+      const symName = name.replace(/-/g, "__");
+      const fnSym = `"__dtrace_isenabled$${symProv}$${symName}$v1"`;
+      this.declare(`declare i32 @${fnSym}() nounwind`);
+      const bits = B.tmp();
+      const num = B.tmp();
+      B.line(`${bits} = call i32 @${fnSym}()`);
+      B.line(`call void asm sideeffect "", ""()`);
+      B.line(`${num} = sitofp i32 ${bits} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        uint32: bits,
+        integer: { name: bits, type: "i32", signed: true, range: { min: -2147483648, max: 2147483647 } },
+      };
+    }
+    // Linux ELF: load the 16-bit .probes semaphore written by bpftrace/SystemTap.
+    const sema = this.elfSemaSymbol(provider, name);
+    const raw = B.tmp();
+    const bits = B.tmp();
+    const num = B.tmp();
+    B.line(`${raw} = load volatile i16, ptr @${sema}, align 2`);
+    B.line(`${bits} = zext i16 ${raw} to i32`);
+    B.line(`${num} = sitofp i32 ${bits} to double`);
+    return {
+      name: num,
+      type: { kind: "f64" },
+      uint32: bits,
+      integer: { name: bits, type: "i32", signed: true, range: { min: 0, max: 65535 } },
+    };
+  }
+
+  emitProbeFire(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    const provider = e.args[0]?.kind === "strLit" ? e.args[0].value : "scriptc";
+    const name = e.args[1]?.kind === "strLit" ? e.args[1].value : "probe";
+    const payloadExprs = e.args.slice(2);
+    const kind = this.usdtTargetKind();
+    if (kind === "wasm") {
+      return { name: "", type: { kind: "void" } };
+    }
+    const argVals: { llTy: string; val: string; cTypeHex: string; sdtWidth: string }[] = [];
+    for (const argExpr of payloadExprs) {
+      if (argExpr.type.kind === "bigint") {
+        const v64 = emitUInt64(this, argExpr);
+        argVals.push({ llTy: "i64", val: v64, cTypeHex: "75696e7436345f74", sdtWidth: "8" });
+      } else {
+        const v = this.emitExpr(argExpr);
+        const v32 = this.emitToUint32(v.name, argExpr, v.uint32);
+        argVals.push({ llTy: "i32", val: v32, cTypeHex: "696e74", sdtWidth: "-4" });
+      }
+    }
+    if (kind === "darwin") {
+      const symProv = provider.replace(/-/g, "__");
+      const symName = name.replace(/-/g, "__");
+      const typeSuffix = argVals.map((a) => `$${a.cTypeHex}`).join("");
+      const fnSym = `"__dtrace_probe$${symProv}$${symName}$v1${typeSuffix}"`;
+      const declSig = argVals.map((a) => a.llTy).join(", ");
+      const callArgs = argVals.map((a) => `${a.llTy} ${a.val}`).join(", ");
+      this.declare(`declare void @${fnSym}(${declSig}) nounwind`);
+      B.line(`call void asm sideeffect ".reference ___dtrace_typedefs$$${symProv}$$v2", ""()`);
+      B.line(`call void @${fnSym}(${callArgs})`);
+      B.line(
+        `call void asm sideeffect ".reference ___dtrace_stability$$${symProv}$$v1$$1_1_0_1_1_0_1_1_0_1_1_0_1_1_0", ""()`,
+      );
+      return { name: "", type: { kind: "void" } };
+    }
+    // Linux ELF: emit a single `nop` + SystemTap `.note.stapsdt` descriptor.
+    const sema = this.elfSemaSymbol(provider, name);
+    const sdtArgs = argVals.map((a, idx) => `${a.sdtWidth}@$${idx}`).join(" ");
+    const constraints = argVals.map(() => "r").join(",");
+    const asmArgs = argVals.map((a) => `${a.llTy} ${a.val}`).join(", ");
+    const asmTemplate = [
+      `990: nop`,
+      `.pushsection .note.stapsdt,"?","note"`,
+      `.balign 4`,
+      `.4byte 992f-991f, 994f-993f, 3`,
+      `991: .asciz "stapsdt"`,
+      `992: .balign 4`,
+      `993: .8byte 990b`,
+      `.8byte _.stapsdt.base`,
+      `.8byte ${sema}`,
+      `.asciz "${provider}"`,
+      `.asciz "${name}"`,
+      `.asciz "${sdtArgs}"`,
+      `994: .balign 4`,
+      `.popsection`,
+      `.ifndef _.stapsdt.base`,
+      `.pushsection .stapsdt.base,"aG","progbits",.stapsdt.base,comdat`,
+      `.weak _.stapsdt.base`,
+      `.hidden _.stapsdt.base`,
+      `_.stapsdt.base: .space 1`,
+      `.size _.stapsdt.base, 1`,
+      `.popsection`,
+      `.endif`,
+    ].join("\\0A\\09");
+    B.line(`call void asm sideeffect "${asmTemplate}", "${constraints}"(${asmArgs})`);
+    return { name: "", type: { kind: "void" } };
   }
 
   /** The ScrSlots block of the ThreadSlots family `name`. */

@@ -4490,6 +4490,8 @@ export type IrExpr =
         | "experimental.ctz32"
         | "experimental.popcnt64"
         | "experimental.ctz64"
+        | "experimental.probeEnabled"
+        | "experimental.probeFire"
         /* LifetimeRegion (@scriptc/experimental), in modules with
          * lifetimeRegions: region.create () → f64, a fresh region id;
          * region.enter (f64 id) → void makes it the thread's current

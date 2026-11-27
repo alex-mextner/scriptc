@@ -47,6 +47,12 @@ export function ctz64(x) {
   return (32 + ctz32(Number(u >> 32n) | 0)) | 0;
 }
 
+export function probeEnabled(_provider, _name) {
+  return 0;
+}
+
+export function probeFire(_provider, _name, ..._args) {}
+
 export class LifetimeRegion {
   /** Calls `fn` and returns its result. */
   run(fn) {

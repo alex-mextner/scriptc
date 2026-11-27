@@ -1163,6 +1163,8 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       );
     for (let site = 0; site < emitter.jsIcSiteCount; site++)
       out.push(`@sc_js_ic_${site} = internal ${tl}global [${JS_IC_WORDS} x i64] zeroinitializer`);
+    for (const sema of emitter.elfProbeSemaphores)
+      out.push(`@${sema} = internal global i16 0, section ".probes", align 2`);
     for (let group = 0; group < emitter.jsGroupCount; group++)
       out.push(
         `@sc_js_group_${group} = internal ${tl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,

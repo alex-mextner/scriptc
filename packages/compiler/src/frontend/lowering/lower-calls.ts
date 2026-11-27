@@ -1725,6 +1725,76 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         loc,
       };
     }
+    if (expMember === "probeEnabled") {
+      if (
+        expr.arguments.nodes.length !== 2 ||
+        ts.isSpreadElement(expr.arguments.nodes[0]!) ||
+        ts.isSpreadElement(expr.arguments.nodes[1]!)
+      )
+        lowerer.noLowering(`probeEnabled requires 2 string literal arguments (provider, name)`, expr);
+      const provNode = expr.arguments.nodes[0]!;
+      const nameNode = expr.arguments.nodes[1]!;
+      if (!ts.isStringLiteral(provNode) || !ts.isStringLiteral(nameNode))
+        lowerer.noLowering(`probeEnabled provider and name must be string literals`, expr);
+      const idRe = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+      if (!idRe.test(provNode.text) || !idRe.test(nameNode.text))
+        lowerer.noLowering(
+          `probeEnabled provider and name must match /^[A-Za-z_][A-Za-z0-9_-]*$/`,
+          expr,
+        );
+      return {
+        kind: "intrinsic",
+        name: "experimental.probeEnabled",
+        args: [
+          { kind: "strLit", value: provNode.text, type: STRING, loc: locOf(provNode) },
+          { kind: "strLit", value: nameNode.text, type: STRING, loc: locOf(nameNode) },
+        ],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "probeFire") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length < 2 || nodes.length > 8)
+        lowerer.noLowering(
+          `probeFire requires (provider, name) plus 0 to 6 Int32/UInt64 arguments`,
+          expr,
+        );
+      for (const n of nodes) {
+        if (ts.isSpreadElement(n)) lowerer.noLowering(`probeFire does not accept spread arguments`, n);
+      }
+      const provNode = nodes[0]!;
+      const nameNode = nodes[1]!;
+      if (!ts.isStringLiteral(provNode) || !ts.isStringLiteral(nameNode))
+        lowerer.noLowering(`probeFire provider and name must be string literals`, expr);
+      const idRe = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+      if (!idRe.test(provNode.text) || !idRe.test(nameNode.text))
+        lowerer.noLowering(
+          `probeFire provider and name must match /^[A-Za-z_][A-Za-z0-9_-]*$/`,
+          expr,
+        );
+      const loweredArgs: IrExpr[] = [
+        { kind: "strLit", value: provNode.text, type: STRING, loc: locOf(provNode) },
+        { kind: "strLit", value: nameNode.text, type: STRING, loc: locOf(nameNode) },
+      ];
+      for (let i = 2; i < nodes.length; i++) {
+        const arg = lowerer.lowerExpr(nodes[i]!);
+        if (arg.type.kind !== "f64" && arg.type.kind !== "bigint") {
+          lowerer.noLowering(
+            `probeFire argument ${i - 1} must be an unboxed Int32 (number) or UInt64 (bigint), got ${arg.type.kind}`,
+            nodes[i]!,
+          );
+        }
+        loweredArgs.push(arg);
+      }
+      return {
+        kind: "intrinsic",
+        name: "experimental.probeFire",
+        args: loweredArgs,
+        type: VOID,
+        loc,
+      };
+    }
     const bi = lowerer.builtinImportOf(named);
     if (bi) return lowerBuiltinCall(lowerer, expr, bi, loc);
     // A call through an alias of an http/https client function whose
