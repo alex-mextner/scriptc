@@ -7756,6 +7756,7 @@ export class LlEmitter {
    * that is not a direct call (closures, dispatch, adapters, the runtime)
    * enters here. A pending exception passes through to its caller. */
   emitInt32AbiWrapper(fn: IrFunction, symbol: string, abi: Int32Abi): string {
+    const borrowed = this.callLifetimes.borrowed.get(fn.name);
     const lines: string[] = [];
     const params: string[] = [];
     const args: string[] = [];
@@ -7768,6 +7769,10 @@ export class LlEmitter {
       } else if (abi.uint64Params?.[index]) {
         this.declare(`declare i64 @scr_bigint_to_u64(ptr)`);
         lines.push(`  %a${index} = call i64 @scr_bigint_to_u64(ptr %p${index})`);
+        if (!borrowed?.has(index)) {
+          this.declare(`declare void @scr_bigint_release(ptr)`);
+          lines.push(`  call void @scr_bigint_release(ptr %p${index})`);
+        }
         args.push(`i64 %a${index}`);
       } else args.push(`${type} %p${index}`);
     });
