@@ -7,6 +7,7 @@ import {
 } from "../../ir/ir.js";
 import type { Int32Slots } from "../../ir/int32-slots.js";
 import { everyStmtList } from "../../ir/traverse.js";
+import type { RecordUnionLayout } from "./record-union-abi.js";
 
 /** The i32 entry of a function: which number parameters it receives as
  * i32, and whether its number result is returned as i32 or its scalar
@@ -22,6 +23,9 @@ export interface Int32Abi {
   uint64Params?: readonly boolean[];
   /** Whether the bigint result is returned unboxed as `i64` (UInt64 contract). */
   uint64Result?: boolean;
+  /** Unboxed flat LLVM register struct layout for a small discriminated-record
+   * union return value (record-union-abi.ts). */
+  recordUnion?: RecordUnionLayout;
 }
 
 /** The register pair of a scalar union result: the union tag and the

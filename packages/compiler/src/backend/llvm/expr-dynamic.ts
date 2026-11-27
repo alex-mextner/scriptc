@@ -11,6 +11,7 @@ import { bindLiveArrayOps } from "./expr-stream-bridges.js";
 /* Focused LLVM expression emission extracted from emitter.ts. */
 import { InternalCompilerError } from "../../errors.js";
 import { emitNullableIsTag, emitNullablePresent } from "./union-repr.js";
+import { emitUnboxedUnionDisc, emitUnboxedUnionIsTag } from "./record-union-abi.js";
 import { isPointerIdentityArm } from "./nullable-unions.js";
 import { streamTypedRefEligible } from "../../ir/analysis.js";
 import {
@@ -470,6 +471,8 @@ export function emitDynamicExpr(
       return host.own({ name: v, type: arm });
     }
     case "unionDisc": {
+      const unboxedDisc = emitUnboxedUnionDisc(host, e);
+      if (unboxedDisc !== null) return unboxedDisc;
       // Shared-field read `r.kind`: switch on the runtime tag and read
       // the (same-typed) field from the concretely-typed payload.
       // Ref-counted results come out retained (+1), owned by this frame.
@@ -707,6 +710,8 @@ export function emitDynamicExpr(
       return host.own({ name: t, type: e.type });
     }
     case "unionIsTag": {
+      const unboxedIsTag = emitUnboxedUnionIsTag(host, e);
+      if (unboxedIsTag !== null) return unboxedIsTag;
       // A pure tag compare — the box is borrowed, no payload is touched.
       const u = host.emitUnionProjection(e.value);
       const nullable = host.nullableUnions.get(e.unionId);

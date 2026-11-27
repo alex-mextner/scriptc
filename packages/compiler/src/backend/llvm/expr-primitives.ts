@@ -19,6 +19,7 @@ import { arrNewCall, elemAccess } from "./shapes.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { offsetIndex } from "./expr-bytes.js";
 import { emitUInt64ToUint32, isUInt64ToF64 } from "./uint64-values.js";
+import { emitUnboxedRecordGet } from "./record-union-abi.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 
 import { BYTES_ELEM_NUM, closureIdentityEqual, f64Lit } from "./common.js";
@@ -1893,6 +1894,8 @@ export function emitRecordExpr(
       return { name: v, type: e.type };
     }
     case "recordGet": {
+      const unboxedGet = emitUnboxedRecordGet(host, e, false);
+      if (unboxedGet !== null) return unboxedGet;
       const obj = host.emitReadReceiver(e.obj);
       if (host.partialFieldMissing(e.shapeId, e.field))
         return host.own(host.readPartialField(obj.name, e.shapeId, e.field, e.type));

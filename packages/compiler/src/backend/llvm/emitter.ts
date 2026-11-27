@@ -163,6 +163,13 @@ import {
   SCALAR_UNION_RESULT,
   type Int32Abi,
 } from "./int32-abi.js";
+import {
+  attachRecordUnionAbis,
+  boxRecordUnion,
+  emitReleaseUnboxedRecordUnion,
+  recordUnionUnboxRequested,
+  type RecordUnionLayout,
+} from "./record-union-abi.js";
 import { type Int32Local } from "./int32-locals.js";
 import {
   findIntegerClones,
@@ -589,6 +596,9 @@ export interface LlScopeEntry {
   /** A lazily created box: the slot stays null on paths that build no
    * environment, which skip the release call. */
   lazy?: boolean;
+  /** An unboxed discriminated-record union slot whose active pointer lanes
+   * are released by switching on its tag (record-union-abi.ts). */
+  unboxedRecordUnion?: RecordUnionLayout;
 }
 
 /** Process primitives for forked emission workers. */
@@ -606,6 +616,8 @@ export interface ForkPrimitives {
 }
 
 export interface LlvmTargetOptions {
+  /** Disable unboxed discriminated-record union register returns (default true). */
+  unboxRecordUnions?: boolean;
   /** C ABI target; omitted direct emission uses the host ABI. */
   targetTriple?: string;
   /** Linux (glibc and musl) executables: functions reached only by direct
@@ -2236,6 +2248,10 @@ export class LlEmitter {
   readonly untypedIntegrity: boolean;
   /** Functions whose direct calls use i32 parameters or results. */
   readonly int32Abis: ReadonlyMap<string, Int32Abi>;
+  /** Qualifying unboxed discriminated-record union layouts by unionId. */
+  readonly recordUnionLayouts = new Map<string, RecordUnionLayout>();
+  /** Functions whose `.i32` entry returns an unboxed discriminated-record union struct. */
+  readonly recordUnionProducers = new Map<string, RecordUnionLayout>();
   /** Pure number functions with speculative integer clones. */
   readonly integerClones: IntegerClones;
   /** The records integer clones read (64-bit layouts). */
@@ -2491,6 +2507,14 @@ export class LlEmitter {
   /** The function's i32 entry returns its scalar union result as tag and
    * payload bits (Int32Abi.union). */
   currentUnionResult = false;
+  /** The function's i32 entry returns an unboxed discriminated-record union
+   * struct (Int32Abi.recordUnion). */
+  currentRecordUnionLayout: RecordUnionLayout | null = null;
+  /** Non-escaping locals in the current function stored as unboxed
+   * discriminated-record union stack structs (record-union-abi.ts). */
+  unboxedRecordUnionLocals = new Map<string, RecordUnionLayout>();
+  /** Unboxed record-union locals in the current function that are reassigned. */
+  unboxedRecordUnionWritten = new Set<string>();
   /** Active only while emitting a body lowered with LLVM's
    * switched-coroutine intrinsics (wasm32 async bodies and generators,
    * native synchronous generators, and the native async bodies
@@ -2655,7 +2679,9 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
-    this.int32Abis = this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map();
+    const int32AbisMap =
+      this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map<string, Int32Abi>();
+    this.int32Abis = int32AbisMap;
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
     this.finalFields = analyzeFinalFields(mod, false, dynamicStores, this.nodeIndex);
@@ -3393,6 +3419,28 @@ export class LlEmitter {
       if (marked.length > 0) {
         const broken = singleOwnerErrors(mod, marked, plan.rejected);
         if (broken[0] !== undefined) throw broken[0];
+      }
+    }
+    if (
+      this.debug === null &&
+      mod.lib === undefined &&
+      recordUnionUnboxRequested() &&
+      options.unboxRecordUnions !== false
+    ) {
+      const layouts = attachRecordUnionAbis(
+        mod,
+        int32AbisMap,
+        this.int32Slots,
+        this.recordsById,
+        this.unionsById,
+        this.inlineUnions,
+        this.publishedTypes,
+        (t) => this.isTreeValue(t),
+        this.borrowedReturns,
+      );
+      for (const [id, layout] of layouts) this.recordUnionLayouts.set(id, layout);
+      for (const [name, abi] of int32AbisMap) {
+        if (abi.recordUnion !== undefined) this.recordUnionProducers.set(name, abi.recordUnion);
       }
     }
     // Group arenas: off with lifetime regions, which own their classes'
@@ -5126,6 +5174,14 @@ export class LlEmitter {
   releaseScope(scope: LlScopeEntry[]): void {
     for (const e of scope) {
       if (e.arena === true) continue;
+      if (e.unboxedRecordUnion !== undefined) {
+        if (this.B.isTerminated()) continue;
+        const val = this.B.tmp();
+        this.B.line(`${val} = load ${e.unboxedRecordUnion.llType}, ptr ${e.slot}`);
+        emitReleaseUnboxedRecordUnion(this, val, e.unboxedRecordUnion);
+        this.B.line(`store ${e.unboxedRecordUnion.dummy}, ptr ${e.slot}`);
+        continue;
+      }
       const t = this.B.tmp();
       this.B.line(`${t} = load ptr, ptr ${e.slot}`);
       if (e.boxed && e.lazy) {
@@ -5263,13 +5319,15 @@ export class LlEmitter {
             ? "ret i32 0"
             : this.currentUInt64Result
               ? "ret i64 0"
-              : this.currentUnionResult
-              ? `ret ${SCALAR_UNION_DUMMY}`
-              : t === "double"
-                ? `ret double ${f64Lit(0)}`
-                : t === "i1"
-                  ? "ret i1 false"
-                  : "ret ptr null";
+              : this.currentRecordUnionLayout !== null
+                ? `ret ${this.currentRecordUnionLayout.dummy}`
+                : this.currentUnionResult
+                  ? `ret ${SCALAR_UNION_DUMMY}`
+                  : t === "double"
+                    ? `ret double ${f64Lit(0)}`
+                    : t === "i1"
+                      ? "ret i1 false"
+                      : "ret ptr null";
     }
     // Copy the entries now: later declarations extend these lexical scopes.
     // Release order and the handler are part of the shared block's identity.
@@ -5278,7 +5336,7 @@ export class LlEmitter {
     for (let i = this.scopes.length - 1; i >= scopeDepth; i--) {
       for (const entry of this.scopes[i]!) {
         entries.push(entry);
-        key += `\0${entry.slot}\0${entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
+        key += `\0${entry.slot}\0${entry.unboxedRecordUnion ? `uru:${entry.unboxedRecordUnion.unionId}` : entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
       }
     }
     if (entries.length === 0 && !chained) {
@@ -5288,7 +5346,8 @@ export class LlEmitter {
         this.currentCoro === null &&
         !this.currentUnwindAbi &&
         !this.currentInt32Result &&
-        !this.currentUInt64Result
+        !this.currentUInt64Result &&
+        this.currentRecordUnionLayout === null
       ) {
         const t = this.llType(this.currentReturnType);
         if (t === "double" || t === "i1") terminator = `ret ${t} ${passThrough}`;
@@ -7848,6 +7907,17 @@ export class LlEmitter {
       B.terminate(`ret ptr ${this.boxScalarUnion(pair, fn.returnType)}`);
       return `define internal ptr @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
     }
+    if (abi.recordUnion !== undefined) {
+      // Box the unboxed register struct for indirect/exported/ordinary ABI callers.
+      const layout = abi.recordUnion;
+      const B = new BlockBuilder();
+      this.B = B;
+      for (const line of lines) B.line(line.trim());
+      const agg = B.tmp();
+      B.line(`${agg} = call ${layout.llType} ${entry}`);
+      B.terminate(`ret ptr ${boxRecordUnion(this, agg, layout)}`);
+      return `define internal ptr @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
+    }
     const callRet = abi.result ? "i32" : abi.uint64Result ? "i64" : ret;
     const call = `call ${callRet} ${entry}`;
     if (ret === "void") lines.push(`  ${call}`, "  ret void");
@@ -10168,6 +10238,10 @@ export class LlEmitter {
   /** Whether emitExpr opens an arena for `e`: a root call or `new` of a
    * counted value. */
   opensArena(e: Node): e is Extract<IrExpr, { kind: "call" | "new" }> {
+    if (e.kind === "call") {
+      const layout = this.int32Abis.get(e.callee)?.recordUnion;
+      if (layout !== undefined && !layout.hasPtrs) return false;
+    }
     return (
       this.arenas !== null &&
       // region-sites.ts opensArena asks the same of a plan.
