@@ -685,3 +685,100 @@ test("CheckFree + NoThrow UInt64 with DataView get/setBigUint64, bigint literals
   expect(ll).not.toContain("@scr_exc_active");
   expect(ll).toMatch(/define i64 @u64ShiftRw\(ptr %a0, i32 %a1\)/);
 });
+
+test("USDT probeEnabled & probeFire emit Mach-O __dtrace_*, Linux .note.stapsdt, and WASM32 zero-cost no-op inside CheckFree+NoThrow", () => {
+  const fn: IrFunction = {
+    name: "settleOp",
+    params: [
+      { localId: "id", name: "id", type: F64 },
+      { localId: "val", name: "val", type: BIGINT_T },
+    ],
+    locals: [
+      { id: "id", name: "id", type: F64, mutable: false },
+      { id: "val", name: "val", type: BIGINT_T, mutable: false },
+    ],
+    returnType: BIGINT_T,
+    body: [
+      {
+        kind: "if",
+        cond: bin(
+          "!==",
+          {
+            kind: "intrinsic",
+            name: "experimental.probeEnabled",
+            args: [str("app"), str("op_settle")],
+            type: F64,
+            loc,
+          },
+          num(0),
+          BOOL,
+        ),
+        then: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "intrinsic",
+              name: "experimental.probeFire",
+              args: [str("app"), str("op_settle"), ref("id"), ref("val", BIGINT_T)],
+              type: VOID,
+              loc,
+            },
+            loc,
+          },
+        ],
+        else_: [],
+        loc,
+      },
+      { kind: "return", value: ref("val", BIGINT_T), loc },
+    ],
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "settleOp",
+    functions: [fn],
+    exportedFunctions: ["settleOp"],
+    contracts: {
+      checkFree: ["settleOp"],
+      noThrow: ["settleOp"],
+      int32Params: ["settleOp\0id"],
+      uint64Params: ["settleOp\0val"],
+      uint64Returns: ["settleOp"],
+    },
+  };
+  expect(validateModule(mod)).toEqual([]);
+  expect(computeMayThrow(mod).fns.has("settleOp")).toBe(false);
+
+  const darwinLl = emitLlvmModule(mod, {
+    targetTriple: "arm64-apple-darwin",
+    keepExports: true,
+    omitMain: true,
+  });
+  expect(darwinLl).toContain('call i32 @"__dtrace_isenabled$app$op_settle$v1"()');
+  expect(darwinLl).toContain(
+    'call void @"__dtrace_probe$app$op_settle$v1$696e74$75696e7436345f74"(i32 ',
+  );
+  expect(darwinLl).toContain(".reference ___dtrace_typedefs$$app$$v2");
+  expect(darwinLl).toContain(".reference ___dtrace_stability$$app$$v1$$1_1_0_1_1_0_1_1_0_1_1_0_1_1_0");
+  expect(darwinLl).not.toContain("@scr_exc_active");
+
+  const linuxLl = emitLlvmModule(mod, {
+    targetTriple: "x86_64-unknown-linux-gnu",
+    keepExports: true,
+    omitMain: true,
+  });
+  expect(linuxLl).toContain('@__usdt_sema_app_op_settle = internal global i16 0, section ".probes"');
+  expect(linuxLl).toContain(".pushsection .note.stapsdt");
+  expect(linuxLl).not.toContain("__dtrace_");
+
+  const wasmLl = emitLlvmModule(mod, {
+    targetTriple: "wasm32-unknown-wasi",
+    wasi: true,
+    keepExports: true,
+    omitMain: true,
+  });
+  expect(wasmLl).not.toContain("__dtrace_");
+  expect(wasmLl).not.toContain(".note.stapsdt");
+  expect(wasmLl).not.toContain("__usdt_sema_");
+});

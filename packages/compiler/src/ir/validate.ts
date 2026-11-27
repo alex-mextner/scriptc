@@ -4223,6 +4223,31 @@ function validateFunction(
       if (e.type.kind !== "f64") err(`${e.name} must have type f64`, e.loc);
       return;
     }
+    if (e.name === "experimental.probeEnabled") {
+      if (e.args.length !== 2) err("experimental.probeEnabled takes exactly two arguments", e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.kind !== "strLit") err("experimental.probeEnabled arguments must be string literals", a.loc);
+      }
+      if (e.type.kind !== "f64") err("experimental.probeEnabled must have type f64", e.loc);
+      return;
+    }
+    if (e.name === "experimental.probeFire") {
+      if (e.args.length < 2 || e.args.length > 8)
+        err("experimental.probeFire takes 2 to 8 arguments", e.loc);
+      for (let i = 0; i < e.args.length; i++) {
+        const a = e.args[i]!;
+        checkExpr(a);
+        if (i < 2) {
+          if (a.kind !== "strLit")
+            err("experimental.probeFire provider and name must be string literals", a.loc);
+        } else if (a.type.kind !== "f64" && a.type.kind !== "bigint") {
+          err("experimental.probeFire payload arguments must be f64 or bigint", a.loc);
+        }
+      }
+      if (e.type.kind !== "void") err("experimental.probeFire must have type void", e.loc);
+      return;
+    }
     if (e.name === "module.await") {
       if (e.args.length !== 1) err("module.await takes exactly one argument", e.loc);
       for (const a of e.args) {

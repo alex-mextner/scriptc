@@ -168,6 +168,22 @@ export declare function popcnt64(x: bigint): number;
  * Lowers to `@llvm.cttz.i64(x, false)` (ARM64 `rbit`+`clz`) in scriptc builds without BigInt boxing. */
 export declare function ctz64(x: bigint): number;
 
+/** Returns non-zero when a native USDT tracer (macOS dtrace / Linux bpftrace)
+ * is attached to `provider:name`, or 0 otherwise. Both `provider` and `name`
+ * must be string literals. Always returns 0 on WASM32 and under Node.js/Bun. */
+export declare function probeEnabled(provider: string, name: string): number;
+
+/** Fires a zero-cost native USDT probe `provider:name` with up to 6 unboxed
+ * `Int32` (`number`) or `UInt64` (`bigint`) arguments. Both `provider` and
+ * `name` must be string literals. Patched to a single `nop` + Mach-O `__dof`
+ * by Apple `ld` on macOS and `.note.stapsdt` on Linux; erased on WASM32 and
+ * no-op under Node.js/Bun. */
+export declare function probeFire(
+  provider: string,
+  name: string,
+  ...args: (number | bigint)[]
+): void;
+
 /** Computes one value per chunk of the indices `0 .. count` and folds the
  * values from left to right in chunk order:
  * `combine(... combine(combine(initial, part(c0)), part(c1)) ..., part(cn))`.

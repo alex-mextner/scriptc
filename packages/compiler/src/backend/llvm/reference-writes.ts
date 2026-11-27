@@ -522,7 +522,9 @@ export class ReferenceWrites {
           e.name !== "experimental.popcnt32" &&
           e.name !== "experimental.ctz32" &&
           e.name !== "experimental.popcnt64" &&
-          e.name !== "experimental.ctz64"
+          e.name !== "experimental.ctz64" &&
+          e.name !== "experimental.probeEnabled" &&
+          e.name !== "experimental.probeFire"
         )
           sink.all();
         return;

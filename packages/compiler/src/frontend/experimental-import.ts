@@ -20,7 +20,9 @@ export type ExperimentalMember =
   | "popcnt32"
   | "ctz32"
   | "popcnt64"
-  | "ctz64";
+  | "ctz64"
+  | "probeEnabled"
+  | "probeFire";
 
 /** The @scriptc/experimental export an identifier is a named-import binding of. */
 export function experimentalImportOf(
@@ -49,7 +51,9 @@ export function experimentalImportOf(
     member === "popcnt32" ||
     member === "ctz32" ||
     member === "popcnt64" ||
-    member === "ctz64"
+    member === "ctz64" ||
+    member === "probeEnabled" ||
+    member === "probeFire"
     ? member
     : null;
 }
