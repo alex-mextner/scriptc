@@ -609,3 +609,165 @@ export function divDynamic(a: UInt64, d: UInt64): NoThrow<UInt64> {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("HTS+ phantom aspect brands (MinByteLength<DataView, 8>, NonEmpty<Uint8Array>, Pow2Length<Int32Array>) unwrap to unboxed native views with zero scr_dyn_call", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-hts-aspect-brand-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const certPath = join(dir, "proofs.json");
+    const source = `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
+
+export type WithAspect<T, A extends string> = T & { readonly __hts_aspects: Record<A, true> };
+export type MinByteLength<T, N extends number> = WithAspect<T, \`MinByteLength(\${N})\`>;
+export type NonEmpty<T> = WithAspect<T, "NonEmpty">;
+export type Pow2Length<T> = WithAspect<T, "Pow2Length">;
+
+export function copyTwoWords(
+  src: MinByteLength<DataView, 8>,
+  dst: MinByteLength<DataView, 8>,
+): CheckFree<NoThrow<Int32>> {
+  const w0 = src.getUint32(0, true);
+  const w1 = src.getUint32(4, true);
+  dst.setUint32(0, w0, true);
+  dst.setUint32(4, w1, true);
+  return (w0 + w1) | 0;
+}
+
+export function sumBrandedArrays(
+  a: MinByteLength<NonEmpty<Uint8Array>, 4>,
+  b: Pow2Length<Int32Array>,
+  i: Int32,
+): Int32 {
+  const x = a[i]! | 0;
+  const y = b[i & (b.length - 1)]! | 0;
+  return (x + y) | 0;
+}
+
+export function keepRealDataIntersection(v: { x: number } & { extra: number }): number {
+  return v.x + v.extra;
+}
+`;
+    await writeFile(entry, source);
+
+    const all4Accesses = [
+      {
+        span: spanOf(source, "src.getUint32(0, true)"),
+        kind: "dataViewGet",
+        receiver: "src",
+        width: 4,
+        rule: "const-min-length",
+        indexRange: { min: 0, max: 0 },
+      },
+      {
+        span: spanOf(source, "src.getUint32(4, true)"),
+        kind: "dataViewGet",
+        receiver: "src",
+        width: 4,
+        rule: "const-min-length",
+        indexRange: { min: 4, max: 4 },
+      },
+      {
+        span: spanOf(source, "dst.setUint32(0, w0, true)"),
+        kind: "dataViewSet",
+        receiver: "dst",
+        width: 4,
+        rule: "const-min-length",
+        indexRange: { min: 0, max: 0 },
+      },
+      {
+        span: spanOf(source, "dst.setUint32(4, w1, true)"),
+        kind: "dataViewSet",
+        receiver: "dst",
+        width: 4,
+        rule: "const-min-length",
+        indexRange: { min: 4, max: 4 },
+      },
+    ];
+
+    const fullCert: HttscProofCert = {
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "httsc", version: "0.1.0" },
+      modules: [
+        {
+          path: entry,
+          blake3: blake3Hex(source),
+          functions: [
+            {
+              name: "copyTwoWords",
+              span: spanOf(source, "export function copyTwoWords"),
+              claims: ["checkfree", "nothrow"],
+              disjointPairs: [[0, 1]],
+              accesses: all4Accesses,
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(certPath, JSON.stringify(fullCert, null, 2));
+
+    const llFullPath = join(dir, "full.ll");
+    const fullRes = await compile(entry, {
+      outDir: dir,
+      outPath: llFullPath,
+      outputKind: "llvm",
+      keepExports: true,
+      proofsPath: certPath,
+      requireProofs: true,
+    });
+    if (!fullRes.ok) {
+      throw new Error(fullRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const fullLl = await readFile(llFullPath, "utf8");
+    const copyFull = extractFn(fullLl, "copyTwoWords");
+    expect(copyFull).not.toContain("@scr_dyn_call");
+    expect(copyFull).not.toContain("bytes.number.slow");
+    expect(copyFull).not.toContain("@scr_exc_active");
+    expect(copyFull).toContain("call void @llvm.experimental.noalias.scope.decl");
+    expect(copyFull).toMatch(/load i32, ptr %\w+, align 1[^\n]*!alias\.scope[^\n]*!noalias/);
+    expect(copyFull).toMatch(/store i32 %\w+, ptr %\w+, align 1[^\n]*!alias\.scope[^\n]*!noalias/);
+
+    const sumBranded = extractFn(fullLl, "sumBrandedArrays");
+    expect(sumBranded).not.toContain("@scr_dyn_call");
+    expect(sumBranded).toContain("load i8, ptr");
+    expect(sumBranded).toContain("load i32, ptr");
+
+    const realDataIntersection = extractFn(fullLl, "keepRealDataIntersection");
+    expect(realDataIntersection).toContain("fadd double");
+
+    // Prune the 4th access (`dst.setUint32(4, w1, true)`) from the cert ->
+    // EXACTLY 1 bounds check (`bytes.number.slow`) must remain!
+    const prunedCert: HttscProofCert = {
+      ...fullCert,
+      modules: [
+        {
+          ...fullCert.modules[0]!,
+          functions: [
+            {
+              ...fullCert.modules[0]!.functions[0]!,
+              accesses: all4Accesses.slice(0, 3),
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(certPath, JSON.stringify(prunedCert, null, 2));
+    const llPrunedPath = join(dir, "pruned.ll");
+    const prunedRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPrunedPath,
+      outputKind: "llvm",
+      keepExports: true,
+      proofsPath: certPath,
+      requireProofs: true,
+    });
+    if (!prunedRes.ok) {
+      throw new Error(prunedRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const copyPruned = extractFn(await readFile(llPrunedPath, "utf8"), "copyTwoWords");
+    expect(copyPruned).not.toContain("@scr_dyn_call");
+    expect(copyPruned.match(/bytes\.number\.slow\d*:/g)).toHaveLength(1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

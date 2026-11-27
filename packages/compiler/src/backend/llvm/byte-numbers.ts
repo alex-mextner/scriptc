@@ -49,6 +49,26 @@ export function emitByteNumber(
   fallback: () => LlValue,
 ): LlValue {
   if (host.mod.workers) return fallback();
+  const outerScope = host.bytesAccessScope;
+  const scope = host.bytesAliasScopes.get(e);
+  if (scope !== undefined) host.bytesAccessScope = scope;
+  try {
+    return emitByteNumberScoped(host, e, spec, receiver, offset, value, little, fallback);
+  } finally {
+    host.bytesAccessScope = outerScope;
+  }
+}
+
+function emitByteNumberScoped(
+  host: LlvmEmitterContext,
+  e: IrExpr & { kind: "bytesIntrinsic" },
+  spec: ByteNumberAccess,
+  receiver: LlValue,
+  offset: LlValue,
+  value: LlValue | null,
+  little: string,
+  fallback: () => LlValue,
+): LlValue {
   const B = host.B,
     size = host.sizeType;
   const slow = B.newLabel("bytes.number.slow"),
