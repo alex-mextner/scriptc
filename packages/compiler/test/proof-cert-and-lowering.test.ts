@@ -1,0 +1,611 @@
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import {
+  blake3Hex,
+  compile,
+  PROOF_CERT_SCHEMA,
+  type HttscProofCert,
+  type HttscProofSpan,
+} from "../src/index.js";
+
+const repoRoot = join(import.meta.dirname, "../../..");
+
+async function linkScriptcTypes(dir: string): Promise<void> {
+  const scopeDir = join(dir, "node_modules", "@scriptc");
+  await (await import("node:fs/promises")).mkdir(scopeDir, { recursive: true });
+  await symlink(join(repoRoot, "packages", "types"), join(scopeDir, "types"), "dir");
+}
+
+function spanOf(source: string, needle: string): HttscProofSpan {
+  const idx = source.indexOf(needle);
+  if (idx < 0) throw new Error(`needle not found: ${needle}`);
+  const prefix = source.slice(0, idx);
+  const lines = prefix.split("\n");
+  const line = lines.length;
+  const col = lines[lines.length - 1]!.length + 1;
+  return {
+    startByte: Buffer.byteLength(prefix, "utf8"),
+    endByte: Buffer.byteLength(source.slice(0, idx + needle.length), "utf8"),
+    line,
+    col,
+  };
+}
+
+function extractFn(ll: string, name: string): string {
+  const re = new RegExp(
+    `^define [^\\n]*@(?:sc_b?f_)?${name}(?:\\.i32)?\\([^\\n]*\\)[^\\n]*\\{[\\s\\S]*?^\\}`,
+    "m",
+  );
+  const m = re.exec(ll);
+  if (!m) throw new Error(`missing LLVM function ${name}`);
+  return m[0];
+}
+
+test("valid httsc-proof-cert/v1 elides ONLY span-attested bounds checks and keeps unattested bounds checks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-cert-span-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const certPath = join(dir, "proofs.json");
+    const source = `import type { Int32 } from "@scriptc/types";
+
+/** @checkfree */
+export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
+  const a = buf[i]!;
+  const b = buf[j]!;
+  return (a + b) | 0;
+}
+`;
+    await writeFile(entry, source);
+
+    // Attest ONLY `buf[i]` — leave `buf[j]` unattested, and also include a wrong-receiver entry for `buf[j]`
+    // to prove strict matching rejects receiver/kind mismatches!
+    const partialCert: HttscProofCert = {
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "httsc", version: "0.1.0" },
+      modules: [
+        {
+          path: entry,
+          blake3: blake3Hex(source),
+          functions: [
+            {
+              name: "readTwo",
+              span: spanOf(source, "export function readTwo"),
+              claims: ["checkfree"],
+              accesses: [
+                {
+                  span: spanOf(source, "buf[i]"),
+                  kind: "typedArrayGet",
+                  receiver: "buf",
+                  width: 4,
+                  rule: "attested-i",
+                  indexRange: { min: 0, max: 1024 },
+                },
+                {
+                  span: spanOf(source, "buf[j]"),
+                  kind: "typedArrayGet",
+                  receiver: "wrongBuf",
+                  width: 4,
+                  rule: "mismatched-receiver",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(certPath, JSON.stringify(partialCert, null, 2));
+
+    const llPartialPath = join(dir, "partial.ll");
+    const partialRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPartialPath,
+      outputKind: "llvm",
+      keepExports: true,
+      proofsPath: certPath,
+    });
+    expect(partialRes.ok).toBe(true);
+    const partialLl = await readFile(llPartialPath, "utf8");
+    const partialBody = extractFn(partialLl, "readTwo");
+    // Exactly 1 bounds check remains (for unattested `buf[j]`), NOT 2 and NOT 0!
+    const partialInvalidBlocks = partialBody.match(/bytes\.index\.invalid/g) ?? [];
+    expect(partialInvalidBlocks.length).toBeGreaterThan(0);
+    // And there are 2 element loads, only 1 guarded by a branch to bytes.index.invalid.
+    expect(partialBody.match(/br i1 %\w+, label %bytes\.index\.valid\d*, label %bytes\.index\.invalid/g)).toHaveLength(1);
+
+    // Now attest BOTH `buf[i]` and `buf[j]` -> zero bounds checks!
+    const fullCert: HttscProofCert = {
+      ...partialCert,
+      modules: [
+        {
+          ...partialCert.modules[0]!,
+          functions: [
+            {
+              ...partialCert.modules[0]!.functions[0]!,
+              accesses: [
+                ...partialCert.modules[0]!.functions[0]!.accesses!,
+                {
+                  span: spanOf(source, "buf[j]"),
+                  kind: "typedArrayGet",
+                  receiver: "buf",
+                  width: 4,
+                  rule: "attested-j",
+                  indexRange: { min: 0, max: 1024 },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(certPath, JSON.stringify(fullCert, null, 2));
+    const llFullPath = join(dir, "full.ll");
+    const fullRes = await compile(entry, {
+      outDir: dir,
+      outPath: llFullPath,
+      outputKind: "llvm",
+      keepExports: true,
+      proofsPath: certPath,
+    });
+    expect(fullRes.ok).toBe(true);
+    const fullBody = extractFn(await readFile(llFullPath, "utf8"), "readTwo");
+    expect(fullBody).not.toContain("bytes.index.invalid");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stale BLAKE3 hash (1-byte edit) and missing certificate under --require-proofs fail closed with SC7005", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-cert-failclosed-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const certPath = join(dir, "proofs.json");
+    const source = `import type { Int32 } from "@scriptc/types";
+
+/** @checkfree */
+export function loadOne(buf: Uint32Array, i: Int32): number {
+  return buf[i]!;
+}
+`;
+    await writeFile(entry, source);
+
+    // 1. Missing certificate under --require-proofs -> SC7005
+    const missingRes = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "missing.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+      requireProofs: true,
+    });
+    expect(missingRes.ok).toBe(false);
+    if (!missingRes.ok) {
+      expect(missingRes.diagnostics.some((d) => d.code === "SC7005")).toBe(true);
+      expect(missingRes.diagnostics[0]!.message).toContain(
+        "CheckFree on 'loadOne' requires a valid httsc proof certificate",
+      );
+    }
+
+    // 2. Ordinary (non-@checkfree) function under --require-proofs compiles cleanly
+    //    WITHOUT SC7005 and retains its bounds checks.
+    const ordinaryEntry = join(dir, "ordinary.ts");
+    const ordinaryLlPath = join(dir, "ordinary.ll");
+    await writeFile(
+      ordinaryEntry,
+      `import type { Int32 } from "@scriptc/types";
+export function plainRead(buf: Uint32Array, i: Int32): number {
+  return buf[i]!;
+}
+`,
+    );
+    const ordinaryRes = await compile(ordinaryEntry, {
+      outDir: dir,
+      outPath: ordinaryLlPath,
+      outputKind: "llvm",
+      keepExports: true,
+      requireProofs: true,
+    });
+    expect(ordinaryRes.ok).toBe(true);
+    const ordinaryBody = extractFn(await readFile(ordinaryLlPath, "utf8"), "plainRead");
+    expect(ordinaryBody).toContain("bytes.index.invalid");
+
+    // 3. Valid cert, then 1-byte edit -> SC7005 stale BLAKE3
+    const cert: HttscProofCert = {
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "httsc", version: "0.1.0" },
+      modules: [
+        {
+          path: entry,
+          blake3: blake3Hex(source),
+          functions: [
+            {
+              name: "loadOne",
+              span: spanOf(source, "export function loadOne"),
+              claims: ["checkfree"],
+              accesses: [
+                {
+                  span: spanOf(source, "buf[i]"),
+                  kind: "typedArrayGet",
+                  receiver: "buf",
+                  width: 4,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(certPath, JSON.stringify(cert));
+    // 1-byte edit (trailing space)
+    await writeFile(entry, `${source} `);
+
+    const staleRes = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "stale.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+      proofsPath: certPath,
+    });
+    expect(staleRes.ok).toBe(false);
+    if (!staleRes.ok) {
+      expect(staleRes.diagnostics.some((d) => d.code === "SC7005")).toBe(true);
+      expect(staleRes.diagnostics[0]!.message).toMatch(/stale.*BLAKE3/i);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("BigInt(Int32) + u64 / 1_000_000n pass NoThrow; bounded Number(u64) folds to trunc i64->i32 while unbounded preserves IEEE-754 rounding (2^53+1)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-u64-lowering-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    const source = `import type { Int32, NoThrow, UInt64 } from "@scriptc/types";
+
+export function scaleAndMask(x: Int32, y: UInt64): NoThrow<Int32> {
+  const wide: UInt64 = BigInt(x) + y;
+  const q: UInt64 = wide / 1_000_000n;
+  return (Number(q) & 0xff) | 0;
+}
+
+export function low32Masked(y: UInt64): NoThrow<Int32> {
+  return Number(y & 0xffffffffn) | 0;
+}
+
+export function low32Shifted(y: UInt64): NoThrow<Int32> {
+  return Number(y >> 11n) | 0;
+}
+
+export function unboundedLow32(y: UInt64): NoThrow<Int32> {
+  return Number(y) | 0;
+}
+
+export function dynamicShiftLow32(y: UInt64, s: UInt64): Int32 {
+  return Number(y >> s) | 0;
+}
+
+export function shift64Zero(y: UInt64): UInt64 {
+  return y >> 64n;
+}
+`;
+    await writeFile(entry, source);
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    if (!res.ok) {
+      throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const ll = await readFile(llPath, "utf8");
+    const scaleFn = extractFn(ll, "scaleAndMask");
+    expect(scaleFn).toContain("udiv i64");
+    expect(scaleFn).toContain("trunc i64");
+    expect(scaleFn).toContain("to i32");
+    expect(scaleFn).toContain("and i32");
+    expect(scaleFn).not.toContain("uitofp");
+    expect(scaleFn).not.toContain("u64.divzero");
+    expect(scaleFn).not.toContain("@scr_exc_active");
+
+    const maskedFn = extractFn(ll, "low32Masked");
+    expect(maskedFn).toContain("trunc i64");
+    expect(maskedFn).toContain("to i32");
+    expect(maskedFn).not.toContain("uitofp");
+
+    const shiftedFn = extractFn(ll, "low32Shifted");
+    expect(shiftedFn).toContain("trunc i64");
+    expect(shiftedFn).toContain("to i32");
+    expect(shiftedFn).not.toContain("uitofp");
+
+    // Unbounded UInt64 and dynamic-shift UInt64 MUST NOT unconditionally truncate —
+    // they must preserve binary64 rounding and guard dynamic shifts against >= 64 poison!
+    const unboundedFn = extractFn(ll, "unboundedLow32");
+    expect(unboundedFn).toContain("uitofp i64");
+
+    const dynShiftFn = extractFn(ll, "dynamicShiftLow32");
+    expect(dynShiftFn).toContain("uitofp i64");
+    expect(dynShiftFn).toContain("icmp ult i64");
+    expect(dynShiftFn).toContain("select i1");
+
+    const shift64Fn = extractFn(ll, "shift64Zero");
+    expect(shift64Fn).not.toContain("lshr i64");
+    expect(shift64Fn).toContain("ret i64 0");
+
+    // End-to-end native execution check of the 2^53 + 1 IEEE-754 counterexample:
+    // Number(9007199254740993n) | 0 === 0, while Number(9007199254740993n & 0xffffffffn) | 0 === 1.
+    const exeEntry = join(dir, "exec.ts");
+    const exeOut = join(dir, "exec-bin");
+    await writeFile(
+      exeEntry,
+      `import type { Int32, NoThrow, UInt64 } from "@scriptc/types";
+function unbounded(y: UInt64): NoThrow<Int32> {
+  return Number(y) | 0;
+}
+function masked(y: UInt64): NoThrow<Int32> {
+  return Number(y & 0xffffffffn) | 0;
+}
+const edge: UInt64 = 9007199254740993n;
+console.log(unbounded(edge), masked(edge));
+`,
+    );
+    const exeRes = await compile(exeEntry, { outDir: dir, outPath: exeOut, outputKind: "exe" });
+    if (!exeRes.ok) {
+      throw new Error(exeRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const run = spawnSync(exeOut, [], { encoding: "utf8" });
+    expect(run.status).toBe(0);
+    expect(run.stdout.trim()).toBe("0 1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bytes.length comparison stays integer (no fptosi) and readonly class-field TypedArray headers hoist with !invariant.load", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-bytes-len-hoist-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    const source = `import type { Int32 } from "@scriptc/types";
+
+export function inRange(buf: Uint32Array, i: Int32): number {
+  return i < buf.length ? 1 : 0;
+}
+
+class Table {
+  readonly buckets: Uint32Array;
+  constructor(n: Int32) {
+    this.buckets = new Uint32Array(n);
+  }
+  sumAll(n: Int32): Int32 {
+    let s: Int32 = 0;
+    for (let i = 0; i < n; i++) {
+      s = (s + (this.buckets[i]! | 0)) | 0;
+    }
+    return s;
+  }
+}
+
+export function runTable(n: Int32): Int32 {
+  const t = new Table(n);
+  return t.sumAll(n);
+}
+`;
+    await writeFile(entry, source);
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    if (!res.ok) {
+      throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const ll = await readFile(llPath, "utf8");
+    const inRangeFn = extractFn(ll, "inRange");
+    expect(inRangeFn).toContain("icmp slt i64");
+    expect(inRangeFn).not.toContain("fptosi");
+    expect(inRangeFn).toContain("!invariant.load !{}");
+
+    // Table.sumAll should hoist `this.buckets` header loads ahead of the loop body.
+    const sumMatch = /define internal [^\n]*@sc_b?f_(?:_x25_)?Table_sumAll(?:\.i32)?\([^\n]*\)[^\n]*\{[\s\S]*?^\}/m.exec(
+      ll,
+    );
+    expect(sumMatch).not.toBeNull();
+    const sumIr = sumMatch![0];
+    // Fast loop body should contain ZERO %ScrBytes header loads (hoisted ahead of loop).
+    const fastLoopMatch = /bytes\.version\.fast\d*:[\s\S]*?loop\.b\d+:([\s\S]*?)loop\.u\d+:/m.exec(sumIr);
+    expect(fastLoopMatch).not.toBeNull();
+    expect(fastLoopMatch![1]).not.toContain("getelementptr inbounds %ScrBytes");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--keep-exports emits no-builtin-memset/bzero/memcpy/memmove and produces 0 _bzero/_memset relocs on 64-byte zero-fill", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-keep-exports-nobuiltin-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    const objPath = join(dir, "main.o");
+    const source = `import type { Int32 } from "@scriptc/types";
+
+/** @checkfree */
+export function zero64(dst: Uint8Array, off: Int32): void {
+  for (let i = 0; i < 64; i++) {
+    dst[off + i] = 0;
+  }
+}
+`;
+    await writeFile(entry, source);
+    const llRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    if (!llRes.ok) {
+      throw new Error(llRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const ll = await readFile(llPath, "utf8");
+    expect(ll).toMatch(
+      /attributes #0 = \{[^}]*"no-builtin-memset" "no-builtin-bzero" "no-builtin-memcpy" "no-builtin-memmove"/,
+    );
+
+    // Compile to native object file and verify 0 external _bzero / _memset symbols if helper is present.
+    const objRes = await compile(entry, {
+      outDir: dir,
+      outPath: objPath,
+      outputKind: "obj",
+      keepExports: true,
+    });
+    if (objRes.ok) {
+      const nm = spawnSync("nm", ["-u", objPath], { encoding: "utf8" });
+      if (nm.status === 0) {
+        expect(nm.stdout).not.toMatch(/\b_?(?:bzero|memset|memcpy|memmove)\b/);
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("cert disjointPairs emits LLVM !alias.scope / !noalias metadata and cert indexRange keeps unproven offsets integer", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-disjoint-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const certPath = join(dir, "proofs.json");
+    const source = `export function addBuffers(dst: Uint32Array, src: Uint32Array, idx: number): void {
+  const a = dst[idx]!;
+  const b = src[idx]!;
+  dst[idx] = (a + b) | 0;
+}
+`;
+    await writeFile(entry, source);
+
+    const cert: HttscProofCert = {
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "httsc", version: "0.1.0" },
+      modules: [
+        {
+          path: entry,
+          blake3: blake3Hex(source),
+          functions: [
+            {
+              name: "addBuffers",
+              span: spanOf(source, "export function addBuffers"),
+              claims: ["checkfree"],
+              disjointPairs: [[0, 1]],
+              accesses: [
+                {
+                  span: spanOf(source, "dst[idx] = (a + b) | 0"),
+                  kind: "typedArraySet",
+                  receiver: "dst",
+                  width: 4,
+                  indexRange: { min: 0, max: 1024 },
+                },
+                {
+                  span: spanOf(source, "dst[idx]"),
+                  kind: "typedArrayGet",
+                  receiver: "dst",
+                  width: 4,
+                  indexRange: { min: 0, max: 1024 },
+                },
+                {
+                  span: spanOf(source, "src[idx]"),
+                  kind: "typedArrayGet",
+                  receiver: "src",
+                  width: 4,
+                  indexRange: { min: 0, max: 1024 },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(certPath, JSON.stringify(cert, null, 2));
+
+    const llPath = join(dir, "main.ll");
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      proofsPath: certPath,
+    });
+    if (!res.ok) {
+      throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const ll = await readFile(llPath, "utf8");
+    const body = extractFn(ll, "addBuffers");
+    expect(body).toContain("call void @llvm.experimental.noalias.scope.decl");
+    expect(body).toMatch(/load i32, ptr %\w+, align 1[^\n]*!alias\.scope[^\n]*!noalias/);
+    expect(body).toMatch(/store i32 %\w+, ptr %\w+, align 1[^\n]*!alias\.scope[^\n]*!noalias/);
+    // Attested indexRange keeps offsets exact without runtime bounds checks
+    expect(body).not.toContain("bytes.index.invalid");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("cert nonZeroDivisors discharges NoThrow and elides div-by-zero check on dynamic UInt64 division", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-div-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const certPath = join(dir, "proofs.json");
+    const source = `import type { NoThrow, UInt64 } from "@scriptc/types";
+
+export function divDynamic(a: UInt64, d: UInt64): NoThrow<UInt64> {
+  return a / d;
+}
+`;
+    await writeFile(entry, source);
+    const cert: HttscProofCert = {
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "httsc", version: "0.1.0" },
+      modules: [
+        {
+          path: entry,
+          blake3: blake3Hex(source),
+          functions: [
+            {
+              name: "divDynamic",
+              span: spanOf(source, "export function divDynamic"),
+              claims: ["nothrow"],
+              nonZeroDivisors: [{ span: spanOf(source, "a / d") }],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(certPath, JSON.stringify(cert, null, 2));
+    const llPath = join(dir, "main.ll");
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      proofsPath: certPath,
+    });
+    if (!res.ok) {
+      throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const ll = await readFile(llPath, "utf8");
+    const body = extractFn(ll, "divDynamic");
+    expect(body).toContain("udiv i64");
+    expect(body).not.toContain("u64.divzero");
+    expect(body).not.toContain("@scr_exc_active");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

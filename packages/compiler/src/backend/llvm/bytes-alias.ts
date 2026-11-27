@@ -28,11 +28,17 @@ export function bytesHeaderAlias(host: LlvmEmitterContext): string {
 }
 
 /** A header load whose value the program reads (`length`, `byteLength`)
- * keeps the alias tag only. The value can outlive the view, and LLVM may
- * move an invariant load to its use, past the release that frees the
- * view. */
-export function bytesHeaderValueAlias(host: LlvmEmitterContext): string {
-  return host.memoryAliasAttachment("bytes:header");
+ * keeps the alias tag only by default, because a local temporary view may
+ * be released before the length's last use. When `invariant` is true
+ * (borrowed parameters, readonly class fields, or CheckFree functions), the
+ * view outlives the call and the load carries `!invariant.load !{}`. */
+export function bytesHeaderValueAlias(host: LlvmEmitterContext, invariant = false): string {
+  const tag = host.memoryAliasAttachment("bytes:header");
+  if (tag === "") return "";
+  if (invariant && (host.mod.bytesHeadersMutable !== true || host.currentCheckFree)) {
+    return `${tag}, !invariant.load !{}`;
+  }
+  return tag;
 }
 
 /** Element storage's tag, and the alias scope of the access being emitted

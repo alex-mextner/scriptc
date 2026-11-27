@@ -18,6 +18,7 @@ import { mangleRecordClone, mangleRecordNew } from "../mangle.js";
 import { arrNewCall, elemAccess } from "./shapes.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { offsetIndex } from "./expr-bytes.js";
+import { emitUInt64ToUint32, isUInt64ToF64 } from "./uint64-values.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 
 import { BYTES_ELEM_NUM, closureIdentityEqual, f64Lit } from "./common.js";
@@ -449,6 +450,46 @@ export function emitOperatorExpr(
       let preLeft: LlValue | null = null;
       let preRight: LlValue | null = null;
       if (isBitwiseOp(e.op)) {
+        if (
+          e.left.type.kind === "f64" &&
+          e.right.type.kind === "f64" &&
+          (isUInt64ToF64(host, e.left) || isUInt64ToF64(host, e.right))
+        ) {
+          const left =
+            emitUInt64ToUint32(host, e.left) ??
+            (() => {
+              const lv = host.emitExpr(e.left);
+              return host.emitToUint32(lv.name, e.left, lv.uint32);
+            })();
+          let right =
+            emitUInt64ToUint32(host, e.right) ??
+            (() => {
+              const rv = host.emitExpr(e.right);
+              return host.emitToUint32(rv.name, e.right, rv.uint32);
+            })();
+          if (e.op === "<<" || e.op === ">>" || e.op === ">>>") {
+            const shift = B.tmp();
+            B.line(`${shift} = and i32 ${right}, 31`);
+            right = shift;
+          }
+          const bitOp =
+            e.op === "&"
+              ? "and"
+              : e.op === "|"
+                ? "or"
+                : e.op === "^"
+                  ? "xor"
+                  : e.op === "<<"
+                    ? "shl"
+                    : e.op === ">>"
+                      ? "ashr"
+                      : "lshr";
+          const result = B.tmp();
+          const t = B.tmp();
+          B.line(`${result} = ${bitOp} i32 ${left}, ${right}`);
+          B.line(`${t} = ${e.op === ">>>" ? "uitofp" : "sitofp"} i32 ${result} to double`);
+          return { name: t, type: e.type, uint32: result };
+        }
         markWrappingOperands(host, e.left, e.right);
         // `(x / c) | 0` with a constant integer c and an integer x is the
         // truncated quotient: ToInt32 of a real quotient truncates toward
@@ -694,6 +735,14 @@ export function emitOperatorExpr(
       return { name: t, type: e.type };
     }
     case "unary": {
+      if (e.op === "~" && isUInt64ToF64(host, e.operand)) {
+        const value = emitUInt64ToUint32(host, e.operand)!;
+        const result = B.tmp();
+        const t = B.tmp();
+        B.line(`${result} = xor i32 ${value}, -1`);
+        B.line(`${t} = sitofp i32 ${result} to double`);
+        return { name: t, type: e.type, uint32: result };
+      }
       if (e.op === "~") markWrappingOperands(host, e.operand);
       const v = host.emitExpr(e.operand);
       const t = B.tmp();

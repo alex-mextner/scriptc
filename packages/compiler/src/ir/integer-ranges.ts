@@ -232,6 +232,9 @@ export interface IntegerSlotFacts {
    * always throws yields no value. Only modules with int32 array candidates
    * (ir/int32-arrays.ts) set it, so no other program's ranges change. */
   narrowedReads?: boolean;
+  /** Span-attested integer ranges from an `httsc` proof certificate
+   * (`cert.accesses[].indexRange`), keyed by index expression node. */
+  exprRanges?: ReadonlyMap<IrExpr, IntegerRange>;
 }
 
 /** A local read, or a numeric local plus or minus an integer literal
@@ -601,6 +604,16 @@ export function analyzeIntegerRangeFacts(
     return null;
   }
   function remember(e: IrExpr, range: IntegerRange | null): IntegerRange | null {
+    const attested = slots.exprRanges?.get(e);
+    if (attested !== undefined) {
+      if (range === null) {
+        range = attested;
+      } else {
+        const min = Math.max(range.min, attested.min);
+        const max = Math.min(range.max, attested.max);
+        range = min <= max ? { min, max } : attested;
+      }
+    }
     // Shared IR objects have to satisfy the proof at every occurrence.
     const previous = ranges.get(e);
     ranges.set(

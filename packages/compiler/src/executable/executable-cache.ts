@@ -331,6 +331,11 @@ export interface EarlyExecutableCacheOptions {
   /** Raw manifest identity: path and bytes. Native archives remain under the
    * stricter native cache's independent dependency validation. */
   ffiProfile: { path: string; bytes: Uint8Array } | null;
+  /** Omitted unless `--keep-exports` is set. */
+  keepExports?: true;
+  /** Omitted unless `--proofs` or `--require-proofs` is set. `hash` is
+   * `blake3(certBytes)` when a certificate is supplied, or `"none"`. */
+  proofs?: { hash: string; requireProofs: boolean };
   target: string;
   compiler: string[];
   nativeEnvironment: string;
@@ -512,6 +517,10 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     ...(options.jsInference ? ["js-inference"] : []),
     ...(options.jsIcWays !== undefined ? [`js-ic-ways:${options.jsIcWays}`] : []),
     ...(options.dynIndexFastpath ? ["dyn-index-fastpath"] : []),
+    ...(options.keepExports ? ["keep-exports"] : []),
+    ...(options.proofs !== undefined
+      ? [`proofs:${options.proofs.hash}:${options.proofs.requireProofs ? "strict" : "lax"}`]
+      : []),
     options.npmStatic === null
       ? "<npm-static-off>"
       : options.npmStatic === "auto"
@@ -571,6 +580,10 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
   if (options.jsInference) hash.update("js-inference\0");
   if (options.jsIcWays !== undefined) hash.update(`js-ic-ways:${options.jsIcWays}\0`);
   if (options.dynIndexFastpath) hash.update("dyn-index-fastpath\0");
+  if (options.keepExports) hash.update("keep-exports\0");
+  if (options.proofs !== undefined) {
+    hash.update(`proofs:${options.proofs.hash}:${options.proofs.requireProofs ? "strict" : "lax"}\0`);
+  }
   hash
     .update(
       options.npmStatic === null

@@ -704,6 +704,8 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(ffiProfilePath !== undefined ? { ffiProfilePath } : {}),
       ...(printNativeLinkInfo ? { nativeLinkInfo: true } : {}),
       ...(values["keep-exports"] ? { keepExports: true } : {}),
+      ...(values.proofs !== undefined ? { proofsPath: resolve(values.proofs) } : {}),
+      ...(values["require-proofs"] || values.proofs !== undefined ? { requireProofs: true } : {}),
       ...(tier !== undefined ? { tier } : {}),
       ...(values["emit-lowered"] === undefined
         ? {}

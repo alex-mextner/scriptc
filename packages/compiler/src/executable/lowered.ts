@@ -39,6 +39,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { CompileFailure, CompileRequestOptions } from "../compile-types.js";
+import { blake3Hex } from "../contracts/proof-cert.js";
 import { iceDiag, nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import { frontendEnvironment } from "../frontend/environment.js";
 import {
@@ -204,6 +205,20 @@ function ffiDigest(options: CompileRequestOptions): string | null {
   }
 }
 
+function proofsDigest(options: CompileRequestOptions): string | null {
+  if (options.proofsPath !== undefined) {
+    try {
+      return blake3Hex(readFileSync(resolve(options.proofsPath)));
+    } catch {
+      return "unreadable";
+    }
+  }
+  if (options.proofsCert !== undefined) {
+    return blake3Hex(JSON.stringify(options.proofsCert));
+  }
+  return null;
+}
+
 /** What this build would record: the manifest's dependencies. */
 function buildManifest(
   entryPath: string,
@@ -216,13 +231,18 @@ function buildManifest(
 > {
   const environment: [string, string][] = [];
   for (const [name, value] of frontendEnvironment()) environment.push([name, value ?? ""]);
+  const serializedOptions = JSON.parse(
+    JSON.stringify(loweringOptions(options)),
+  ) as Record<string, unknown>;
+  const pDigest = proofsDigest(options);
+  if (pDigest !== null) serializedOptions["proofsBlake3"] = pDigest;
   return {
     compiler: build.compiler(),
     entry: resolve(entryPath),
     platform: buildPlatform,
     ffi: ffiDigest(options),
     // Through JSON, as a file's manifest is read: without absent options.
-    options: JSON.parse(JSON.stringify(loweringOptions(options))) as Record<string, unknown>,
+    options: serializedOptions,
     environment,
     outputs: build.outputs.map((path) => resolve(path)),
   };

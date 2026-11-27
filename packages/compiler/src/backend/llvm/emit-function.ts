@@ -7,7 +7,8 @@ import {
   boxSlotCount,
   mentionsSuspension,
 } from "./emitter.js";
-import { type IrFunction, type IrModule, type IrType, isRefCounted, typeKey } from "../../ir/ir.js";
+import { type IrExpr, type IrFunction, type IrModule, type IrStmt, type IrType, isRefCounted, typeKey } from "../../ir/ir.js";
+import { byteNumberAccess } from "../../ir/byte-numbers.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
 import { jsImmediates } from "./jsval.js";
@@ -338,7 +339,21 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         })
       : new Map();
   const slotFacts = emitter.int32Slots.facts(fn.name);
-  const rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
+  const certFn = emitter.proofCertIndex?.functionFor(fn) ?? null;
+  const attested =
+    certFn !== null && emitter.proofCertIndex !== null
+      ? emitter.proofCertIndex.attestedAccesses(numericFn, certFn)
+      : null;
+  emitter.attestedNonZeroDivisors =
+    certFn !== null && emitter.proofCertIndex !== null
+      ? emitter.proofCertIndex.attestedNonZeroDivisors(numericFn, certFn)
+      : new Set();
+  const rangeFacts = analyzeIntegerRangeFacts(
+    numericFn,
+    attested !== null && attested.indexRanges.size > 0
+      ? { ...slotFacts, exprRanges: attested.indexRanges }
+      : slotFacts,
+  );
   emitter.integerRanges = rangeFacts.ranges;
   emitter.integerLoopRanges = rangeFacts.loopRanges;
   beginLoopEntryVersions(emitter, numericFn, slotFacts, rangeFacts);
@@ -371,11 +386,26 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     });
   }
   emitter.currentCheckFreeMutatesBytesFields = mutatesBytesFields;
-  emitter.bytesBounds = emitter.currentCheckFree
-    ? findAllBytesAccesses(numericFn)
-    : emitter.mod.bytesHeadersMutable === true
-      ? new Set()
-      : findBytesBounds(numericFn, emitter.integerRanges);
+  if (emitter.requireProofs) {
+    // Under `--require-proofs` / `--proofs`, NEVER apply blanket bounds elision
+    // (`findAllBytesAccesses`): only elide bounds checks for accesses locally
+    // proven in-bounds OR span-attested by `httsc`.
+    const localBounds =
+      emitter.mod.bytesHeadersMutable === true
+        ? new Set<IrExpr | IrStmt>()
+        : findBytesBounds(numericFn, emitter.integerRanges);
+    if (attested !== null && attested.nodes.size > 0) {
+      emitter.bytesBounds = new Set([...localBounds, ...attested.nodes]);
+    } else {
+      emitter.bytesBounds = localBounds;
+    }
+  } else {
+    emitter.bytesBounds = emitter.currentCheckFree
+      ? findAllBytesAccesses(numericFn)
+      : emitter.mod.bytesHeadersMutable === true
+        ? new Set()
+        : findBytesBounds(numericFn, emitter.integerRanges);
+  }
   emitter.bytesOwned = new Set();
   // Debug builds keep every number local a double for the debugger's
   // variable view. Lazily boxed captured parameters keep their double,
@@ -770,10 +800,100 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   if (emitter.stackChecks?.has(fn.name)) emitter.emitStackCheck();
   if (emitter.workerEntryPolls?.has(fn.name)) emitter.emitPendingCheck(undefined, true);
   const prevBytesHeaders = emitter.bytesHeaders;
-  if (emitter.currentCheckFree) {
+  const prevBytesAliasScopes = emitter.bytesAliasScopes;
+  if (emitter.currentCheckFree || emitter.debug === null) {
     emitter.bytesHeaders = emitFunctionBytesHeaders(emitter, fn) ?? prevBytesHeaders;
   }
+  if (
+    emitter.debug === null &&
+    certFn?.disjointPairs !== undefined &&
+    certFn.disjointPairs.length > 0
+  ) {
+    const rebound = new Set<string>();
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (e.kind === "assignExpr" || e.kind === "incDec") rebound.add(e.localId);
+        return true;
+      },
+      stmt: (s) => {
+        if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl")
+          rebound.add(s.localId);
+        else if (s.kind === "tryCatch" && s.catchLocalId !== null) rebound.add(s.catchLocalId);
+        return true;
+      },
+    });
+    const disjointWith = new Map<number, Set<number>>();
+    const paramIndexByLocal = new Map<string, number>();
+    for (const [a, b] of certFn.disjointPairs) {
+      if (a < 0 || b < 0 || a >= fn.params.length || b >= fn.params.length || a === b) continue;
+      const pa = fn.params[a]!;
+      const pb = fn.params[b]!;
+      if (pa.type.kind !== "bytes" || pb.type.kind !== "bytes") continue;
+      if (rebound.has(pa.localId) || rebound.has(pb.localId)) continue;
+      paramIndexByLocal.set(pa.localId, a);
+      paramIndexByLocal.set(pb.localId, b);
+      let sa = disjointWith.get(a);
+      if (!sa) disjointWith.set(a, (sa = new Set()));
+      sa.add(b);
+      let sb = disjointWith.get(b);
+      if (!sb) disjointWith.set(b, (sb = new Set()));
+      sb.add(a);
+    }
+    if (disjointWith.size > 0) {
+      const version = emitter.aliasScopedVersions++;
+      const cleanName = emitter.currentFunctionName.replace(/[^A-Za-z0-9_.$%]/g, "_");
+      const domain = '!{!"scriptc typed-array views"}';
+      const scope = (idx: number): string => `!{!"${cleanName}.cert.${version}.${idx}", ${domain}}`;
+      const perParamAttachment = new Map<number, string>();
+      const declaredScopes: string[] = [];
+      for (const idx of [...disjointWith.keys()].sort((x, y) => x - y)) {
+        declaredScopes.push(scope(idx));
+        const others = [...disjointWith.get(idx)!].sort((x, y) => x - y).map(scope);
+        perParamAttachment.set(
+          idx,
+          `, !alias.scope !{${scope(idx)}}, !noalias !{${others.join(", ")}}`,
+        );
+      }
+      const attachments = new Map<IrExpr | IrStmt, string>();
+      const attachIfParam = (node: IrExpr | IrStmt, recv: IrExpr | undefined): void => {
+        if (recv?.kind !== "varRef") return;
+        const pIdx = paramIndexByLocal.get(recv.localId);
+        if (pIdx === undefined) return;
+        attachments.set(node, perParamAttachment.get(pIdx)!);
+      };
+      everyStmtList(fn.body, {
+        expr: (e) => {
+          if (e.kind === "bytesIntrinsic" && (e.method === "get" || byteNumberAccess(e) !== null)) {
+            attachIfParam(e, e.receiver);
+          } else if (e.kind === "call" && e.callee.startsWith("%bytes.idxOr.")) {
+            attachIfParam(e, e.args[0]);
+          } else if (
+            e.kind === "libCall" &&
+            (e.fn === "bigint.dataViewGet" ||
+              e.fn === "bigint.bufferRead" ||
+              e.fn === "bigint.dataViewSet" ||
+              e.fn === "bigint.bufferWrite")
+          ) {
+            attachIfParam(e, e.args[0]);
+          }
+          return true;
+        },
+        stmt: (s) => {
+          if (s.kind === "bytesSet") attachIfParam(s, s.arr);
+          return true;
+        },
+      });
+      if (attachments.size > 0) {
+        emitter.declare("declare void @llvm.experimental.noalias.scope.decl(metadata)");
+        for (const s of declaredScopes) {
+          B.line(`call void @llvm.experimental.noalias.scope.decl(metadata !{${s}})`);
+        }
+        emitter.bytesAliasScopes = new Map([...prevBytesAliasScopes, ...attachments]);
+      }
+    }
+  }
   emitter.emitStmts(fn.body, true);
+  emitter.bytesAliasScopes = prevBytesAliasScopes;
   emitter.bytesHeaders = prevBytesHeaders;
   emitter.frameActive = false;
   emitter.framePositions = null;

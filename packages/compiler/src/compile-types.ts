@@ -10,6 +10,7 @@ import type { WidthCopyFact } from "./frontend/lowering/width-copies.js";
 import type { TierMode } from "./frontend/tier-analysis.js";
 import type { NodeIslandOptions } from "./node-islands/policy.js";
 import type { Defines } from "./frontend/defines.js";
+import type { HttscProofCert } from "./contracts/proof-cert.js";
 
 export type CompileOutputKind = "ir" | "llvm" | "asm" | "obj" | "exe";
 
@@ -142,6 +143,17 @@ export interface CompileBaseOptions {
    * and emit them as global `T` symbols with native scalar ABI in
    * `--emit=obj`/`--emit=asm`/`--emit=llvm` (for copy-and-patch stencils). */
   keepExports?: boolean;
+  /** `--proofs <path>`: path to an `httsc-proof-cert/v1` JSON proof certificate.
+   * Implies `requireProofs: true` unless `allowUnverifiedCheckFree: true`. */
+  proofsPath?: string;
+  /** Pre-parsed `httsc-proof-cert/v1` proof certificate (programmatic API). */
+  proofsCert?: HttscProofCert;
+  /** `--require-proofs`: refuse any `@checkfree` / `CheckFree<T>` function
+   * lacking a BLAKE3-matched `httsc` proof certificate entry with SC7005. */
+  requireProofs?: boolean;
+  /** Explicit opt-out allowing unverified `@checkfree` annotations without a
+   * proof certificate. */
+  allowUnverifiedCheckFree?: boolean;
 }
 
 /** Executable compile options. This remains the compatibility type for the

@@ -2676,6 +2676,10 @@ function emitVersionedLoop(
     version.sharedCopy && unitsFast === undefined
       ? B.newLabel("bytes.version.fast.shared")
       : undefined;
+  const originalHeaders = emitter.bytesHeaders;
+  if (originalHeaders === null && emitter.debug === null) {
+    emitter.bytesHeaders = emitLoopBytesHeaders(emitter, s, emitter.currentParameters);
+  }
   const guard = emitBytesLoopVersionGuard(emitter, version, fast, slow, unitsFast, sharedFast);
   const units = guard?.units ?? null;
   const originalBounds = emitter.bytesBounds,
@@ -2750,6 +2754,7 @@ function emitVersionedLoop(
     emitter.stringUnitReads = originalUnitReads;
     emitter.stringLengthReads = originalLengthReads;
     emitter.bytesAliasScopes = originalScopes;
+    emitter.bytesHeaders = originalHeaders;
     LOOPS.of(emitter).provenCountedGuards.delete(s);
     LOOPS.of(emitter).bytesLoopVersioning.delete(s);
   }

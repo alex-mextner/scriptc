@@ -306,7 +306,10 @@ function readRange(dir: string, range: number): { result: ChunkResult; texts: st
 function functionAttributes(emitter: LlEmitter, hasNoInlineRecordClone: boolean): string[] {
   const cpu = targetCpuAttribute(emitter.targetCpu);
   const asan = emitter.sanitizeAttributes ? " sanitize_address" : "";
-  const common = `${asan}${emitter.wasi ? "" : " uwtable"}`;
+  const noBuiltins = emitter.keepExports
+    ? ' "no-builtin-memset" "no-builtin-bzero" "no-builtin-memcpy" "no-builtin-memmove"'
+    : "";
+  const common = `${asan}${emitter.wasi ? "" : " uwtable"}${noBuiltins}`;
   const base = `${common}${cpu}` || ` "scriptc-function"`;
   return [
     `attributes #0 = {${base} }`,

@@ -235,6 +235,28 @@ import {
   type EarlyExecutableNativeFeatures,
 } from "./executable/executable-cache.js";
 import { compilerImplementationIdentity } from "./library/compiler-self-identity.js";
+import {
+  loadProofCertFile,
+  loadProofCertObject,
+  type LoadedProofCert,
+} from "./contracts/proof-cert.js";
+export {
+  blake3Hex,
+  loadProofCertFile,
+  loadProofCertObject,
+  parseProofCert,
+  PROOF_CERT_SCHEMA,
+  ProofCertIndex,
+  type HttscProofAccess,
+  type HttscProofCert,
+  type HttscProofFunction,
+  type HttscProofModule,
+  type HttscProofNonZeroDivisor,
+  type HttscProofParam,
+  type HttscProofSpan,
+  type LoadedProofCert,
+  type ParseProofCertResult,
+} from "./contracts/proof-cert.js";
 
 export const VERSION = "0.0.1";
 
@@ -1300,6 +1322,28 @@ async function prepareExecutableInput(
   );
   if (!prepared.ok) return prepared;
   const { mod, sourceTexts } = prepared;
+  let activeProofCert: LoadedProofCert | undefined = prepared.proofCert;
+  if (activeProofCert === undefined && (opts.proofsCert !== undefined || opts.proofsPath !== undefined)) {
+    const loadedProofs =
+      opts.proofsCert !== undefined
+        ? loadProofCertObject(opts.proofsCert, opts.proofsPath)
+        : loadProofCertFile(opts.proofsPath!);
+    if (!loadedProofs.ok) {
+      return {
+        ok: false,
+        diagnostics: [
+          {
+            code: "SC7005",
+            loc: { file: entryPath, start: 0, end: 0 },
+            message: `invalid httsc proof certificate: ${loadedProofs.error}`,
+            hint: "regenerate the proof certificate with httsc and pass a valid httsc-proof-cert/v1 JSON file",
+          },
+        ],
+        sourceTexts,
+      };
+    }
+    activeProofCert = loadedProofs.loaded;
+  }
   // The island steps (executable/islands.ts): the libnode record, the
   // deferral probe and the module tree.
   const islands = finishNodeIslands(mod, entryPath, {
@@ -1357,6 +1401,10 @@ async function prepareExecutableInput(
         wasi: buildPlatform === "wasi",
         runtimeAbiMarker: outputKind === "obj" && opts.keepExports !== true,
         ...(opts.keepExports === true ? { keepExports: true, omitMain: true } : {}),
+        ...(activeProofCert !== undefined ? { proofCert: activeProofCert } : {}),
+        ...(opts.requireProofs === true || activeProofCert !== undefined
+          ? { requireProofs: true }
+          : {}),
         // Textual output shows the code an executable gets; objects keep
         // the pending flag, since their link may not add an unwinder.
         unwindAbi: buildPlatform === "linux" && outputKind !== "obj",
@@ -1453,6 +1501,10 @@ async function prepareExecutableInput(
       pointerBits: buildPlatform === "wasi" ? 32 : 64,
       wasi: buildPlatform === "wasi",
       runtimeAbiMarker: useRuntimePack,
+      ...(activeProofCert !== undefined ? { proofCert: activeProofCert } : {}),
+      ...(opts.requireProofs === true || activeProofCert !== undefined
+        ? { requireProofs: true }
+        : {}),
       unwindAbi: buildPlatform === "linux",
       startupSection: buildPlatform === "linux",
       objectAudit: opts.sanitize === true,
@@ -2057,6 +2109,41 @@ async function compileTracked(
     ffi = loaded.profile;
     ffiProfileBytes = loaded.profileBytes;
   }
+  let proofsCacheKey: { hash: string; requireProofs: boolean } | undefined;
+  if (
+    opts.proofsPath !== undefined ||
+    opts.proofsCert !== undefined ||
+    opts.requireProofs === true
+  ) {
+    const requireProofs =
+      opts.allowUnverifiedCheckFree !== true &&
+      (opts.requireProofs === true ||
+        opts.proofsPath !== undefined ||
+        opts.proofsCert !== undefined);
+    if (opts.proofsCert !== undefined || opts.proofsPath !== undefined) {
+      const loadedProofs =
+        opts.proofsCert !== undefined
+          ? loadProofCertObject(opts.proofsCert, opts.proofsPath)
+          : loadProofCertFile(opts.proofsPath!);
+      if (!loadedProofs.ok) {
+        return {
+          ok: false,
+          diagnostics: [
+            {
+              code: "SC7005",
+              loc: { file: entryPath, start: 0, end: 0 },
+              message: `invalid httsc proof certificate: ${loadedProofs.error}`,
+              hint: "regenerate the proof certificate with httsc and pass a valid httsc-proof-cert/v1 JSON file",
+            },
+          ],
+          sourceTexts: new Map(),
+        };
+      }
+      proofsCacheKey = { hash: loadedProofs.loaded.certHash, requireProofs };
+    } else {
+      proofsCacheKey = { hash: "none", requireProofs };
+    }
+  }
   let buildPlatform: string;
   if (outputKind === "exe") {
     // Target semantics are needed before choosing the helper/runtime-pack
@@ -2228,6 +2315,8 @@ async function compileTracked(
         : {}),
       ...(jsIcWays === null ? {} : { jsIcWays }),
       ...(dynIndexFastpath() ? { dynIndexFastpath: true as const } : {}),
+      ...(opts.keepExports === true ? { keepExports: true as const } : {}),
+      ...(proofsCacheKey !== undefined ? { proofs: proofsCacheKey } : {}),
       ffiProfile:
         opts.ffiProfilePath === undefined || ffiProfileBytes === null
           ? null

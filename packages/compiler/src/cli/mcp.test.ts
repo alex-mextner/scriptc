@@ -95,6 +95,7 @@ const SAMPLES: Record<string, Json> = {
   from_lowered: join(scratch, "main.lowered"),
   from_lowered_accept: ["compiler"],
   ffi: join(scratch, "ffi.json"),
+  proofs: join(scratch, "proofs.json"),
   npm_static: ["auto"],
   define: ['process.env.NODE_ENV="production"'],
   external_types: [`host-module=${declaration}`],

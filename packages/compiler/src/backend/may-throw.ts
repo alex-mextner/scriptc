@@ -7,6 +7,9 @@ import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
 import { computePublishedTypes, writesPublished } from "./publication.js";
+import { analyzeIntegerRanges, INT32_RANGE, type IntegerRange, type IntegerRanges } from "../ir/integer-ranges.js";
+import { Int32Slots } from "../ir/int32-slots.js";
+import type { ProofCertIndex } from "../contracts/proof-cert.js";
 
 /** Why a function may throw (computeMayThrow's `explain` option): its own
  * throwing operation, or the first call edge to a function that may throw. */
@@ -47,6 +50,9 @@ export function computeMayThrow(
     published?: ReturnType<typeof computePublishedTypes>;
     /** The module's node index, read instead of walking the bodies. */
     nodes?: IrNodeIndex;
+    /** Optional BLAKE3-verified `httsc` proof certificate index (supplies attested
+     * non-zero divisors and attested index ranges). */
+    proofCert?: ProofCertIndex;
   } = {},
 ): {
   fns: Set<string>;
@@ -187,13 +193,86 @@ export function computeMayThrow(
   // Termination requests unwind through every handler of a worker program.
   const handlersCatchAll = mod.workers !== true;
   const checkFreeSet = new Set(mod.contracts?.checkFree ?? []);
+  const int32ParamsSet = new Set(mod.contracts?.int32Params ?? []);
+  const int32LocalsSet = new Set(mod.contracts?.int32Locals ?? []);
+  const int32ReturnsSet = new Set(mod.contracts?.int32Returns ?? []);
+  const int32FieldsSet = new Set(mod.contracts?.int32Fields ?? []);
+  const int32Slots = int32FieldsSet.size > 0 ? new Int32Slots(classes) : null;
   const isCheckFree = (name: string): boolean => {
     if (checkFreeSet.has(name)) return true;
     const stripped = name.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
     return stripped !== name && checkFreeSet.has(stripped);
   };
+  const nonZeroBigIntLiteral = (e: IrExpr | undefined): boolean => {
+    if (!e) return false;
+    if (e.kind === "libCall" && e.fn === "bigint.neg" && e.args.length === 1) {
+      return nonZeroBigIntLiteral(e.args[0]);
+    }
+    if (e.kind !== "libCall" || e.fn !== "bigint.parse" || e.args[0]?.kind !== "strLit") {
+      return false;
+    }
+    try {
+      return BigInt(e.args[0].value) !== 0n;
+    } catch {
+      return false;
+    }
+  };
   for (const fn of mod.functions) {
     const fnCheckFree = !mod.workers && isCheckFree(fn.name);
+    const certFn = options.proofCert?.functionFor(fn) ?? null;
+    const attestedDivs =
+      certFn !== null && options.proofCert !== undefined
+        ? options.proofCert.attestedNonZeroDivisors(fn, certFn)
+        : null;
+    let fnRanges: IntegerRanges | null = null;
+    const getFnRanges = (): IntegerRanges => {
+      if (fnRanges !== null) return fnRanges;
+      const params = new Map<string, IntegerRange>();
+      for (const p of fn.params) {
+        if (int32ParamsSet.has(`${fn.name}\0${p.localId}`)) params.set(p.localId, INT32_RANGE);
+      }
+      fnRanges = analyzeIntegerRanges(fn, {
+        ...(params.size > 0 ? { params } : {}),
+        ...(int32LocalsSet.size > 0
+          ? {
+              locals: (id: string) =>
+                int32LocalsSet.has(`${fn.name}\0${id}`) || int32LocalsSet.has(`\0${id}`)
+                  ? INT32_RANGE
+                  : null,
+            }
+          : {}),
+        ...(int32ReturnsSet.size > 0
+          ? { call: (callee: string) => (int32ReturnsSet.has(callee) ? INT32_RANGE : null) }
+          : {}),
+        ...(int32Slots !== null
+          ? {
+              field: (className: string, field: string) => {
+                const family = int32Slots.family(className, field);
+                return family !== null && int32FieldsSet.has(family) ? INT32_RANGE : null;
+              },
+            }
+          : {}),
+      });
+      return fnRanges;
+    };
+    const isProvenIntForBigInt = (arg: IrExpr): boolean => {
+      if (arg.kind === "varRef") {
+        if (
+          int32ParamsSet.has(`${fn.name}\0${arg.localId}`) ||
+          int32LocalsSet.has(`${fn.name}\0${arg.localId}`) ||
+          int32LocalsSet.has(`\0${arg.localId}`)
+        ) {
+          return true;
+        }
+      } else if (arg.kind === "call" && int32ReturnsSet.has(arg.callee)) {
+        return true;
+      } else if (arg.kind === "fieldGet" && int32Slots !== null) {
+        const family = int32Slots.family(arg.className, arg.field);
+        if (family !== null && int32FieldsSet.has(family)) return true;
+      }
+      const r = getFnRanges().get(arg);
+      return r !== null && r !== undefined;
+    };
     const f: Facts = { throws: false, callees: [], callsValue: false };
     // Inside a region whose exceptions a handler of this function takes:
     // nothing seeds and no call edge can carry an exception out.
@@ -389,7 +468,38 @@ export function computeMayThrow(
                 rec.args[0].receiver.type.kind === "bytes" &&
                 rec.args[0].receiver.type.elem !== "f16" &&
                 rec.args[0].receiver.type.elem !== "f32" &&
-                rec.args[0].receiver.type.elem !== "f64"))
+                rec.args[0].receiver.type.elem !== "f64") ||
+              isProvenIntForBigInt(rec.args[0]))
+          )
+            break;
+          // BigInt/UInt64 division is arbitrary-precision (boxed) or unsigned
+          // `udiv`/`urem` (UInt64) — never signed `sdiv` (so INT_MIN / -1 does
+          // not apply). A statically non-zero divisor (or cert attestation)
+          // therefore discharges the RangeError throw completely.
+          if (
+            (rec.fn === "bigint.div" || rec.fn === "bigint.mod") &&
+            rec.args.length === 2 &&
+            (nonZeroBigIntLiteral(rec.args[1]) || attestedDivs?.has(rec) === true)
+          )
+            break;
+          // UInt64 shifts (`lshr`/`shl i64`) never throw; arbitrary-precision
+          // right shift by a non-negative literal never grows magnitude and
+          // never throws RangeError either.
+          if (
+            rec.fn === "bigint.shr" &&
+            rec.args.length === 2 &&
+            rec.args[1] !== undefined &&
+            (() => {
+              const s = rec.args[1];
+              if (s.kind !== "libCall" || s.fn !== "bigint.parse" || s.args[0]?.kind !== "strLit")
+                return false;
+              try {
+                const v = BigInt(s.args[0].value);
+                return v >= 0n && v < 64n;
+              } catch {
+                return false;
+              }
+            })()
           )
             break;
           if (
