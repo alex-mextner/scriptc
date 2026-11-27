@@ -1630,7 +1630,7 @@ function guardedVirtualTargets(
   return symbols;
 }
 
-/** A constructor call's arguments after the receiver, i32 where the
+/** A constructor call's arguments after the receiver, i32/i64 where the
  * constructor's i32 entry takes them. */
 function ctorArguments(
   host: LlvmEmitterContext,
@@ -1643,7 +1643,9 @@ function ctorArguments(
   return args.map((a, i) =>
     abi?.params[i + 1]
       ? `i32 ${host.int32Argument(a, exprs[i]!)}`
-      : `${host.llType(ctor.params[i + 1]!.type)} ${a.name}`,
+      : abi?.uint64Params?.[i + 1]
+        ? `i64 ${a.name}`
+        : `${host.llType(ctor.params[i + 1]!.type)} ${a.name}`,
   );
 }
 
@@ -1671,15 +1673,21 @@ export function emitBorrowedResultCall(host: LlvmEmitterContext, e: ExprOf<"call
   const callee = host.fnByName.get(e.callee);
   if (!callee || !host.borrowedReturns.has(e.callee))
     throw new InternalCompilerError(`llvm emitter bug: borrowed result of ${e.callee}`);
-  const args = e.args.map((arg) =>
-    isRefCounted(arg.type) ? host.emitReadReceiver(arg) : host.emitExpr(arg),
-  );
   const abi = host.int32Abis.get(e.callee);
+  const args = e.args.map((arg, i) =>
+    abi?.uint64Params?.[i]
+      ? { name: emitUInt64(host, arg), type: arg.type }
+      : isRefCounted(arg.type)
+        ? host.emitReadReceiver(arg)
+        : host.emitExpr(arg),
+  );
   const argList = args
     .map((a, i) =>
       abi?.params[i]
         ? `i32 ${host.int32Argument(a, e.args[i]!)}`
-        : `${host.llType(callee.params[i]!.type)} ${a.name}`,
+        : abi?.uint64Params?.[i]
+          ? `i64 ${a.name}`
+          : `${host.llType(callee.params[i]!.type)} ${a.name}`,
     )
     .join(", ");
   const t = host.B.tmp();
@@ -1702,6 +1710,7 @@ export function emitConstruction(
 ): void {
   const B = host.B;
   const ctorName = `%${e.className}.constructor`;
+  const abi = host.int32Abis.get(ctorName);
   const borrowed = host.callLifetimes.borrowed.get(ctorName);
   if (borrowed) {
     // The borrowed constructor body, like a direct call: this frame
@@ -1718,6 +1727,9 @@ export function emitConstruction(
     );
     host.frames.push([]);
     const args = e.args.map((a, i) => {
+      if (abi?.uint64Params?.[i + 1]) {
+        return { name: emitUInt64(host, a), type: a.type };
+      }
       if (borrowed.has(i + 1)) {
         if (projected?.has(i + 1) && canStackUnion(a, host.boxedUnionsById))
           return emitStackUnion(host, a).value;
@@ -1731,7 +1743,7 @@ export function emitConstruction(
       return host.emitExpr(a);
     });
     args.forEach((a, i) => {
-      if (!borrowed.has(i + 1)) host.toFrame(a);
+      if (!borrowed.has(i + 1) && !abi?.uint64Params?.[i + 1]) host.toFrame(a);
     });
     const self = borrowed.has(0)
       ? o
@@ -1744,20 +1756,22 @@ export function emitConstruction(
       ", ",
     );
     B.line(
-      `call void @${mangleBorrowedFunction(ctorName)}${host.int32Abis.has(ctorName) ? INT32_ABI_SUFFIX : ""}(${argList})`,
+      `call void @${mangleBorrowedFunction(ctorName)}${abi ? INT32_ABI_SUFFIX : ""}(${argList})`,
     );
     if (host.mayThrow.has(ctorName)) host.emitPendingCheck();
     host.releaseTemps(host.frames.pop()!);
     return;
   }
-  const args = e.args.map((a) => host.emitExpr(a));
-  for (const a of args) host.toFrame(a);
+  const args = e.args.map((a, i) =>
+    abi?.uint64Params?.[i + 1] ? { name: emitUInt64(host, a), type: a.type } : host.emitExpr(a),
+  );
+  args.forEach((a, i) => {
+    if (!abi?.uint64Params?.[i + 1]) host.toFrame(a);
+  });
   const r = B.tmp();
   B.line(`${r} = call ptr @${mangleClassRetain(e.className)}(ptr ${o})`);
   const argList = [`ptr ${r}`, ...ctorArguments(host, ctorName, ctor, args, e.args)].join(", ");
-  B.line(
-    `call void @${mangleFunction(ctorName)}${host.int32Abis.has(ctorName) ? INT32_ABI_SUFFIX : ""}(${argList})`,
-  );
+  B.line(`call void @${mangleFunction(ctorName)}${abi ? INT32_ABI_SUFFIX : ""}(${argList})`);
   if (host.mayThrow.has(`%${e.className}.constructor`)) host.emitPendingCheck();
 }
 
