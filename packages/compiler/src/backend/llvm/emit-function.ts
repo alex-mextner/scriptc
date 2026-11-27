@@ -37,7 +37,9 @@ import { findLocalStackObjects, findReassignedStackObjects } from "./stack-objec
 import { findLocalUnionStorage } from "./local-union-storage.js";
 import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.js";
 import { beginLoopEntryVersions } from "./loop-entry-versions.js";
-import { findBytesBounds } from "./bytes-bounds.js";
+import { findAllBytesAccesses, findBytesBounds } from "./bytes-bounds.js";
+import { emitFunctionBytesHeaders } from "./bytes-headers.js";
+import { everyStmtList } from "../../ir/traverse.js";
 import { findInt32Locals } from "./int32-locals.js";
 import { findUInt64Locals, unboxUInt64 } from "./uint64-values.js";
 import { findIntegerViews } from "./integer-views.js";
@@ -342,8 +344,36 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   beginLoopEntryVersions(emitter, numericFn, slotFacts, rangeFacts);
   emitter.int32Elements = slotFacts.elements ?? null;
   emitter.integerOrNaNLocals = findIntegerOrNaNLocals(emitter, numericFn);
-  emitter.bytesBounds =
-    emitter.mod.bytesHeadersMutable === true
+  const checkFreeBase = (name: string): boolean => {
+    if (emitter.checkFreeFunctions.has(name)) return true;
+    const stripped = name.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
+    return stripped !== name && emitter.checkFreeFunctions.has(stripped);
+  };
+  emitter.currentCheckFree =
+    emitter.debug === null &&
+    !fn.async &&
+    !fn.generator &&
+    checkFreeBase(fn.name);
+  let mutatesBytesFields = false;
+  if (emitter.currentCheckFree) {
+    everyStmtList(fn.body, {
+      expr: () => true,
+      stmt: (s) => {
+        if (
+          (s.kind === "fieldSet" || s.kind === "recordSet") &&
+          s.value.type.kind === "bytes"
+        ) {
+          mutatesBytesFields = true;
+          return false;
+        }
+        return true;
+      },
+    });
+  }
+  emitter.currentCheckFreeMutatesBytesFields = mutatesBytesFields;
+  emitter.bytesBounds = emitter.currentCheckFree
+    ? findAllBytesAccesses(numericFn)
+    : emitter.mod.bytesHeadersMutable === true
       ? new Set()
       : findBytesBounds(numericFn, emitter.integerRanges);
   emitter.bytesOwned = new Set();
@@ -739,7 +769,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   }
   if (emitter.stackChecks?.has(fn.name)) emitter.emitStackCheck();
   if (emitter.workerEntryPolls?.has(fn.name)) emitter.emitPendingCheck(undefined, true);
+  const prevBytesHeaders = emitter.bytesHeaders;
+  if (emitter.currentCheckFree) {
+    emitter.bytesHeaders = emitFunctionBytesHeaders(emitter, fn) ?? prevBytesHeaders;
+  }
   emitter.emitStmts(fn.body, true);
+  emitter.bytesHeaders = prevBytesHeaders;
   emitter.frameActive = false;
   emitter.framePositions = null;
   // Implicit exit of a void function: release the function scope unless

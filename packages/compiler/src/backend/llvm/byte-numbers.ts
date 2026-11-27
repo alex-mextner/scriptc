@@ -61,7 +61,7 @@ export function emitByteNumber(
   const valueRange = spec.write && !spec.dataView && !spec.floating ? byteNumberRange(spec) : null;
   const knownValue = valueRange ? host.integerRanges.get(e.args[spec.valueArg]!) : null;
   const checked = !(
-    integer &&
+    (integer || host.currentCheckFree) &&
     host.bytesBounds.has(e) &&
     (!valueRange ||
       (knownValue && knownValue.min >= valueRange.min && knownValue.max <= valueRange.max))
@@ -69,8 +69,15 @@ export function emitByteNumber(
   let index: string,
     fits: string,
     room = "true";
-  if (integer && host.bytesBounds.has(e)) {
-    const wide = widenInteger(host, integer);
+  if ((integer || host.currentCheckFree) && host.bytesBounds.has(e)) {
+    const wide = integer
+      ? widenInteger(host, integer)
+      : (offset.nanInteger ??
+        (() => {
+          const t = B.tmp();
+          B.line(`${t} = fptosi double ${offset.name} to i64`);
+          return t;
+        })());
     index = size === "i64" ? wide : B.tmp();
     if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
     fits = "true";

@@ -152,6 +152,22 @@ export declare function parallelInto<A extends NumberArray>(
  * unsigned 32-bit integer `(((tagHi & 0xffff) << 16) | (tagLo & 0xffff)) >>> 0`. */
 export declare function comptimeHoleU32(tagLo: number, tagHi: number): number;
 
+/** Hardware 32-bit population count (number of set bits in `x | 0`, 0..32).
+ * Lowers to `@llvm.ctpop.i32` (ARM64 `cnt`) in scriptc builds. */
+export declare function popcnt32(x: number): number;
+
+/** Hardware 32-bit count trailing zeros of `x | 0` (0..32, returns 32 for 0).
+ * Lowers to `@llvm.cttz.i32(x, false)` (ARM64 `rbit`+`clz`) in scriptc builds. */
+export declare function ctz32(x: number): number;
+
+/** Hardware 64-bit population count (number of set bits in unsigned 64-bit `x`, 0..64).
+ * Lowers to `@llvm.ctpop.i64` in scriptc builds without BigInt boxing. */
+export declare function popcnt64(x: bigint): number;
+
+/** Hardware 64-bit count trailing zeros of unsigned 64-bit `x` (0..64, returns 64 for 0n).
+ * Lowers to `@llvm.cttz.i64(x, false)` (ARM64 `rbit`+`clz`) in scriptc builds without BigInt boxing. */
+export declare function ctz64(x: bigint): number;
+
 /** Computes one value per chunk of the indices `0 .. count` and folds the
  * values from left to right in chunk order:
  * `combine(... combine(combine(initial, part(c0)), part(c1)) ..., part(cn))`.

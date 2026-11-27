@@ -186,7 +186,14 @@ export function computeMayThrow(
   }
   // Termination requests unwind through every handler of a worker program.
   const handlersCatchAll = mod.workers !== true;
+  const checkFreeSet = new Set(mod.contracts?.checkFree ?? []);
+  const isCheckFree = (name: string): boolean => {
+    if (checkFreeSet.has(name)) return true;
+    const stripped = name.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
+    return stripped !== name && checkFreeSet.has(stripped);
+  };
   for (const fn of mod.functions) {
+    const fnCheckFree = !mod.workers && isCheckFree(fn.name);
     const f: Facts = { throws: false, callees: [], callsValue: false };
     // Inside a region whose exceptions a handler of this function takes:
     // nothing seeds and no call edge can carry an exception out.
@@ -354,6 +361,33 @@ export function computeMayThrow(
         case "libCall":
           // The may-throw seed hook: throwing library calls (fs.*,
           // json.parse) count exactly like a `throw` statement.
+          if (
+            rec.fn === "bigint.fromF64" &&
+            rec.args[0] !== undefined &&
+            ((rec.args[0].kind === "bin" &&
+              (rec.args[0].op === ">>>" ||
+                rec.args[0].op === "|" ||
+                rec.args[0].op === "&" ||
+                rec.args[0].op === "^" ||
+                rec.args[0].op === "<<" ||
+                rec.args[0].op === ">>")) ||
+              (fnCheckFree &&
+                rec.args[0].kind === "bytesIntrinsic" &&
+                rec.args[0].method === "get" &&
+                rec.args[0].receiver.type.kind === "bytes" &&
+                rec.args[0].receiver.type.elem !== "f16" &&
+                rec.args[0].receiver.type.elem !== "f32" &&
+                rec.args[0].receiver.type.elem !== "f64"))
+          )
+            break;
+          if (
+            fnCheckFree &&
+            (rec.fn === "bigint.dataViewGet" ||
+              rec.fn === "bigint.dataViewSet" ||
+              rec.fn === "bigint.bufferRead" ||
+              rec.fn === "bigint.bufferWrite")
+          )
+            break;
           if (MAY_THROW_LIB_FNS.has(rec.fn)) f.throws = true;
           break;
         case "ffiCall":
@@ -375,8 +409,18 @@ export function computeMayThrow(
         case "bytesIntrinsic":
           // setFrom and the numeric read/write families throw catchable
           // RangeErrors (Node's bounds discipline); the rest trap or
-          // cannot fail.
-          if (MAY_THROW_BYTES_METHODS.has(rec.method)) {
+          // cannot fail. In CheckFree functions, numeric/DataView reads
+          // and writes omit bounds checks and cannot throw.
+          if (
+            MAY_THROW_BYTES_METHODS.has(rec.method) &&
+            !(
+              fnCheckFree &&
+              rec.method !== "setFrom" &&
+              rec.method !== "setFromDyn" &&
+              rec.method !== "with" &&
+              rec.method !== "toStringVar"
+            )
+          ) {
             f.throws = true;
           }
           break;

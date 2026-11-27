@@ -23,7 +23,7 @@ export function bytesHeaderAlias(host: LlvmEmitterContext): string {
   // change under any call, so the header keeps its alias tag and loses the
   // invariance. Calls alias every category, so a reload is never hoisted
   // across the call that changed the length.
-  if (host.mod.bytesHeadersMutable === true) return tag;
+  if (host.mod.bytesHeadersMutable === true && !host.currentCheckFree) return tag;
   return `${tag}, !invariant.load !{}`;
 }
 

@@ -438,6 +438,10 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       e.args.length === 4
     )
       access(e, e.args[0]!, e.args[1]!, active, 8);
+    if (e.kind === "libCall" && e.fn === "bigint.dataViewSet" && e.args.length === 4)
+      access(e, e.args[0]!, e.args[1]!, active, 8);
+    if (e.kind === "libCall" && e.fn === "bigint.bufferWrite" && e.args.length === 5)
+      access(e, e.args[0]!, e.args[2]!, active, 8);
     return everyExprChild(
       e,
       (child) => expr(child, active),
@@ -589,4 +593,34 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
   }
   stmtList(fn.body, []);
   return new Set([...proved].filter(([, safe]) => safe).map(([node]) => node));
+}
+
+/** Collect every TypedArray / DataView / Buffer element access in `fn` so a
+ * `CheckFree` / `@checkfree` function elides per-access bounds checks. */
+export function findAllBytesAccesses(fn: IrFunction): ReadonlySet<Node> {
+  const all = new Set<Node>();
+  if (fn.async || fn.generator) return all;
+  everyStmtList(fn.body, {
+    expr: (e) => {
+      if (e.kind === "bytesIntrinsic" && (e.method === "get" || byteNumberAccess(e) !== null)) {
+        all.add(e);
+      } else if (e.kind === "call" && e.callee.startsWith("%bytes.idxOr.")) {
+        all.add(e);
+      } else if (
+        e.kind === "libCall" &&
+        (e.fn === "bigint.dataViewGet" ||
+          e.fn === "bigint.bufferRead" ||
+          e.fn === "bigint.dataViewSet" ||
+          e.fn === "bigint.bufferWrite")
+      ) {
+        all.add(e);
+      }
+      return true;
+    },
+    stmt: (s) => {
+      if (s.kind === "bytesSet") all.add(s);
+      return true;
+    },
+  });
+  return all;
 }

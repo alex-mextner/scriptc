@@ -117,6 +117,17 @@ export function emitBytesIndex(
     B.line(`${narrow} = trunc i64 ${exact} to ${host.sizeType}`);
     return narrow;
   }
+  if (inBounds && host.currentCheckFree) {
+    const wide = value.nanInteger ?? (() => {
+      const t = B.tmp();
+      B.line(`${t} = fptosi double ${index} to i64`);
+      return t;
+    })();
+    if (host.sizeType === "i64") return wide;
+    const narrow = B.tmp();
+    B.line(`${narrow} = trunc i64 ${wide} to ${host.sizeType}`);
+    return narrow;
+  }
   const len = emitBytesHeaderLength(host, receiver);
   if (exact !== null) {
     const wideIndex = exact;
@@ -348,8 +359,12 @@ function emitScopedBytesGet(
   // Any invalid index traps (the array runtime's discipline).
   if (!invalidNaN)
     return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned);
-  // Proven in-bounds with an exact integer index: no invalid branch is reachable.
-  if (inBounds && alwaysExactInteger(host, index, exactInteger(host, index, expr)) !== null) {
+  // Proven in-bounds with an exact integer index (or CheckFree): no invalid branch is reachable.
+  if (
+    inBounds &&
+    (alwaysExactInteger(host, index, exactInteger(host, index, expr)) !== null ||
+      host.currentCheckFree)
+  ) {
     const loaded = emitBytesLoad(host, elem, receiver, index, expr, true, undefined, owned);
     if (loaded.uint32 === undefined) return { ...loaded, ordered: "true" };
     const signed = elem === "i8" || elem === "i16" || elem === "i32";

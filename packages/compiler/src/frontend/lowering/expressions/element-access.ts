@@ -670,6 +670,7 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         !assertedReadObservesUndefined(lowerer, expr.parent)) ||
       lowerer.nanCodedReads?.isNumericRead(expr) === true
     ) {
+      const checkFree = lowerer.nanCodedReads?.isCheckFreeRead(expr) === true;
       return {
         kind: "bytesIntrinsic",
         method: "get",
@@ -677,7 +678,7 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         args: [index],
         type: F64,
         loc: locOf(expr),
-        invalidNaN: true,
+        ...(checkFree ? {} : { invalidNaN: true }),
       };
     }
     return lowerSafeBytesRead(lowerer, recv, index, locOf(expr));

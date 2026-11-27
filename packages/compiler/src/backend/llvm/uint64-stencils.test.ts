@@ -15,6 +15,7 @@ import { analyzeIntegerRanges } from "../../ir/integer-ranges.js";
 import { validateModule } from "../../ir/validate.js";
 import { findBytesBounds } from "./bytes-bounds.js";
 import { emitLlvmModule } from "./emitter.js";
+import { computeMayThrow } from "../may-throw.js";
 
 const loc = { file: "uint64-stencils.ts", start: 0, end: 0 };
 const num = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
@@ -415,4 +416,173 @@ test("findBytesBounds elides bounds checks on arr[idx & mask] when mask === arr.
   const ranges = analyzeIntegerRanges(fn);
   const proved = findBytesBounds(fn, ranges);
   expect(proved.has(readExpr)).toBe(true);
+});
+
+test("CheckFree elides random-index TypedArray/DataView bounds checks and hoists ScrBytes data_ptr", () => {
+  const u32 = bytesOf("u32");
+  const u8 = bytesOf("u8");
+  const fn: IrFunction = {
+    name: "randomLookup",
+    params: [
+      { localId: "table", name: "table", type: u32 },
+      { localId: "dv", name: "dv", type: u8 },
+      { localId: "idx", name: "idx", type: F64 },
+    ],
+    locals: [
+      { id: "table", name: "table", type: u32, mutable: false },
+      { id: "dv", name: "dv", type: u8, mutable: false },
+      { id: "idx", name: "idx", type: F64, mutable: false },
+      { id: "v", name: "v", type: BIGINT_T, mutable: false },
+    ],
+    returnType: BIGINT_T,
+    body: [
+      {
+        kind: "varDecl",
+        localId: "v",
+        init: {
+          kind: "libCall",
+          fn: "bigint.dataViewGet",
+          args: [ref("dv", u8), ref("idx"), bool(false), bool(true)],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "bigint.dataViewSet",
+          args: [ref("dv", u8), ref("idx"), ref("v", BIGINT_T), bool(true)],
+          type: VOID,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "return",
+        value: {
+          kind: "libCall",
+          fn: "bigint.add",
+          args: [
+            ref("v", BIGINT_T),
+            {
+              kind: "libCall",
+              fn: "bigint.fromF64",
+              args: [
+                {
+                  kind: "bytesIntrinsic",
+                  method: "get",
+                  receiver: ref("table", u32),
+                  args: [ref("idx")],
+                  type: F64,
+                  invalidNaN: true,
+                  loc,
+                },
+              ],
+              type: BIGINT_T,
+              loc,
+            },
+          ],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+    ],
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "randomLookup",
+    functions: [fn],
+    contracts: {
+      checkFree: ["randomLookup"],
+      int32Params: ["randomLookup\0idx"],
+      uint64Returns: ["randomLookup"],
+      uint64Locals: ["randomLookup\0v"],
+    },
+  };
+  expect(validateModule(mod)).toEqual([]);
+  const ll = emitLlvmModule(mod);
+  expect(ll).toContain("load i64, ptr ");
+  expect(ll).toContain("store i64 ");
+  expect(ll).toContain("load i32, ptr ");
+  expect(ll).not.toContain("bytes.index.invalid");
+  expect(ll).not.toContain("bytes.read.invalid");
+  expect(ll).not.toContain("u64.read.slow");
+  expect(ll).not.toContain("u64.write.slow");
+  expect(ll).not.toContain("@scr_bigint_dataview_");
+  // CheckFree + NoThrow composition: DataView/TypedArray bounds throws are elided,
+  // so computeMayThrow proves the function non-throwing and emits no @scr_exc_active.
+  const mt = computeMayThrow(mod);
+  expect(mt.fns.has("randomLookup")).toBe(false);
+  expect(ll).not.toContain("@scr_exc_active");
+});
+
+test("hardware bit intrinsics popcnt32, ctz32, popcnt64, ctz64 lower to LLVM ctpop/cttz", () => {
+  const fn: IrFunction = {
+    name: "bitOps",
+    params: [
+      { localId: "a", name: "a", type: F64 },
+      { localId: "b", name: "b", type: BIGINT_T },
+    ],
+    locals: [
+      { id: "a", name: "a", type: F64, mutable: false },
+      { id: "b", name: "b", type: BIGINT_T, mutable: false },
+    ],
+    returnType: F64,
+    body: [
+      {
+        kind: "return",
+        value: bin(
+          "+",
+          bin(
+            "+",
+            { kind: "intrinsic", name: "experimental.popcnt32", args: [ref("a")], type: F64, loc },
+            { kind: "intrinsic", name: "experimental.ctz32", args: [ref("a")], type: F64, loc },
+          ),
+          bin(
+            "+",
+            {
+              kind: "intrinsic",
+              name: "experimental.popcnt64",
+              args: [ref("b", BIGINT_T)],
+              type: F64,
+              loc,
+            },
+            {
+              kind: "intrinsic",
+              name: "experimental.ctz64",
+              args: [ref("b", BIGINT_T)],
+              type: F64,
+              loc,
+            },
+          ),
+        ),
+        loc,
+      },
+    ],
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "bitOps",
+    functions: [fn],
+    contracts: {
+      int32Params: ["bitOps\0a"],
+      uint64Params: ["bitOps\0b"],
+    },
+  };
+  expect(validateModule(mod)).toEqual([]);
+  const ll = emitLlvmModule(mod);
+  const bodyStart = ll.search(/define internal i32 @sc_b?f_bitOps\.i32/);
+  const bodyIr = ll.slice(bodyStart, ll.indexOf("\n}\n", bodyStart));
+  expect(bodyIr).toContain("call i32 @llvm.ctpop.i32(i32 ");
+  expect(bodyIr).toContain("call i32 @llvm.cttz.i32(i32 ");
+  expect(bodyIr).toContain("call i64 @llvm.ctpop.i64(i64 ");
+  expect(bodyIr).toContain("call i64 @llvm.cttz.i64(i64 ");
+  expect(bodyIr).not.toContain("@scr_bigint_");
 });

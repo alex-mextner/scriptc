@@ -20,6 +20,33 @@ export function comptimeHoleU32(tagLo, tagHi) {
   return (((tagHi & 0xffff) << 16) | (tagLo & 0xffff)) >>> 0;
 }
 
+export function popcnt32(x) {
+  let v = x | 0;
+  v = v - ((v >>> 1) & 0x55555555);
+  v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+  return (Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24) | 0;
+}
+
+export function ctz32(x) {
+  const v = x | 0;
+  return v === 0 ? 32 : (31 - Math.clz32(v & -v)) | 0;
+}
+
+export function popcnt64(x) {
+  const u = BigInt.asUintN(64, x);
+  const lo = Number(u & 0xffffffffn) | 0;
+  const hi = Number(u >> 32n) | 0;
+  return (popcnt32(lo) + popcnt32(hi)) | 0;
+}
+
+export function ctz64(x) {
+  const u = BigInt.asUintN(64, x);
+  if (u === 0n) return 64;
+  const lo = Number(u & 0xffffffffn) | 0;
+  if (lo !== 0) return ctz32(lo);
+  return (32 + ctz32(Number(u >> 32n) | 0)) | 0;
+}
+
 export class LifetimeRegion {
   /** Calls `fn` and returns its result. */
   run(fn) {
