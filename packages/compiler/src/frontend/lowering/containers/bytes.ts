@@ -11,6 +11,7 @@ import {
 import { BUF_NUM_METHODS } from "./buffer-numeric-methods.js";
 import * as ts from "../../ts7/adapter.js";
 import { constituentTypes } from "../../ts7/checker.js";
+import { stripPhantomAspectBrand } from "../../type-mapper.js";
 import {
   BIGINT_T,
   BOOL,
@@ -1114,7 +1115,9 @@ export function lowerBytesPrototypeSetCall(
   const target = lowerer.lowerExpr(argNodes[0]!);
   // A DataView lowers to the same bytes type, so the checker type decides:
   // only a typed array (or a Buffer) takes the method's path.
-  const targetSymbol = lowerer.typeOf(argNodes[0]!).getSymbol();
+  const rawTargetType = lowerer.typeOf(argNodes[0]!);
+  const targetType = stripPhantomAspectBrand(rawTargetType, lowerer.checker) ?? rawTargetType;
+  const targetSymbol = targetType.getSymbol();
   if (
     target.type.kind === "bytes" &&
     targetSymbol !== undefined &&
@@ -1565,7 +1568,10 @@ export function lowerBytesMethodCall(
         return true;
       // A receiver the lowering types as a Buffer where the checker says
       // `any` (a JavaScript pipeline stage's chunk).
-      const receiverSym = lowerer.typeOf(access.expression).getSymbol();
+      const rawReceiverType = lowerer.typeOf(access.expression);
+      const receiverType =
+        stripPhantomAspectBrand(rawReceiverType, lowerer.checker) ?? rawReceiverType;
+      const receiverSym = receiverType.getSymbol();
       return (
         receiverSym !== undefined &&
         ts.symbolName(receiverSym) === "Buffer" &&

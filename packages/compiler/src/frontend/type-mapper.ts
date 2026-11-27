@@ -4256,6 +4256,12 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // values are T's.
   const noInferSource = noInferSourceType(type);
   if (noInferSource !== null) return mapType(noInferSource, ctx);
+  // phantom aspect brands (`T & { readonly __aspects: ... }`, e.g.
+  // `MinByteLength<DataView, 8>`, `NonEmpty<Uint8Array>`, `Pow2Length<Int32Array>`):
+  // the brand object carries only `__*` type-level markers and does not
+  // exist at run time, so the value rides `T`'s native representation.
+  const unbrandedAspect = stripPhantomAspectBrand(type, checker);
+  if (unbrandedAspect !== null) return mapType(unbrandedAspect, ctx);
   // Inside an erased generic signature or body, every type that mentions
   // an erased type parameter is `unknown` (`T[]`, `Map<string, T>`,
   // `[A, B]`, `T[K]`, callbacks over `T`): its values cross through the
@@ -10717,6 +10723,56 @@ function mapErrorMetadataIntersection(type: ts.Type, ctx: TypeMapperCtx): IrType
  * with a class identity, call/construct/index signature, accessor, or a
  * non-literal value field might describe runtime behavior, so it retains the
  * SC2008 refusal instead of borrowing the primitive representation. */
+/** Whether `part` is a pure phantom aspect brand object type
+ * (`{ readonly __aspects: ... }` or `{ readonly __*: ... }` with no
+ * call/construct/index signatures, no class identity, no accessors, and every
+ * property starting with `__`). Never strips objects with real data fields. */
+function isPhantomAspectBrand(part: ts.Type, checker: ts.TypeChecker): boolean {
+  if ((part.flags & ts.TypeFlags.Object) === 0) return false;
+  const sym = part.getSymbol();
+  if (sym !== undefined && (sym.flags & ts.SymbolFlags.Class) !== 0) return false;
+  if (
+    checker.getCallSignatures(part).length > 0 ||
+    checker.getConstructSignatures(part).length > 0 ||
+    checker.getIndexInfosOfType(part).length > 0
+  ) {
+    return false;
+  }
+  const props = checker.getPropertiesOfType(part);
+  if (props.length === 0) return false;
+  return props.every((prop) => {
+    if ((prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0) {
+      return false;
+    }
+    return ts.symbolName(prop).startsWith("__");
+  });
+}
+
+/** Unwrap phantom aspect brand intersections such as
+ * `DataView & { readonly __aspects: Record<"MinByteLength(8)", true> }`
+ * (including stacked `WithAspect<WithAspect<T, A>, B>`). Returns the single
+ * underlying runtime type `T`, or `null` if `type` is not a pure phantom
+ * aspect intersection. */
+export function stripPhantomAspectBrand(type: ts.Type, checker: ts.TypeChecker): ts.Type | null {
+  if (!type.isIntersectionType()) return null;
+  const nonBrand: ts.Type[] = [];
+  let strippedBrand = false;
+  const collect = (t: ts.Type): void => {
+    if (t.isIntersectionType()) {
+      for (const part of ts.constituentTypes(t)) collect(part);
+      return;
+    }
+    if (isPhantomAspectBrand(t, checker)) {
+      strippedBrand = true;
+      return;
+    }
+    nonBrand.push(t);
+  };
+  collect(type);
+  if (!strippedBrand || nonBrand.length !== 1) return null;
+  return nonBrand[0]!;
+}
+
 function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
   if (!widened.isIntersectionType()) return null;
   const { checker, resolveTypeParam, resolveTypeParamTs } = ctx;
