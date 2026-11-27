@@ -721,20 +721,25 @@ function emitBytesWriteU64(host: LlvmEmitterContext, e: LibCallExpr): LlValue | 
   const fastEnd = B.currentLabel();
   B.br(doneLbl);
   B.startBlock(slowLbl);
-  const boxed = boxUInt64(host, val64, valExpr.type);
+  host.declare(`declare ptr @scr_bigint_from_mag64(i64, i1 zeroext)`);
+  host.declare(`declare void @scr_bigint_release(ptr)`);
+  const boxed = B.tmp();
+  B.line(`${boxed} = call ptr @scr_bigint_from_mag64(i64 ${val64}, i1 zeroext false)`);
   let slowRes = "";
   if (isDv) {
     host.declare(`declare void @scr_bigint_dataview_set(ptr, double, ptr, i1 zeroext)`);
     B.line(
-      `call void @scr_bigint_dataview_set(ptr ${recv.name}, double ${off.name}, ptr ${boxed.name}, i1 zeroext ${leConst})`,
+      `call void @scr_bigint_dataview_set(ptr ${recv.name}, double ${off.name}, ptr ${boxed}, i1 zeroext ${leConst})`,
     );
+    B.line(`call void @scr_bigint_release(ptr ${boxed})`);
     host.emitPendingCheck();
   } else {
     host.declare(`declare double @scr_bigint_buffer_write(ptr, ptr, double, i1 zeroext, i1 zeroext)`);
     slowRes = B.tmp();
     B.line(
-      `${slowRes} = call double @scr_bigint_buffer_write(ptr ${recv.name}, ptr ${boxed.name}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
+      `${slowRes} = call double @scr_bigint_buffer_write(ptr ${recv.name}, ptr ${boxed}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
     );
+    B.line(`call void @scr_bigint_release(ptr ${boxed})`);
     host.emitPendingCheck();
   }
   const slowEnd = B.currentLabel();
