@@ -373,6 +373,7 @@ export function callBoth(n: number): number { return a(n) + b(n); }
     });
     if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
     const llvm = await readFile(output, "utf8");
+    expect(llvm).not.toContain(`directory: "${dir}"`);
     const optimized = execFileSync(
       "clang",
       ["-O3", "-Wno-override-module", "-S", "-emit-llvm", output, "-o", "-"],
