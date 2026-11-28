@@ -241,7 +241,9 @@ class ContractChecker {
     proofs?: ProofCheckOptions,
   ) {
     this.positions = new SourceLocations(sources);
-    this.proofIndex = proofs?.proofCert ? new ProofCertIndex(proofs.proofCert, sources) : null;
+    this.proofIndex = proofs?.proofCert
+      ? new ProofCertIndex(proofs.proofCert, sources, mod.classes)
+      : null;
     this.requireProofs = proofs?.requireProofs === true || proofs?.proofCert !== undefined;
     for (const fn of mod.functions) {
       this.functions.set(fn.name, fn);

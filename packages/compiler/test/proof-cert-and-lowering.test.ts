@@ -45,6 +45,52 @@ function extractFn(ll: string, name: string): string {
   return m[0];
 }
 
+test("checked instance methods with the same name need their own qualified declaration spans", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-method-proofs-"));
+  try {
+    const a = "read(n: number): number { return n + 1; }";
+    const b = "read(n: number): number { return n - 1; }";
+    const source = `// λ precedes the declarations\nclass Add {\n/** @checkfree */\n${a}\n}\nclass Sub {\n/** @checkfree */\n${b}\n}\nexport function run(n: number) { return new Add().read(n) + new Sub().read(n); }`;
+    const entry = join(dir, "main.ts"),
+      certPath = join(dir, "proofs.json");
+    await writeFile(entry, source);
+    const left = { name: "Add.read", span: spanOf(source, a), claims: ["checkfree"] };
+    const right = { name: "Sub.read", span: spanOf(source, b), claims: ["checkfree"] };
+    for (const [name, proofs, ok] of [
+      ["exact", [left, right], true],
+      ["neighbor", [left, { ...right, span: left.span }], false],
+      [
+        "wrong end same line and col",
+        [left, { ...right, span: { ...right.span, endByte: right.span.endByte - 1 } }],
+        false,
+      ],
+    ] as const) {
+      const cert: ProofCert = {
+        schema: PROOF_CERT_SCHEMA,
+        prover: { tool: "prover", version: "test" },
+        modules: [{ path: entry, blake3: blake3Hex(source), functions: [...proofs] }],
+      };
+      await writeFile(certPath, JSON.stringify(cert));
+      const result = await compile(entry, {
+        outDir: dir,
+        outPath: join(dir, "out.ll"),
+        outputKind: "llvm",
+        keepExports: true,
+        proofsPath: certPath,
+        requireProofs: true,
+      });
+      expect(result.ok, name).toBe(ok);
+      if (!result.ok)
+        expect(
+          result.diagnostics.some((d) => d.code === "SC7005"),
+          name,
+        ).toBe(true);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("valid scriptc-proof-cert/v1 elides ONLY span-attested bounds checks and keeps unattested bounds checks", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-cert-span-"));
   try {

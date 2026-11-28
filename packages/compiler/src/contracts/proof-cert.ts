@@ -6,7 +6,7 @@
  * disjoint parameter pairs, and proven index ranges. */
 import { readFileSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
-import type { IrExpr, IrFunction, IrStmt, SrcLoc } from "../ir/ir.js";
+import type { IrClassDef, IrExpr, IrFunction, IrStmt, SrcLoc } from "../ir/ir.js";
 import type { IntegerRange } from "../ir/integer-ranges.js";
 import { byteNumberAccess } from "../ir/byte-numbers.js";
 import { everyStmtList } from "../ir/traverse.js";
@@ -671,13 +671,23 @@ export class ProofCertIndex {
   private readonly fileHashes = new Map<string, string>();
   private readonly matchedModules = new Map<string, ProofModule>();
   private readonly positions: SourceLocations;
+  private readonly methodNames = new Map<string, string>();
   readonly staleMismatches: readonly StaleProofMismatch[];
 
   constructor(
     readonly loaded: LoadedProofCert,
     private readonly sources: ReadonlyMap<string, string>,
+    classes?: readonly IrClassDef[],
   ) {
     this.positions = new SourceLocations(sources);
+    for (const cls of classes ?? []) {
+      if (!cls.jsName) continue;
+      for (const own of cls.methods ?? []) {
+        if (!cls.abstractMethods?.includes(own)) {
+          this.methodNames.set(`%${cls.name}.${own}`, `${cls.jsName}.${own}`);
+        }
+      }
+    }
     const mismatches: StaleProofMismatch[] = [];
     for (const [file, text] of sources) {
       const actual = blake3Hex(text);
@@ -722,12 +732,23 @@ export class ProofCertIndex {
     if (mod === null || mod === undefined) return null;
     const text = this.sources.get(fn.loc.file);
     const { startByte, endByte } = byteSpanOf(fn.loc, text);
+    // The class declaration owns its instance method's IR binding. Generated
+    // helpers and inherited slots do not acquire the declaring method's grant.
+    const method = this.methodNames.get(fn.name);
+    if (method !== undefined) {
+      return (
+        mod.functions.find(
+          (proof) =>
+            proof.name === method &&
+            proof.span.startByte === startByte &&
+            proof.span.endByte === endByte,
+        ) ?? null
+      );
+    }
     const pos = this.positions.position(fn.loc);
     const baseName = fn.name.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
     const candidateNames = new Set<string>([fn.name, baseName]);
     if (fn.sourceName) candidateNames.add(fn.sourceName);
-    const methodMatch = /^%(?:m\d+\.)?[^.]+\.([^.]+)$/.exec(baseName);
-    if (methodMatch) candidateNames.add(methodMatch[1]!);
 
     // 1. Exact byte span match (with matching name)
     for (const cf of mod.functions) {
