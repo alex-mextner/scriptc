@@ -1,5 +1,5 @@
 import { llvmQuoted as quoted } from "../literals.js";
-import { basename, dirname } from "node:path";
+import { basename, dirname, relative, sep } from "node:path";
 import {
   isUnitType,
   typeKey,
@@ -62,7 +62,7 @@ export class LlvmDebugInfo {
   private originType?: string;
 
   constructor(
-    sourceFile: string,
+    private readonly sourceFile: string,
     sources: ReadonlyMap<string, string>,
     private readonly pointerBits = 64,
     private readonly unions: readonly IrUnionDef[] = [],
@@ -87,8 +87,11 @@ export class LlvmDebugInfo {
   private file(path: string): string {
     let file = this.files.get(path);
     if (file === undefined) {
+      const directory = this.originOf
+        ? relative(dirname(this.sourceFile), dirname(path)).split(sep).join("/") || "."
+        : dirname(path);
       file = this.add(
-        `!DIFile(filename: ${quoted(basename(path))}, directory: ${quoted(dirname(path))})`,
+        `!DIFile(filename: ${quoted(basename(path))}, directory: ${quoted(directory)})`,
       );
       this.files.set(path, file);
     }
