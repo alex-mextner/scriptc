@@ -57,6 +57,7 @@ import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
 import { experimentalImportOf } from "../experimental-import.js";
+import { lowerCallbackArg } from "./callback-arg.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
 import { lowerIslandSuperCall, lowerIslandSuperMethodCall } from "./lower-node-island.js";
 import { lowerNodeApiCall } from "./lower-node-island.js";
@@ -1722,6 +1723,43 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         name: expMember === "popcnt64" ? "experimental.popcnt64" : "experimental.ctz64",
         args: [arg],
         type: F64,
+        loc,
+      };
+    }
+    if (expMember === "descriptorWatchOpen") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`descriptorWatchOpen requires 1 callback argument`, expr);
+      const { cb } = lowerCallbackArg(
+        lowerer,
+        expr.arguments.nodes[0]!,
+        "descriptorWatchOpen callbacks",
+        0,
+        () => false,
+        "use ()",
+        { rejectValueReturn: true },
+      );
+      return { kind: "libCall", fn: "net.fdWatchOpen", args: [cb], type: F64, loc };
+    }
+    if (expMember === "descriptorWatchArm") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length !== 2 || ts.isSpreadElement(nodes[0]!) || ts.isSpreadElement(nodes[1]!))
+        lowerer.noLowering(`descriptorWatchArm requires 2 numeric arguments (watch, fd)`, expr);
+      const watch = lowerer.lowerExprExpecting(nodes[0]!, F64);
+      const fd = lowerer.lowerExprExpecting(nodes[1]!, F64);
+      if (watch.type.kind !== "f64" || fd.type.kind !== "f64")
+        lowerer.noLowering(`descriptorWatchArm arguments must be numbers`, expr);
+      return { kind: "libCall", fn: "net.fdWatchArm", args: [watch, fd], type: BOOL, loc };
+    }
+    if (expMember === "descriptorWatchDisarm" || expMember === "descriptorWatchClose") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`${expMember} requires 1 numeric argument (watch)`, expr);
+      const watch = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
+      if (watch.type.kind !== "f64") lowerer.noLowering(`${expMember} argument must be a number`, expr);
+      return {
+        kind: "libCall",
+        fn: expMember === "descriptorWatchDisarm" ? "net.fdWatchDisarm" : "net.fdWatchClose",
+        args: [watch],
+        type: VOID,
         loc,
       };
     }
