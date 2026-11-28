@@ -135,8 +135,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   // Fiber switches restore the active exception cell before control
   // returns to a synchronous frame (emitPendingCheck).
   B.excCellInvariant = fn.async !== true && fn.generator === undefined;
-  emitter.debugScope = emitter.debug?.function(fn) ?? null;
-  B.debugLocation = emitter.debug?.location(fn.loc, emitter.debugScope) ?? null;
+  emitter.debugScope = emitter.locations?.function(fn) ?? null;
+  B.debugLocation =
+    emitter.locations?.location(emitter.debug === null ? null : fn.loc, emitter.debugScope) ?? null;
   emitter.frames = [];
   emitter.scopes = [];
   emitter.unwindCleanups.clear();

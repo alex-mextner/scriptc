@@ -353,7 +353,7 @@ test("textual LLVM preserves each same-name declaration's exact origin without a
   try {
     const entry = join(dir, "main.ts");
     const left = "// 😀\nexport function same(n: number): number { return n + 1; }\n";
-    const right = "export function same(n: number): number { return n + 1; }\n";
+    const right = "export function same(n: number): number { return n + 2; }\n";
     await writeFile(join(dir, "left.ts"), left);
     await writeFile(join(dir, "right.ts"), right);
     await writeFile(
@@ -369,9 +369,17 @@ export function callBoth(n: number): number { return a(n) + b(n); }
       outPath: output,
       outputKind: "llvm",
       keepExports: true,
+      artifactOrigins: true,
     });
     if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
     const llvm = await readFile(output, "utf8");
+    const optimized = execFileSync(
+      "clang",
+      ["-O3", "-Wno-override-module", "-S", "-emit-llvm", output, "-o", "-"],
+      { encoding: "utf8" },
+    );
+    expect(optimized).toMatch(/^define (?!internal)[^\n]*@callBoth\([^\n]*!dbg !\d+/m);
+    expect(optimized).toMatch(/!DILocation\([^\n]*inlinedAt: !\d+/);
     for (const [name, source] of [
       ["left.ts", left],
       ["right.ts", right],
@@ -380,6 +388,9 @@ export function callBoth(n: number): number { return a(n) + b(n); }
       const start = source.indexOf("export");
       expect(llvm).toContain(
         `; scriptc.origin.v1 ${encoded} ${blake3Hex(source)} ${start} ${source.length - 1}\ndefine `,
+      );
+      expect(optimized).toContain(
+        `!"${encoded} ${blake3Hex(source)} ${start} ${source.length - 1}"`,
       );
     }
     const groups = [

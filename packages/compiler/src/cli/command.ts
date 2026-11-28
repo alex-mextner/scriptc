@@ -723,6 +723,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(printNativeLinkInfo ? { nativeLinkInfo: true } : {}),
       ...(values["keep-exports"] || values["lto-exports"] ? { keepExports: true } : {}),
       ...(values["lto-exports"] ? { ltoExports: true } : {}),
+      ...(values["artifact-origins"] ? { artifactOrigins: true } : {}),
       ...(values.proofs !== undefined ? { proofsPath: resolve(values.proofs) } : {}),
       ...(values["require-proofs"] || values.proofs !== undefined ? { requireProofs: true } : {}),
       ...(tier !== undefined ? { tier } : {}),

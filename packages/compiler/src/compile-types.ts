@@ -149,6 +149,8 @@ export interface CompileBaseOptions {
    * refuses to inline into a caller without them; LLVM may then call
    * `memset`/`memcpy` from them, so they are never copy-and-patch stencils. */
   ltoExports?: boolean;
+  /** Attach declaration and instruction origins to LLVM for an external native object audit. */
+  artifactOrigins?: boolean;
   /** `--proofs <path>`: path to an `httsc-proof-cert/v1` JSON proof certificate.
    * Implies `requireProofs: true` unless `allowUnverifiedCheckFree: true`. */
   proofsPath?: string;

@@ -16,7 +16,12 @@ import { mangleFunction } from "../mangle.js";
 /** A request a range emitter made of its debug info that added nodes
  * (LlvmDebugInfo.record), with the ids it answered. */
 export type DebugRequest =
-  | { readonly op: "function"; readonly fn: string; readonly result: string }
+  | {
+      readonly op: "function";
+      readonly fn: string;
+      readonly symbol?: string;
+      readonly result: string;
+    }
   | {
       readonly op: "local";
       readonly local: IrLocal;
@@ -27,7 +32,7 @@ export type DebugRequest =
     }
   | {
       readonly op: "location";
-      readonly loc: SrcLoc;
+      readonly loc: SrcLoc | null;
       readonly fn: string;
       readonly result: string;
     };
@@ -53,6 +58,8 @@ export class LlvmDebugInfo {
   private readonly source: SourceLocations;
   private readonly version: string;
   private readonly dwarf: string;
+  private readonly annotations = new Map<string, string>();
+  private originType?: string;
 
   constructor(
     sourceFile: string,
@@ -61,6 +68,7 @@ export class LlvmDebugInfo {
     private readonly unions: readonly IrUnionDef[] = [],
     /** Unions whose values are the nullable arm pointer itself. */
     private readonly nullableArms: ReadonlyMap<string, IrType> = new Map(),
+    private readonly originOf?: (fn: IrFunction) => string | undefined,
   ) {
     this.source = new SourceLocations(sources);
     this.unit(sourceFile);
@@ -69,7 +77,9 @@ export class LlvmDebugInfo {
   }
 
   private add(node: string): string {
-    const id = `!${this.nodes.length}`;
+    // Release builds emit TBAA pairs in lanes 1 and 2. Lane 3 is solely
+    // for source metadata (including when parallel function ranges merge).
+    const id = `!${this.originOf ? this.nodes.length * 4 + 3 : this.nodes.length}`;
     this.nodes.push(`${id} = ${node}`);
     return id;
   }
@@ -93,7 +103,7 @@ export class LlvmDebugInfo {
       const file = this.file(path);
       const globalList = this.add("!{}");
       const id = this.add(
-        `distinct !DICompileUnit(language: DW_LANG_C11, file: ${file}, producer: "scriptc", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, globals: ${globalList})`,
+        `distinct !DICompileUnit(language: DW_LANG_C11, file: ${file}, producer: "scriptc", isOptimized: ${!!this.originOf}, runtimeVersion: 0, emissionKind: ${this.originOf ? "NoDebug" : "FullDebug"}, globals: ${globalList})`,
       );
       unit = { id, globalList, globals: [] };
       this.units.set(path, unit);
@@ -125,7 +135,7 @@ export class LlvmDebugInfo {
     };
     for (const request of requests) {
       if (request.op === "function") {
-        own(request.result, this.function(functionNamed(request.fn)));
+        own(request.result, this.function(functionNamed(request.fn), request.symbol));
         continue;
       }
       const fn = ids.get(request.fn) ?? request.fn;
@@ -139,17 +149,36 @@ export class LlvmDebugInfo {
     }
   }
 
-  function(fn: IrFunction): string | null {
+  function(fn: IrFunction, symbol?: string): string | null {
     const before = this.nodes.length;
-    const id = this.functionNode(fn);
+    const id = this.functionNode(fn, symbol);
     if (this.requests !== null && id !== null && this.nodes.length > before)
-      this.requests.push({ op: "function", fn: fn.name, result: id });
+      this.requests.push({
+        op: "function",
+        fn: fn.name,
+        ...(symbol === undefined ? {} : { symbol }),
+        result: id,
+      });
     return id;
   }
 
-  private functionNode(fn: IrFunction): string | null {
+  private functionNode(fn: IrFunction, symbol?: string): string | null {
     const pos = this.source.position(fn.loc);
     if (pos === null) return null;
+    if (this.originOf) {
+      const origin = this.originOf(fn);
+      if (!origin) return null;
+      let annotation = this.annotations.get(origin);
+      if (!annotation) {
+        annotation = this.add(`!{${this.add(`!{!"scriptc.origin.v1", !${quoted(origin)}}`)}}`);
+        this.annotations.set(origin, annotation);
+      }
+      const file = this.file(pos.file);
+      this.originType ??= this.add("!DISubroutineType(types: !{})");
+      return this.add(
+        `distinct !DISubprogram(name: ${quoted(fn.name)}, linkageName: ${quoted(symbol ?? mangleFunction(fn.name))}, scope: ${file}, file: ${file}, line: ${pos.line}, type: ${this.originType}, spFlags: DISPFlagDefinition, unit: ${this.unit(pos.file).id}, annotations: ${annotation})`,
+      );
+    }
     const file = this.file(pos.file);
     const signature = this.add(
       `!DISubroutineType(types: ${this.add(`!{${[fn.returnType, ...fn.params.map((p) => p.type)].map((t) => this.type(t)).join(", ")}}`)})`,
@@ -377,7 +406,7 @@ export class LlvmDebugInfo {
     return this.source.position(loc);
   }
 
-  location(loc: SrcLoc, fn: string | null): string | null {
+  location(loc: SrcLoc | null, fn: string | null): string | null {
     const before = this.nodes.length;
     const id = this.locationNode(loc, fn);
     if (this.requests !== null && fn !== null && id !== null && this.nodes.length > before)
@@ -385,8 +414,16 @@ export class LlvmDebugInfo {
     return id;
   }
 
-  private locationNode(loc: SrcLoc, fn: string | null): string | null {
+  private locationNode(loc: SrcLoc | null, fn: string | null): string | null {
     if (fn === null) return null;
+    if (loc === null) {
+      let id = this.locations.get(fn);
+      if (id === undefined) {
+        id = this.add(`!DILocation(line: 0, scope: ${fn})`);
+        this.locations.set(fn, id);
+      }
+      return id;
+    }
     const pos = this.source.position(loc);
     if (pos === null) return null;
     // Initializers and compiler-generated entry wrappers can span files.
@@ -412,7 +449,8 @@ export class LlvmDebugInfo {
 
   render(): string {
     for (const unit of this.units.values()) {
-      this.nodes[Number(unit.globalList.slice(1))] =
+      const id = Number(unit.globalList.slice(1));
+      this.nodes[this.originOf ? (id - 3) / 4 : id] =
         `${unit.globalList} = !{${unit.globals.join(", ")}}`;
     }
     return [

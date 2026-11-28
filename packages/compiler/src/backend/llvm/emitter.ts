@@ -662,6 +662,7 @@ export interface LlvmTargetOptions {
   positionSources?: ReadonlyMap<string, string>;
   /** Expose source origins in explicitly requested textual LLVM. */
   sourceOrigins?: boolean;
+  artifactOrigins?: boolean;
   /** The file a location names, read when `positionSources` holds no text for
    * it: a build from an IR artifact, which records the file names and offsets
    * but not the sources (source-text-loader.ts). */
@@ -1425,7 +1426,7 @@ export class LlEmitter {
     if (this.debug !== null) return;
     let tag = this.fieldAliasTags.get(field);
     if (tag === undefined) {
-      tag = 2 + this.fieldAliasTags.size * 2;
+      tag = this.nextFieldTag();
       this.fieldAliasTags.set(field, tag);
     }
     this.journal?.entry("tag", field, tag);
@@ -1438,7 +1439,7 @@ export class LlEmitter {
     if (this.debug !== null) return "";
     let tag = this.fieldAliasTags.get(category);
     if (tag === undefined) {
-      tag = 2 + this.fieldAliasTags.size * 2;
+      tag = this.nextFieldTag();
       this.fieldAliasTags.set(category, tag);
     }
     this.journal?.entry("tag", category, tag);
@@ -1708,6 +1709,12 @@ export class LlEmitter {
     return fieldAliasMetadata(this);
   }
   readonly debug: LlvmDebugInfo | null;
+  /** Locations keep source identity through LLVM transformations; unlike
+   * full DWARF they never change the lowering or request local variables. */
+  readonly locations: LlvmDebugInfo | null;
+  private nextFieldTag(): number {
+    return 2 + this.fieldAliasTags.size * (this.locations !== this.debug ? 4 : 2);
+  }
   /** Projection-only scalar objects may live in frame storage (stack-objects.ts). */
   readonly stackObjects: boolean;
   debugScope: string | null = null;
@@ -2677,6 +2684,18 @@ export class LlEmitter {
             mod.unions,
             this.nullableUnions.armTypes(),
           );
+    this.locations =
+      this.debug ??
+      (options.artifactOrigins && options.positionSources
+        ? new LlvmDebugInfo(
+            mod.sourceFile,
+            options.positionSources,
+            options.pointerBits,
+            undefined,
+            undefined,
+            (fn) => this.sourceOrigin(fn),
+          )
+        : null);
     this.constantNumericTables = findConstantNumericTables(mod);
     this.staticArrayTables = findStaticArrayTables(mod);
     this.untypedIntegrity = mod.untypedIntegrity === true;
@@ -7597,28 +7616,47 @@ export class LlEmitter {
     }
     return copies;
   }
+  private sourceOrigin(fn: IrFunction): string | undefined {
+    const { file, start, end } = fn.loc;
+    const source = this.targetOptions.positionSources?.get(file);
+    if (source === undefined || !fn.sourceName || start < 0 || start >= end || end > source.length)
+      return;
+    let origin = this.originModules.get(file);
+    if (origin === undefined) {
+      const path = relative(dirname(this.mod.sourceFile), file).split(sep).join("/");
+      origin = `${Buffer.from(path, "utf8").toString("base64url")} ${blake3Hex(source)}`;
+      this.originModules.set(file, origin);
+    }
+    return `${origin} ${start} ${end}`;
+  }
   emitFunction(fn: IrFunction): string {
     try {
-      const text = emitFunction(this, fn);
+      let text = emitFunction(this, fn);
       if (this.targetOptions.requireProofs !== true && this.targetOptions.sourceOrigins !== true)
         return text;
-      const { file, start, end } = fn.loc;
-      const source = this.targetOptions.positionSources?.get(file);
-      if (
-        source === undefined ||
-        !fn.sourceName ||
-        start < 0 ||
-        start >= end ||
-        end > source.length
-      )
-        return text;
-      let origin = this.originModules.get(file);
-      if (origin === undefined) {
-        const path = relative(dirname(this.mod.sourceFile), file).split(sep).join("/");
-        origin = `${Buffer.from(path, "utf8").toString("base64url")} ${blake3Hex(source)}`;
-        this.originModules.set(file, origin);
+      const origin = this.sourceOrigin(fn);
+      if (!origin) return text;
+      const locations = this.locations;
+      if (locations && locations !== this.debug) {
+        // Adapters are emitted beside their body by this invocation, not
+        // rediscovered by a name match. Each LLVM definition needs its own
+        // distinct subprogram. Their synthetic calls have no source line.
+        text = text.replace(
+          /^define ([^\n]*?)@("[^"]+"|[^\s(]+)(\([^\n]*?) \{(.*\n[\s\S]*?^\})/gm,
+          (definition: string, lead: string, symbol: string, signature: string, body: string) => {
+            if (signature.includes(" !dbg ")) return definition;
+            const scope = locations.function(fn, symbol);
+            if (!scope) return definition;
+            const site = locations.location(null, scope);
+            const adapter = body.replace(
+              /^([ \t]+(?:[^;\n]*? = )?(?:(?:tail|musttail|notail) )?(?:call|invoke) [^;\n]+?)([ \t]*(?:;[^\n]*)?)$/gm,
+              (_: string, op: string, comment: string) => `${op}, !dbg ${site}${comment}`,
+            );
+            return `define ${lead}@${symbol}${signature} !dbg ${scope} {${adapter}`;
+          },
+        );
       }
-      return `; scriptc.origin.v1 ${origin} ${start} ${end}\n${text}\n; scriptc.origin.end`;
+      return `; scriptc.origin.v1 ${origin}\n${text}\n; scriptc.origin.end`;
     } catch (error) {
       // A refusal raised outside the function's statements (its signature,
       // locals and frame) takes the function's span.
@@ -7632,7 +7670,7 @@ export class LlEmitter {
   chunkResult(): ChunkResult {
     return {
       entries: this.journal!.entries,
-      debugRequests: this.debug?.recorded() ?? [],
+      debugRequests: this.locations?.recorded() ?? [],
       flags: {
         usesCoroutines: this.usesCoroutines,
         usesTimers: this.usesTimers,
@@ -7671,7 +7709,7 @@ export class LlEmitter {
     // request adds).
     replayJournal(this, chunk.entries, names, tags);
     const debugIds = new Map<string, string>();
-    this.debug?.replay(chunk.debugRequests, (name) => this.functionNamed(name), debugIds);
+    this.locations?.replay(chunk.debugRequests, (name) => this.functionNamed(name), debugIds);
     const flags = chunk.flags;
     this.usesCoroutines ||= flags.usesCoroutines;
     this.usesTimers ||= flags.usesTimers;
@@ -7874,7 +7912,7 @@ export class LlEmitter {
       case "tag": {
         let own = this.fieldAliasTags.get(key);
         if (own === undefined) {
-          own = 2 + this.fieldAliasTags.size * 2;
+          own = this.nextFieldTag();
           this.fieldAliasTags.set(key, own);
         }
         if (own !== value) tags.set(value as number, own);
@@ -7895,7 +7933,7 @@ export class LlEmitter {
       null,
       this.nodeIndex,
     );
-    chunk.debug?.record();
+    chunk.locations?.record();
     return chunk;
   }
 
@@ -8634,7 +8672,7 @@ export class LlEmitter {
       return;
     }
     const previous = this.B.debugLocation;
-    this.B.debugLocation = this.debug?.location(s.loc, this.debugScope) ?? null;
+    this.B.debugLocation = this.locations?.location(s.loc, this.debugScope) ?? null;
     const positions = this.framePositions;
     const outerPosition = positions === null ? null : positions.enter(s);
     if (this.stackPositions && this.frameActive) {
@@ -9160,8 +9198,7 @@ export class LlEmitter {
     const tagHi = rawHi & 0xffff;
     const triple = this.targetTriple;
     const isArm64 =
-      /^(arm64|aarch64)/i.test(triple) ||
-      (triple === "" && !this.wasi && process.arch === "arm64");
+      /^(arm64|aarch64)/i.test(triple) || (triple === "" && !this.wasi && process.arch === "arm64");
     if (isArm64) {
       const hexLo = `0x${tagLo.toString(16).toUpperCase()}`;
       const hexHi = `0x${tagHi.toString(16).toUpperCase()}`;
@@ -9183,7 +9220,12 @@ export class LlEmitter {
       name: f64Lit(packed),
       type: { kind: "f64" },
       uint32: String(packed),
-      integer: { name: String(packed), type: "i32", signed: false, range: { min: packed, max: packed } },
+      integer: {
+        name: String(packed),
+        type: "i32",
+        signed: false,
+        range: { min: packed, max: packed },
+      },
     };
   }
 
@@ -9273,7 +9315,12 @@ export class LlEmitter {
         name: num,
         type: { kind: "f64" },
         uint32: bits,
-        integer: { name: bits, type: "i32", signed: true, range: { min: -2147483648, max: 2147483647 } },
+        integer: {
+          name: bits,
+          type: "i32",
+          signed: true,
+          range: { min: -2147483648, max: 2147483647 },
+        },
       };
     }
     // Linux ELF: load the 16-bit .probes semaphore written by bpftrace/SystemTap.
@@ -10646,12 +10693,7 @@ export class LlEmitter {
     return emitBytesData(this, receiver);
   }
 
-  emitBytesLength(
-    elem: IrBytesElem,
-    receiver: string,
-    bytes: boolean,
-    invariant = false,
-  ): LlValue {
+  emitBytesLength(elem: IrBytesElem, receiver: string, bytes: boolean, invariant = false): LlValue {
     return emitBytesLength(this, elem, receiver, bytes, invariant);
   }
 

@@ -213,7 +213,7 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
       try {
         if (workerFailureRequested(range)) throw new Error("requested worker failure");
         emitter.journal = new EmitJournal();
-        emitter.debug?.record();
+        emitter.locations?.record();
         const texts: string[] = [];
         for (const fn of rangeFunctions(range)) {
           texts.push(emitter.emitFunction(fn));
@@ -1502,7 +1502,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     out.push(``);
     for (const line of emitter.fieldAliasMetadata()) out.push(line);
     for (const line of loopUnrollMetadata(out)) out.push(line);
-    if (emitter.debug !== null) out.push(emitter.debug.render());
+    if (emitter.locations !== null) out.push(emitter.locations.render());
     return out;
   }
   if (emitter.mod.lib !== undefined) {
@@ -1516,7 +1516,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     out.push(``);
     for (const line of emitter.fieldAliasMetadata()) out.push(line);
     for (const line of loopUnrollMetadata(out)) out.push(line);
-    if (emitter.debug !== null) out.push(emitter.debug.render());
+    if (emitter.locations !== null) out.push(emitter.locations.render());
     return out;
   }
   if (emitter.abortFrames) out.push(...abortFramesDefinition(FN_ATTRS));
@@ -1733,7 +1733,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   }
   for (const line of emitter.fieldAliasMetadata()) out.push(line);
   for (const line of loopUnrollMetadata(out)) out.push(line);
-  if (emitter.debug !== null) out.push(emitter.debug.render());
+  if (emitter.locations !== null) out.push(emitter.locations.render());
   // The definitions written after the listed ones (the inline RC helpers, the
   // entry wrapper, worker and runtime glue) meet the start-up section here:
   // the ones the layout's start-up tier names go in it, and the marker's
