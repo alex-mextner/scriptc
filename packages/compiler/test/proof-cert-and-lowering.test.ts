@@ -91,6 +91,7 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
                   receiver: "wrongBuf",
                   width: 4,
                   rule: "mismatched-receiver",
+                  indexRange: { min: 0, max: 1024 },
                 },
               ],
             },
@@ -118,6 +119,10 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
     expect(
       partialBody.match(/br i1 %\w+, label %bytes\.index\.valid\d*, label %bytes\.index\.invalid/g),
     ).toHaveLength(1);
+    // Only i's range belongs to this receiver. The unchecked j must still
+    // reach its full signed comparison so a negative offset takes the slow arm.
+    expect(partialBody).toMatch(/(%\w+) = zext i32 %\w+ to i64\n\s+%\w+ = getelementptr inbounds i32, ptr %\w+, i64 \1\b/);
+    expect(partialBody).toMatch(/(%\w+) = sext i32 %\w+ to i64[\s\S]*?icmp ult i64 \1,/);
 
     // Now attest BOTH `buf[i]` and `buf[j]` -> zero bounds checks!
     const fullCert: HttscProofCert = {

@@ -111,7 +111,16 @@ export function emitBytesIndex(
   const index = value.name;
   // The exact integer, or a wide view that always equals the double (such
   // as `i + 1` of a speculated counter).
-  const exact = alwaysExactInteger(host, value, exactInteger(host, value, expr));
+  const integer = exactInteger(host, value, expr);
+  // Use one address representation for proven nonnegative indices. Mixing sign
+  // and zero extensions can hide adjacent addresses from the target combiner.
+  if (inBounds && integer?.type === "i32" && integer.range.min >= 0) {
+    if (host.sizeType === "i32") return integer.name;
+    const wide = B.tmp();
+    B.line(`${wide} = zext i32 ${integer.name} to i64`);
+    return wide;
+  }
+  const exact = alwaysExactInteger(host, value, integer);
   if (inBounds && exact !== null) {
     if (host.sizeType === "i64") return exact;
     const narrow = B.tmp();
