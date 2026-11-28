@@ -484,7 +484,7 @@ ScrError *scr_net_system_error(ScrStr *msg) { return scr_system_error_from_messa
 
 /* ── the handles ─────────────────────────────────────────────────────── */
 
-enum { SCR_NET_K_SERVER = 1, SCR_NET_K_SOCKET = 2, SCR_NET_K_ATTEMPT = 3 };
+enum { SCR_NET_K_SERVER = 1, SCR_NET_K_SOCKET = 2, SCR_NET_K_ATTEMPT = 3, SCR_NET_K_FD = 4 };
 
 /* The happy-eyeballs attempt timer's poller key: a second timer per socket,
  * distinct from the idle timeout's socket-keyed one, so both can run.
@@ -1216,6 +1216,79 @@ static void scr_net_watch_write(int fd, void *udata, bool on) {
   (void)scrp_watch_write(scr_net_poller, fd, udata, on);
 }
 
+/* ── caller-owned descriptors (scr_net.h: ScrNetFdWatch) ─────────────────
+ *
+ * The wait is the loop's own sleep on this unit's poller (scrp_park, or
+ * poll(2) on its fd): the kernel's level-triggered read registration is the
+ * event, and nothing here re-checks a descriptor. A token is its
+ * registration's udata for as long as it is armed. */
+struct ScrNetFdWatch {
+  int kind; /* SCR_NET_K_FD: the dispatch routes on it */
+  int fd;   /* -1 while disarmed */
+  uint64_t armed_batch;
+  ScrNetFdReady ready;
+  void *ctx;
+  struct ScrNetFdWatch *next, *prev; /* armed: scr_net_fdws; freed: the reclaim list, by next */
+};
+
+static SCR_TL ScrNetFdWatch *scr_net_fdws = NULL;
+static SCR_TL ScrNetFdWatch *scr_net_fdw_freed = NULL;
+/* The number of the poller drain whose batch the dispatch is delivering.
+ * A token armed during that delivery records it, so a report the batch
+ * copied before the arm is not delivered to the new registration. */
+static SCR_TL uint64_t scr_net_fdw_batch = 0;
+
+ScrNetFdWatch *scr_net_fd_watch_new(ScrNetFdReady ready, void *ctx) {
+  ScrNetFdWatch *w = (ScrNetFdWatch *)malloc(sizeof *w);
+  if (w == NULL) return NULL;
+  w->kind = SCR_NET_K_FD;
+  w->fd = -1;
+  w->armed_batch = 0;
+  w->ready = ready;
+  w->ctx = ctx;
+  w->next = w->prev = NULL;
+  return w;
+}
+
+void scr_net_fd_watch_disarm(ScrNetFdWatch *w) {
+  if (w->fd < 0) return;
+  scrp_forget(scr_net_poller, w->fd);
+  w->fd = -1;
+  if (w->prev != NULL) w->prev->next = w->next;
+  else scr_net_fdws = w->next;
+  if (w->next != NULL) w->next->prev = w->prev;
+  w->next = w->prev = NULL;
+}
+
+bool scr_net_fd_watch_arm(ScrNetFdWatch *w, int fd) {
+  if (fd < 0) return false;
+  if (w->fd == fd) return true;
+  scr_net_fd_watch_disarm(w);
+  scr_net_install();
+  if (!scr_net_poller_init()) return false;
+  if (!scrp_watch_read(scr_net_poller, fd, w, true)) return false;
+  w->fd = fd;
+  w->armed_batch = scr_net_fdw_batch;
+  w->next = scr_net_fdws;
+  if (scr_net_fdws != NULL) scr_net_fdws->prev = w;
+  scr_net_fdws = w;
+  return true;
+}
+
+void scr_net_fd_watch_free(ScrNetFdWatch *w) {
+  scr_net_fd_watch_disarm(w);
+  /* A batch the dispatch already copied may still name this token. */
+  w->next = scr_net_fdw_freed;
+  scr_net_fdw_freed = w;
+}
+
+static void scr_net_fdw_reclaim(void) {
+  while (scr_net_fdw_freed != NULL) {
+    ScrNetFdWatch *w = scr_net_fdw_freed;
+    scr_net_fdw_freed = w->next;
+    free(w);
+  }
+}
 /* ── registries ──────────────────────────────────────────────────────── */
 
 static void scr_net_server_register(ScrNetServer *s) {
@@ -9462,11 +9535,14 @@ static bool scr_net_pending(void) {
     if (!srv->unrefd) return true;
   for (ScrNetSocket *sock = scr_net_socks; sock; sock = sock->next)
     if (scr_net_sock_keeps_alive(sock)) return true;
+  if (scr_net_fdws != NULL) return true;
   return scr_net_proto_pending();
 }
 
 /* Any handle, ref'd or not: the loop polls the net fd while it runs. */
-static bool scr_net_io(void) { return scr_net_servers != NULL || scr_net_socks != NULL; }
+static bool scr_net_io(void) {
+  return scr_net_servers != NULL || scr_net_socks != NULL || scr_net_fdws != NULL;
+}
 
 /* socket.ref() / socket.unref() and the server pair: whether the handle
  * keeps the event loop alive (Node's default is ref'd). */
@@ -9552,7 +9628,10 @@ static bool scr_net_sock_event(ScrNetSocket *s, unsigned events) {
 }
 
 static void scr_net_dispatch(void) {
-  if (!scr_net_servers && !scr_net_socks &&
+  /* Tokens freed by a callback of the last batch: no copied event names
+   * them any more. */
+  scr_net_fdw_reclaim();
+  if (!scr_net_servers && !scr_net_socks && !scr_net_fdws &&
       !scr_net_proto_pending()) {
     return;
   }
@@ -9568,6 +9647,7 @@ static void scr_net_dispatch(void) {
     ScrPollerEvent evs[64];
     int n = 0;
     if (may_drain) {
+      scr_net_fdw_batch++;
       n = scrp_drain(scr_net_poller, evs, 64);
       may_drain = n == 64 && scr_loop_io_more();
     }
@@ -9602,6 +9682,13 @@ static void scr_net_dispatch(void) {
         bool ok = scr_net_sock_event(s, evs[i].events);
         scr_als_dispatch_leave(prev);
         if (!ok) return;
+      } else if (kind == SCR_NET_K_FD) {
+        ScrNetFdWatch *w = (ScrNetFdWatch *)udata;
+        /* Disarmed by an earlier callback of this batch, or armed after
+         * this batch was collected (the report is an earlier
+         * registration's, possibly of a recycled descriptor number). */
+        if (w->fd < 0 || w->armed_batch == scr_net_fdw_batch) continue;
+        w->ready(w->ctx);
       }
       if (scr_exc_pending()) return;
     }
@@ -9697,6 +9784,8 @@ static void scr_net_cleanup_atexit(void) {
   free(scr_net_work_later);
   scr_net_work = scr_net_work_later = NULL;
   scr_net_work_n = scr_net_work_cap = scr_net_work_later_n = scr_net_work_later_cap = 0;
+  while (scr_net_fdws != NULL) scr_net_fd_watch_disarm(scr_net_fdws);
+  scr_net_fdw_reclaim();
 }
 
 void scr_net_install(void) {
