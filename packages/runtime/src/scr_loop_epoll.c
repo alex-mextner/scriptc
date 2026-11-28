@@ -25,6 +25,10 @@
  *   A server's per-request idle-timer churn therefore costs nothing in the
  *   kernel, like libuv's timer heap. Expired timers are delivered (and
  *   disarmed: kqueue's EV_ONESHOT semantics) by the next drain.
+ * - scrp_park is epoll_wait with the loop's timeout. Its batch is held
+ *   here, already mapped to contract events, beside the fd or timer key
+ *   each came from; watch-off, forget and timer arm/cancel remove the
+ *   matching held events, since no kernel queue does it for them.
  * - Units must scrp_forget a watched fd before close(2) (the contract's
  *   epoll obligation). As a second line of defense against a missed
  *   forget followed by fd-number reuse, watch self-heals: a MOD that
@@ -78,6 +82,9 @@ struct ScrPoller {
   ScrpKeySlot *key_slots; /* open addressing over keys (key NULL: empty) */
   size_t key_cap;       /* power of two */
   uint64_t seq;
+  int nheld;                      /* events a park collected, owed to the next drain */
+  ScrPollerEvent held[64];
+  uintptr_t held_id[64];          /* the fd, or for SCRP_TIMER the key */
 };
 
 static ScrpEntry *scrp_find_fd(ScrPoller *p, int fd) {
@@ -259,7 +266,38 @@ static uint32_t scrp_epoll_mask(unsigned mask) {
   return ev;
 }
 
+/* Clear `bits` from fd's held events; an event left with none is removed. */
+static void scrp_unhold_fd(ScrPoller *p, int fd, unsigned bits) {
+  int kept = 0;
+  for (int i = 0; i < p->nheld; i++) {
+    if ((p->held[i].events & SCRP_TIMER) == 0 && p->held_id[i] == (uintptr_t)fd) {
+      p->held[i].events &= ~bits;
+      if (p->held[i].events == 0) continue;
+    }
+    p->held[kept] = p->held[i];
+    p->held_id[kept++] = p->held_id[i];
+  }
+  p->nheld = kept;
+}
+
+static void scrp_unhold_timer(ScrPoller *p, const void *key) {
+  int kept = 0;
+  for (int i = 0; i < p->nheld; i++) {
+    if ((p->held[i].events & SCRP_TIMER) != 0 && p->held_id[i] == (uintptr_t)key) continue;
+    p->held[kept] = p->held[i];
+    p->held_id[kept++] = p->held_id[i];
+  }
+  p->nheld = kept;
+}
 static bool scrp_watch(ScrPoller *p, int fd, void *udata, bool on, unsigned bit) {
+  if (on) {
+    /* last registration wins in a held batch too */
+    for (int i = 0; i < p->nheld; i++) {
+      if ((p->held[i].events & SCRP_TIMER) == 0 && p->held_id[i] == (uintptr_t)fd) p->held[i].udata = udata;
+    }
+  } else {
+    scrp_unhold_fd(p, fd, bit);
+  }
   ScrpEntry *e = scrp_find_fd(p, fd);
   unsigned mask = e != NULL ? e->mask : 0u;
   unsigned next = on ? (mask | bit) : (mask & ~bit);
@@ -301,6 +339,7 @@ bool scrp_watch_write(ScrPoller *p, int fd, void *udata, bool on) {
 }
 
 void scrp_forget(ScrPoller *p, int fd) {
+  scrp_unhold_fd(p, fd, SCRP_READABLE | SCRP_WRITABLE);
   ScrpEntry *e = scrp_find_fd(p, fd);
   if (e == NULL) return;
   (void)epoll_ctl(p->ep, EPOLL_CTL_DEL, fd, NULL);
@@ -309,6 +348,7 @@ void scrp_forget(ScrPoller *p, int fd) {
 
 bool scrp_timer_arm(ScrPoller *p, void *key, double ms, void *udata) {
   if (!(ms >= 0)) ms = 0;
+  scrp_unhold_timer(p, key); /* a re-arm replaces the firing */
   if (p->tfd < 0) {
     int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (tfd < 0) return false;
@@ -350,17 +390,22 @@ bool scrp_timer_arm(ScrPoller *p, void *key, double ms, void *udata) {
 }
 
 void scrp_timer_cancel(ScrPoller *p, void *key) {
+  scrp_unhold_timer(p, key);
   ScrpKeySlot *slot = scrp_key_find(p, key);
   if (slot == NULL) return; /* unarmed or already fired: no-op */
   /* the timerfd keeps its deadline; an early wake finds nothing due */
   scrp_heap_remove(p, slot->idx);
 }
 
-int scrp_drain(ScrPoller *p, ScrPollerEvent *out, int max) {
+/* One epoll collection: `timeout_ms` 0 never blocks, negative blocks until
+ * the first event. The drain and the park share it, so a parked batch and
+ * a drained batch deliver fds and expired timers identically. `ids`, when
+ * given, receives each event's fd or timer key. */
+static int scrp_collect(ScrPoller *p, ScrPollerEvent *out, uintptr_t *ids, int max, int timeout_ms) {
   if (max <= 0) return 0;
   struct epoll_event evs[64];
   int want = max < 64 ? max : 64;
-  int n = epoll_wait(p->ep, evs, want, 0);
+  int n = epoll_wait(p->ep, evs, want, timeout_ms);
   int filled = 0;
   bool timer_woke = false;
   for (int i = 0; i < n; i++) {
@@ -379,6 +424,7 @@ int scrp_drain(ScrPoller *p, ScrPollerEvent *out, int max) {
       got |= SCRP_WRITABLE;
     got &= e->mask | SCRP_READABLE; /* EOF/err always reads; writes only if armed */
     if (got == 0) continue;
+    if (ids != NULL) ids[filled] = (uintptr_t)e->fd;
     out[filled].udata = e->udata;
     out[filled++].events = got;
   }
@@ -390,6 +436,7 @@ int scrp_drain(ScrPoller *p, ScrPollerEvent *out, int max) {
     /* deliver every expired timer the batch has room for, one-shot */
     double now = scrp_now_ms();
     while (p->nt > 0 && filled < max && p->heap[0].deadline <= now) {
+      if (ids != NULL) ids[filled] = (uintptr_t)p->heap[0].key;
       out[filled].udata = p->heap[0].udata;
       out[filled++].events = SCRP_TIMER;
       scrp_heap_remove(p, 0);
@@ -398,6 +445,27 @@ int scrp_drain(ScrPoller *p, ScrPollerEvent *out, int max) {
     if (p->nt > 0) (void)scrp_tfd_program(p, p->heap[0].deadline);
   }
   return filled;
+}
+
+int scrp_drain(ScrPoller *p, ScrPollerEvent *out, int max) {
+  if (max <= 0) return 0;
+  if (p->nheld > 0) {
+    /* The parked batch first, and alone: the kernel queue is read again by
+     * the drain after it. */
+    int n = p->nheld < max ? p->nheld : max;
+    memcpy(out, p->held, (size_t)n * sizeof *out);
+    p->nheld -= n;
+    memmove(p->held, p->held + n, (size_t)p->nheld * sizeof *p->held);
+    memmove(p->held_id, p->held_id + n, (size_t)p->nheld * sizeof *p->held_id);
+    return n;
+  }
+  return scrp_collect(p, out, NULL, max, 0);
+}
+
+int scrp_park(ScrPoller *p, int timeout_ms) {
+  if (p->nheld > 0) return p->nheld; /* a batch is owed to the next drain */
+  p->nheld = scrp_collect(p, p->held, p->held_id, 64, timeout_ms < 0 ? -1 : timeout_ms);
+  return p->nheld;
 }
 
 #else /* !__linux__ */

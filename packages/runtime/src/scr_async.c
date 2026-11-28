@@ -5972,6 +5972,15 @@ static SCR_TL bool (*scr_net_io_fn)(void) = NULL;
 
 void scr_loop_set_net_io(bool (*io)(void)) { scr_net_io_fn = io; }
 
+/* The net unit's park: the loop's sleep taken by the unit's poller itself
+ * (scrp_park), which collects the batch in the same system call and holds
+ * it for the unit's next dispatch-top drain. Used only when the net poller
+ * fd is the one fd the sleep would poll; with any other wait source the
+ * sleep stays poll(2) over every unit's fd. */
+static SCR_TL void (*scr_net_park_fn)(int timeout_ms) = NULL;
+
+void scr_loop_set_net_park(void (*park)(int timeout_ms)) { scr_net_park_fn = park; }
+
 void scr_loop_set_net(bool (*pending)(void), void (*dispatch)(void), int (*pollfd)(void)) {
   scr_net_pending_fn = pending;
   scr_net_dispatch_fn = dispatch;
@@ -7475,6 +7484,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       struct pollfd fds[10];
 #endif
       int nfds = 0;
+      bool net_alone = false; /* fds[0] is the net poller and nothing else is watched */
       int evfds[2];
       int nev = evw && scr_events_pollfds_fn != NULL ? scr_events_pollfds_fn(evfds) : 0;
       for (int i = 0; i < nev; i++) {
@@ -7489,6 +7499,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
          * turn's top — the poll only decides how long to sleep. */
         int nfd = scr_net_pollfd_fn != NULL ? scr_net_pollfd_fn() : -1;
         if (nfd >= 0) {
+          net_alone = nfds == 0;
           fds[nfds].fd = nfd;
           fds[nfds].events = POLLIN;
           fds[nfds++].revents = 0;
@@ -7569,7 +7580,16 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
 #endif
       double wait = due > now ? due - now : 0;
       if (wait > 1e9) wait = 1e9; /* poll takes int ms */
-      (void)poll(fds, (nfds_t)nfds, (int)(wait + 0.999));
+      if (net_alone && nfds == 1 && scr_net_park_fn != NULL) {
+        /* One wait source, and it is a poller: its own wait wakes on exactly
+         * what poll(2) on its fd would, under the same timeout, and returns
+         * with the batch already collected. The order after the sleep is
+         * unchanged: due timers below, the batch at the next turn's net
+         * station. */
+        scr_net_park_fn((int)(wait + 0.999));
+      } else {
+        (void)poll(fds, (nfds_t)nfds, (int)(wait + 0.999));
+      }
       /* Consume queued child-exit events NOW (zero-timeout drain) — an
        * unconsumed event keeps the kqueue fd readable and would turn the
        * next poll into a busy spin while other children still run. The

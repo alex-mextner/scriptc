@@ -13,27 +13,30 @@ let dir = "";
 let bin = "";
 
 beforeAll(async () => {
-  dir = await mkdtemp(join(tmpdir(), "scriptc-fiber-stacks-"));
-  bin = join(dir, "fiber-stacks");
-  await execFileAsync("clang", [
-    "-std=c11",
-    "-O1",
-    "-Wall",
-    "-Wextra",
-    "-Wno-deprecated-declarations",
-    "-pthread",
-    ...(sanitize ? ["-fsanitize=address,undefined", "-DSCR_RC_AUDIT"] : []),
-    ...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
-    join(import.meta.dirname, "scr_async.test.c"),
-    // The gated async unit: the AsyncResource handle and its payload.
-    join(import.meta.dirname, "scr_async_dyn.c"),
-    ...EXECUTABLE_RUNTIME_SOURCES.filter((name) => name !== "scr_async.c").map((name) =>
-      join(import.meta.dirname, name),
-    ),
-    ...(process.platform === "linux" ? ["-lm"] : []),
-    "-o",
-    bin,
-  ]);
+	dir = await mkdtemp(join(tmpdir(), "scriptc-fiber-stacks-"));
+	bin = join(dir, "fiber-stacks");
+	await execFileAsync("clang", [
+		"-std=c11",
+		"-O1",
+		"-Wall",
+		"-Wextra",
+		"-Wno-deprecated-declarations",
+		"-pthread",
+		...(sanitize ? ["-fsanitize=address,undefined", "-DSCR_RC_AUDIT"] : []),
+		...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
+		join(import.meta.dirname, "scr_async.test.c"),
+		// The gated async unit: the AsyncResource handle and its payload.
+		join(import.meta.dirname, "scr_async_dyn.c"),
+		// The poller backends the park case drives (each is empty off its platform).
+		join(import.meta.dirname, "scr_loop_kqueue.c"),
+		join(import.meta.dirname, "scr_loop_epoll.c"),
+		...EXECUTABLE_RUNTIME_SOURCES.filter((name) => name !== "scr_async.c").map(
+			(name) => join(import.meta.dirname, name),
+		),
+		...(process.platform === "linux" ? ["-lm"] : []),
+		"-o",
+		bin,
+	]);
 });
 
 afterAll(async () => {
@@ -135,13 +138,14 @@ test("due timers run by deadline, then by creation, before the turn's immediates
 });
 
 test("a timer armed during a turn runs after that turn's immediates", async () => {
-  const result = await execFileAsync(bin, ["turnorder"]);
-  expect(result.stdout).toBe(
-    "a timer armed during a turn runs after that turn's immediates\n" +
-      "a timer armed by an I/O callback runs after that turn's immediates\n" +
-      "a timer armed by a startup tick runs before that turn's immediates\n",
-  );
-  expect(withoutContextWarning(result.stderr)).toBe("");
+	const result = await execFileAsync(bin, ["turnorder"]);
+	expect(result.stdout).toBe(
+		"a timer armed during a turn runs after that turn's immediates\n" +
+			"a timer armed by an I/O callback runs after that turn's immediates\n" +
+			"a timer armed by a startup tick runs before that turn's immediates\n" +
+			"a parked batch is dispatched at the net station, as a polled one is\n",
+	);
+	expect(withoutContextWarning(result.stderr)).toBe("");
 });
 
 // The queue's capacity is the white-box part: a program sees it only as

@@ -190,6 +190,73 @@ static void timer_armed_by_io_callback_waits_for_next_timers_phase(void) {
   puts("a timer armed by an I/O callback runs after that turn's immediates");
 }
 
+/* The net unit as the loop's one wait source: the sleep is the unit
+ * poller's park, and the batch it collected is dispatched at the net
+ * station of the next turn, after the timers that sleep made due, exactly
+ * as when the sleep is poll(2) and the station drains the kernel queue. A
+ * second wait source keeps the sleep in poll(2). */
+#include "scr_platform.h"
+#include <sys/socket.h>
+
+static ScrPoller *park_poller;
+static int park_pair[2], park_tag;
+static bool park_watched, park_delivered, park_slept;
+
+static bool park_pending(void) { return !park_delivered; }
+static int park_pollfd(void) { return scrp_poller_fd(park_poller); }
+static void park_sleep(int timeout_ms) {
+  park_slept = true;
+  (void)scrp_park(park_poller, timeout_ms);
+}
+static void park_station(void) {
+  if (!park_watched) {
+    /* Readable before it is watched: the sleep after this turn finds it. */
+    park_watched = true;
+    assert(scrp_watch_read(park_poller, park_pair[0], &park_tag, true));
+    return;
+  }
+  ScrPollerEvent evs[4];
+  int n = scrp_drain(park_poller, evs, 4);
+  if (n == 0) return;
+  assert(n == 1 && evs[0].udata == &park_tag && evs[0].events == SCRP_READABLE);
+  turn_note('o');
+  scrp_forget(park_poller, park_pair[0]);
+  park_delivered = true;
+}
+static void idle_station(void) {}
+
+static void run_parked_batch(bool with_park, bool second_source) {
+  park_poller = scrp_poller_new();
+  assert(park_poller != NULL);
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, park_pair) == 0);
+  assert(write(park_pair[1], "x", 1) == 1);
+  park_watched = park_delivered = park_slept = false;
+  turn_count = 0;
+  push_due_timer(timer_created_third, scr_now_ms() - 1); /* due when the first sleep returns */
+  scr_loop_set_net(park_pending, park_station, park_pollfd);
+  scr_loop_set_net_park(with_park ? park_sleep : NULL);
+  if (second_source) scr_loop_set_dgram(park_pending, idle_station, park_pollfd);
+  assert(!scr_loop_run(NULL));
+  scr_loop_set_net(NULL, NULL, NULL);
+  scr_loop_set_net_park(NULL);
+  scr_loop_set_dgram(NULL, NULL, NULL);
+  assert(!scr_exc_pending());
+  assert(turn_count == 2 && memcmp(turn_order, "co", 2) == 0);
+  close(park_pair[0]);
+  close(park_pair[1]);
+  scrp_poller_free(park_poller);
+}
+
+static void parked_batch_reaches_the_net_station(void) {
+  run_parked_batch(false, false);
+  assert(!park_slept);
+  run_parked_batch(true, false);
+  assert(park_slept);
+  run_parked_batch(true, true);
+  assert(!park_slept);
+  puts("a parked batch is dispatched at the net station, as a polled one is");
+}
+
 /* The startup checkpoint's ticks and microtasks are queued work when the
  * timers phase begins: a due timer a process.nextTick callback arms runs
  * before that turn's immediates ("nci"). Capturing the cutoff before the
@@ -717,6 +784,7 @@ int main(int argc, char **argv) {
     timer_armed_during_turn_waits_for_next_timers_phase();
     timer_armed_by_io_callback_waits_for_next_timers_phase();
     tick_armed_timer_runs_before_turn_immediates();
+    parked_batch_reaches_the_net_station();
     return 0;
   }
   if (argc > 1 && strcmp(argv[1], "destroy") == 0) {

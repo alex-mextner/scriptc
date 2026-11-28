@@ -9478,6 +9478,10 @@ static int scr_net_pollfd(void) {
   return scr_net_poller != NULL ? scrp_poller_fd(scr_net_poller) : -1;
 }
 
+static void scr_net_park(int timeout_ms) {
+  if (scr_net_poller != NULL) (void)scrp_park(scr_net_poller, timeout_ms);
+}
+
 bool scr_loop_io_take(void);
 bool scr_loop_io_more(void);
 void scr_loop_io_reopen(void);
@@ -9702,6 +9706,7 @@ void scr_net_install(void) {
   scr_atexit(scr_net_cleanup_atexit);
   scr_loop_set_net(&scr_net_pending, &scr_net_dispatch, &scr_net_pollfd);
   scr_loop_set_net_io(&scr_net_io);
+  scr_loop_set_net_park(&scr_net_park);
 }
 
 /* ── checked-dynamic handle dispatch (SCR_DYNH_NET_SOCKET ops) ─────────
