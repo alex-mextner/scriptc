@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -606,6 +606,129 @@ export function zero64(dst: Uint8Array, off: Int32): void {
       if (nm.status === 0) {
         expect(nm.stdout).not.toMatch(/\b_?(?:bzero|memset|memcpy|memmove)\b/);
       }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--lto-exports inlines a proven export into a foreign caller that --keep-exports refuses, with the same IR but the no-builtin attributes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-lto-exports-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const certPath = join(dir, "proofs.json");
+    const llPath = join(dir, "main.ll");
+    const source = `import type { Int32 } from "@scriptc/types";
+
+/** @checkfree */
+export function readOne(buf: Uint32Array, i: Int32): Int32 {
+  return buf[i]! | 0;
+}
+`;
+    await writeFile(entry, source);
+    const cert: ProofCert = {
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "prover", version: "0.1.0" },
+      modules: [
+        {
+          path: entry,
+          blake3: blake3Hex(source),
+          functions: [
+            {
+              name: "readOne",
+              span: spanOf(source, "export function readOne"),
+              claims: ["checkfree"],
+              accesses: [
+                {
+                  span: spanOf(source, "buf[i]"),
+                  kind: "typedArrayGet",
+                  receiver: "buf",
+                  width: 4,
+                  rule: "attested-i",
+                  indexRange: { min: 0, max: 1024 },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(certPath, JSON.stringify(cert, null, 2));
+    // A caller as another language's compiler emits it: no no-builtin
+    // attribute, and the module's own target.
+    const caller = join(dir, "caller.ll");
+    await writeFile(
+      caller,
+      `declare i32 @readOne(ptr, i32)
+define i32 @caller(ptr %buf) {
+  %r = call i32 @readOne(ptr %buf, i32 3)
+  ret i32 %r
+}
+`,
+    );
+
+    // The caller and the export in one module, as an LTO link has them,
+    // optimized by clang's pipeline.
+    const linked = async (ltoExports: boolean): Promise<{ ll: string; caller: string }> => {
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        keepExports: true,
+        proofsPath: certPath,
+        ltoExports,
+      });
+      if (!res.ok) {
+        throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+      const bc = join(dir, "main.bc");
+      const out = join(dir, "linked.ll");
+      execFileSync("clang", ["-Wno-override-module", "-c", "-emit-llvm", llPath, "-o", bc]);
+      execFileSync("clang", [
+        "-Wno-override-module",
+        "-O2",
+        "-S",
+        "-emit-llvm",
+        "-Xclang",
+        "-mlink-bitcode-file",
+        "-Xclang",
+        bc,
+        caller,
+        "-o",
+        out,
+      ]);
+      const optimized = await readFile(out, "utf8");
+      const body = /^define [^\n]*@caller\([\s\S]*?^\}/m.exec(optimized);
+      if (body === null) throw new Error(`no @caller in\n${optimized}`);
+      return { ll: await readFile(llPath, "utf8"), caller: body[0] };
+    };
+
+    const noBuiltins =
+      ' "no-builtin-memset" "no-builtin-bzero" "no-builtin-memcpy" "no-builtin-memmove"';
+    const stencil = await linked(false);
+    expect(stencil.ll).toContain(noBuiltins);
+    expect(stencil.caller).toMatch(/call [^\n]*@readOne\(/);
+
+    const lto = await linked(true);
+    expect(lto.caller).not.toMatch(/\bcall\b/);
+    expect(lto.caller).toMatch(/load i32/);
+    // Same symbol, ABI, proof elision and origins: the attributes are the
+    // only difference.
+    expect(lto.ll).toBe(stencil.ll.replaceAll(noBuiltins, ""));
+    expect(lto.ll).toMatch(/^define i32 @readOne\(ptr %a0, i32 %a1\)/m);
+    expect(lto.ll).toContain("; scriptc.origin.v1 ");
+    expect(extractFn(lto.ll, "readOne")).not.toContain("bytes.index.invalid");
+
+    // An LTO export is LLVM IR: no object scriptc assembles can drop the
+    // stencil attributes, and the flag keeps no exports by itself.
+    for (const refused of [
+      { outputKind: "obj", keepExports: true, outPath: join(dir, "main.o") },
+      { outputKind: "llvm", outPath: llPath },
+    ] as const) {
+      const res = await compile(entry, { outDir: dir, ltoExports: true, ...refused });
+      const messages = res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n");
+      expect(messages).toContain("--lto-exports");
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

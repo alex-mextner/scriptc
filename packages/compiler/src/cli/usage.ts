@@ -42,6 +42,7 @@ export const CLI_OPTIONS = {
   define: { type: "string", multiple: true },
   "shape-overlay": { type: "boolean" },
   "keep-exports": { type: "boolean", default: false },
+  "lto-exports": { type: "boolean", default: false },
   proofs: { type: "string" },
   "require-proofs": { type: "boolean", default: false },
   "provenance-sources": { type: "boolean", default: false },
@@ -495,7 +496,22 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
         term: "--keep-exports",
         help: [
           "keep entry-module exported functions alive and emit them as",
-          "global symbols with native scalar ABI (--emit=obj/asm/llvm)",
+          "global symbols with native scalar ABI (--emit=obj/asm/llvm);",
+          "no function may call a compiler-synthesized memset/memcpy,",
+          "as copy-and-patch stencils require",
+        ],
+      },
+    ],
+  },
+  "lto-exports": {
+    entries: [
+      {
+        term: "--lto-exports",
+        help: [
+          "--keep-exports for LLVM IR that is linked into its callers",
+          "by LTO (--emit=llvm only): the exports inline into callers of",
+          "any language, and LLVM may call memset/memcpy from them, so",
+          "they are never copy-and-patch stencils",
         ],
       },
     ],
@@ -778,6 +794,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "define",
   "shape-overlay",
   "keep-exports",
+  "lto-exports",
   "proofs",
   "require-proofs",
   "provenance-sources",
