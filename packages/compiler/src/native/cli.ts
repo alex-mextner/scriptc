@@ -10,6 +10,7 @@ import {
 } from "../backend/runtime-pack-native.js";
 import { mergeNativeProfiles } from "../backend/native-tools.js";
 import { noLinkFeatures } from "../backend/native-link-info-core.js";
+import { objectTargetEnvironment } from "../backend/targets.js";
 import "../backend/native-codegen-server.js";
 import { setDeclarationRoot } from "../frontend/dts-paths.js";
 import { setFrontendDisposedHook } from "../frontend/dispose-hook.js";
@@ -84,9 +85,12 @@ async function main(): Promise<number> {
   const manifestPath = process.env["SCRIPTC_TOOLCHAIN"] ?? process.execPath + ".json";
   let compiler: NativeCompiler | null = null;
   let cache: ReturnType<typeof openNativeCache> = null;
-  const getCompiler = (): NativeCompiler => {
+  const getCompiler = (forObjectIR = false): NativeCompiler => {
     if (compiler !== null) return compiler;
-    const toolchain = loadNativeToolchain(manifestPath, process.env);
+    const toolchain = loadNativeToolchain(
+      manifestPath,
+      forObjectIR ? objectTargetEnvironment(process.env) : process.env,
+    );
     if (toolchain.declarationsRoot !== undefined) setDeclarationRoot(toolchain.declarationsRoot);
     setCompilerReleaseVersion(toolchain.compilerVersion);
     cache = openNativeCache((path, harden) => compilerNativePrivateDirectory(path, harden));
@@ -134,7 +138,9 @@ async function main(): Promise<number> {
     analyze: (entry, options) =>
       withCheckerFallback(() => runCompilerTask(() => getCompiler().analyzeCached(entry, options))),
     compile: (entry, options) =>
-      withCheckerFallback(() => runCompilerTask(() => getCompiler().compile(entry, options))),
+      withCheckerFallback(() =>
+        runCompilerTask(() => getCompiler(options.reportLlvmTarget).compile(entry, options)),
+      ),
     compileLibrary: (options) =>
       withCheckerFallback(() => runCompilerTask(() => getCompiler().compileLibrary(options))),
     resolveProvenanceSources: async (entry) => {

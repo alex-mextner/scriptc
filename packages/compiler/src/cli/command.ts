@@ -350,13 +350,15 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (
     values.print !== undefined &&
     values.print !== "native-link-info" &&
+    values.print !== "llvm-target" &&
     values.print !== "diagnostics"
   ) {
     fail(
-      `unknown print kind "${values.print}" (supported: native-link-info, diagnostics)\n\n${USAGE}`,
+      `unknown print kind "${values.print}" (supported: native-link-info, llvm-target, diagnostics)\n\n${USAGE}`,
     );
   }
   const printNativeLinkInfo = values.print === "native-link-info";
+  const printLlvmTarget = values.print === "llvm-target";
   const printDiagnostics = values.print === "diagnostics";
   if (printDiagnostics && command === "run") {
     fail(`--print=diagnostics is a build/coverage option\n\n${USAGE}`);
@@ -459,6 +461,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
   if (printNativeLinkInfo && values.emit !== undefined && values.emit !== "obj") {
     fail(`--print=native-link-info requires --emit=obj\n\n${USAGE}`);
+  }
+  if (printLlvmTarget && (command !== "build" || values.emit !== "llvm")) {
+    fail(`--print=llvm-target requires build --emit=llvm\n\n${USAGE}`);
   }
   if (externalTypeArgs.length > 0 && command !== "coverage") {
     fail(`--external-types is a coverage-only option\n\n${USAGE}`);
@@ -680,6 +685,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
   );
 
   let nativeLinkInfo: object | undefined;
+  let llvmTriple: string | undefined;
   let diagnosticsEnvelope: object | undefined;
   const build = async (): Promise<string> => {
     const result = await host.compile(input, {
@@ -721,6 +727,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values["shape-overlay"] === false ? { shapeOverlay: false } : {}),
       ...(ffiProfilePath !== undefined ? { ffiProfilePath } : {}),
       ...(printNativeLinkInfo ? { nativeLinkInfo: true } : {}),
+      ...(printLlvmTarget ? { reportLlvmTarget: true } : {}),
       ...(values["keep-exports"] || values["lto-exports"] ? { keepExports: true } : {}),
       ...(values["lto-exports"] ? { ltoExports: true } : {}),
       ...(values["artifact-origins"] ? { artifactOrigins: true } : {}),
@@ -793,6 +800,8 @@ async function main(args: string[], host: CliHost): Promise<number> {
       if (!values["keep-llvm"]) rmSync(result.artifact.translationUnitPath, { force: true });
     } else if (result.artifact.kind === "obj") {
       nativeLinkInfo = result.artifact.nativeLinkInfo;
+    } else if (result.artifact.kind === "llvm") {
+      llvmTriple = result.artifact.llvmTriple;
     }
     return result.artifact.path;
   };
@@ -805,6 +814,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
 
   if (printDiagnostics) {
     process.stdout.write(`${JSON.stringify(diagnosticsEnvelope, null, 2)}\n`);
+  } else if (printLlvmTarget) {
+    if (!llvmTriple) throw new Error("compiler returned textual LLVM without its requested target");
+    process.stdout.write(`${JSON.stringify({ llvmTriple })}\n`);
   } else if (printNativeLinkInfo) {
     if (nativeLinkInfo === undefined) throw new Error("internal native-link-info state");
     // Keep stdout pure JSON for tooling; the ordinary artifact path is in

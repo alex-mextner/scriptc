@@ -757,6 +757,14 @@ export function selectNativeTarget(
   return target;
 }
 
+/** A Zig glibc version selects linker inputs, not a different relocatable ELF ABI.
+ * Only object-IR consumers discard that suffix; pack/link admission still checks it. */
+export function objectTargetEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const raw = env["SCRIPTC_TARGET"] ?? "";
+  const abi = raw.replace(/(-linux-gnu)\.\d+\.\d+(?:\.\d+)?$/, "$1");
+  return abi === raw ? env : { ...env, SCRIPTC_TARGET: abi };
+}
+
 /** Select only a fully described scriptc target. LLVM accepting an arbitrary
  * triple is never evidence of its object ABI, runtime pack, link, or run. */
 export function nativeCodegenTarget(
