@@ -648,7 +648,14 @@ export class NativeCompiler {
       timing("llvm-write");
       if (outputKind === "llvm") {
         renameSync(stagedOutput, output);
-        return { ok: true, artifact: { kind: "llvm", path: output } };
+        return {
+          ok: true,
+          artifact: {
+            kind: "llvm",
+            path: output,
+            ...(options.reportLlvmTarget && { llvmTriple: target.llvmTriple }),
+          },
+        };
       }
       const object =
         outputKind === "exe"

@@ -144,6 +144,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
         help: [
           "print machine-readable metadata instead of the output path",
           "(native-link-info implies --emit=obj and never links;",
+          "llvm-target reports the lowered object ABI triple for --emit=llvm;",
           "diagnostics prints the versioned JSON diagnostics",
           "envelope for build and coverage)",
         ],

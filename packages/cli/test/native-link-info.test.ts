@@ -47,6 +47,37 @@ test("print option validation is explicit", async () => {
   await expect(cli(["run", entry, "--print=native-link-info"])).rejects.toMatchObject({
     stderr: expect.stringContaining("is a build option"),
   });
+  await expect(cli(["build", entry, "--print=llvm-target", "--emit=obj"])).rejects.toMatchObject({
+    stderr: expect.stringContaining("requires build --emit=llvm"),
+  });
+});
+
+test.each([
+  ["aarch64-linux-gnu.2.28", "aarch64-unknown-linux-gnu"],
+  ["x86_64-linux-gnu.2.28", "x86_64-unknown-linux-gnu"],
+  ["wasm32-wasi", "wasm32-unknown-wasi"],
+])("textual object input reports the target it lowered for: %s", async (requested, llvmTriple) => {
+  const { dir, entry } = await fixture();
+  await writeFile(entry, "export function answer(): number { return 42; }\n");
+  const ir = join(dir, "answer.ll");
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [
+      "--import",
+      tsxLoader,
+      cliEntry,
+      "build",
+      entry,
+      "--emit=llvm",
+      "--keep-exports",
+      "--print=llvm-target",
+      "-o",
+      ir,
+    ],
+    { env: { ...process.env, SCRIPTC_TARGET: requested } },
+  );
+  expect(JSON.parse(stdout)).toEqual({ llvmTriple });
+  expect(await readFile(ir, "utf8")).toContain("@answer(");
 });
 
 describe.runIf(supported)("macOS arm64 native link info", () => {

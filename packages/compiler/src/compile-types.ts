@@ -135,6 +135,8 @@ export interface CompileBaseOptions {
   /** Attach the machine-readable external link recipe to an object result.
    * Valid only with outputKind "obj"; it never invokes a linker. */
   nativeLinkInfo?: boolean;
+  /** Report the canonical target used to lower textual LLVM for an external object compiler. */
+  reportLlvmTarget?: boolean;
   /** `--tier` (frontend/tier-analysis.ts). "static-only" keeps every demotion
    * request a refusal (design invariant I2). Until demotion lands both modes
    * compile exactly as before. */
@@ -188,7 +190,7 @@ export interface CompileRequestOptions extends CompileBaseOptions {
 
 export type CompileArtifact =
   | { kind: "ir"; path: string }
-  | { kind: "llvm"; path: string }
+  | { kind: "llvm"; path: string; llvmTriple?: string }
   | { kind: "asm"; path: string }
   | { kind: "obj"; path: string; nativeLinkInfo?: NativeLinkInfo }
   | {

@@ -134,6 +134,8 @@ import { privateSiblingPath } from "./backend/build-cache.js";
 import {
   nativeCodegenTarget,
   nativeCodegenTargetRefusal,
+  objectTargetEnvironment,
+  type NativeTargetSpec,
   staticLinkRefusal,
 } from "./backend/targets.js";
 import { windowsSubsystemLinkerArgs, type WindowsSubsystem } from "./backend/targets.js";
@@ -1265,6 +1267,7 @@ async function prepareExecutableInput(
   buildPlatform: string,
   timing: CompilationTiming,
   warningSink?: CompileWarningSink,
+  objectTarget?: NativeTargetSpec,
 ): Promise<PreparedExecutable | CompileRequestResult> {
   const outputKind = opts.outputKind ?? "exe";
   // The frontend loads of one build — the island decision's reload and every
@@ -1395,7 +1398,7 @@ async function prepareExecutableInput(
     let llvm: string | readonly string[];
     try {
       llvm = emitLlvmModuleSource(mod, {
-        targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+        targetTriple: objectTarget?.llvmTriple ?? process.env["SCRIPTC_TARGET"] ?? "",
         ...debugOptions,
         positionSources: sourceTexts,
         ...(outputKind === "llvm" ? { sourceOrigins: true } : {}),
@@ -1403,7 +1406,7 @@ async function prepareExecutableInput(
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
         ...traceOptions,
         ...(await readFunctionLayout(opts)),
-        pointerBits: buildPlatform === "wasi" ? 32 : 64,
+        pointerBits: objectTarget?.pointerBits ?? (buildPlatform === "wasi" ? 32 : 64),
         wasi: buildPlatform === "wasi",
         runtimeAbiMarker: outputKind === "obj" && opts.keepExports !== true,
         ...(opts.keepExports === true ? { keepExports: true, omitMain: true } : {}),
@@ -1435,6 +1438,14 @@ async function prepareExecutableInput(
       await mkdir(dirname(opts.outPath), { recursive: true });
       await writeTextParts(opts.outPath, llvm);
       timing("llvm-write");
+      return {
+        ok: true,
+        artifact: {
+          kind: "llvm",
+          path: opts.outPath,
+          ...(objectTarget && { llvmTriple: objectTarget.llvmTriple }),
+        },
+      };
     } else {
       try {
         await emitNativeArtifact({
@@ -2178,6 +2189,24 @@ async function compileTracked(
       proofsCacheKey = { hash: "none", requireProofs };
     }
   }
+  let objectTarget: NativeTargetSpec | undefined;
+  if (opts.reportLlvmTarget) {
+    const selected = nativeCodegenTarget(objectTargetEnvironment(process.env));
+    if (outputKind !== "llvm" || !selected) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            `cannot report an LLVM object target for ${process.env["SCRIPTC_TARGET"] ?? "host"} with --emit=${outputKind}`,
+            entryPath,
+          ),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+    objectTarget = selected;
+  }
   let buildPlatform: string;
   if (outputKind === "exe") {
     // Target semantics are needed before choosing the helper/runtime-pack
@@ -2200,7 +2229,7 @@ async function compileTracked(
     }
   } else {
     try {
-      buildPlatform = sourceTargetPlatform();
+      buildPlatform = objectTarget?.platform ?? sourceTargetPlatform();
     } catch (err) {
       return {
         ok: false,
@@ -2241,7 +2270,7 @@ async function compileTracked(
   const targetCpuRefusal = targetCpuTargetRefusal(
     opts.targetCpu,
     buildPlatform,
-    nativeCodegenTarget()?.architecture ?? process.arch,
+    (objectTarget ?? nativeCodegenTarget())?.architecture ?? process.arch,
   );
   if (targetCpuRefusal !== null) {
     return {
@@ -2604,7 +2633,15 @@ async function compileTracked(
           frontendInputs,
           warningSink,
         )
-      : await prepareExecutableInput(entryPath, opts, ffi, buildPlatform, timing, warningSink);
+      : await prepareExecutableInput(
+          entryPath,
+          opts,
+          ffi,
+          buildPlatform,
+          timing,
+          warningSink,
+          objectTarget,
+        );
   if ("ok" in prepared) return prepared;
   const buildSources: BuildSources = {
     llvmPath: prepared.llvmPath,
