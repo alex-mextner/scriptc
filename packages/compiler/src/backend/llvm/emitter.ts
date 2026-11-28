@@ -2753,6 +2753,7 @@ export class LlEmitter {
         ? new ProofCertIndex(
             options.proofCert,
             options.positionSources ?? options.debugSources ?? new Map(),
+            mod.classes,
           )
         : null;
     this.requireProofs = options.requireProofs === true || this.proofCertIndex !== null;
