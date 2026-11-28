@@ -115,6 +115,32 @@ static void an_undrained_descriptor_is_reported_again(void) {
   puts("an undrained descriptor is reported again");
 }
 
+/* Closing the watch must unregister, not close the caller's descriptor.
+ * Keep another registration alive so any report of the closed watch would
+ * still be collected by the real loop. */
+static void a_closed_watch_leaves_its_descriptor_open_and_unwatched(void) {
+  int closed[2], live[2];
+  pair(closed);
+  pair(live);
+  Wake a = {.fd = closed[0]}, b = {.fd = live[0]};
+  a.w = scr_net_fd_watch_new(wake_ready, &a);
+  b.w = scr_net_fd_watch_new(wake_ready, &b);
+  assert(scr_net_fd_watch_arm(a.w, closed[0]));
+  assert(scr_net_fd_watch_arm(b.w, live[0]));
+  scr_net_fd_watch_free(a.w);
+  put(closed[1]);
+  put(live[1]);
+  run();
+  assert(a.calls == 0 && b.calls == 1);
+  assert(take(closed[0]));
+  scr_net_fd_watch_free(b.w);
+  close(closed[0]);
+  close(closed[1]);
+  close(live[0]);
+  close(live[1]);
+  puts("a closed watch leaves its descriptor open and unwatched");
+}
+
 /* Two watchers ready in one batch. Whichever runs first stops the other,
  * closes its descriptor, gives that number to a new descriptor that is not
  * readable and arms the other's own token on it. The batch's report for
@@ -280,6 +306,7 @@ int main(void) {
   scr_init();
   a_readable_descriptor_ends_the_sleep();
   an_undrained_descriptor_is_reported_again();
+  a_closed_watch_leaves_its_descriptor_open_and_unwatched();
   a_report_of_a_closed_registration_reaches_nobody();
   a_killed_peer_is_seen_without_a_wake();
   return 0;

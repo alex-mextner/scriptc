@@ -1252,7 +1252,9 @@ ScrNetFdWatch *scr_net_fd_watch_new(ScrNetFdReady ready, void *ctx) {
 
 void scr_net_fd_watch_disarm(ScrNetFdWatch *w) {
   if (w->fd < 0) return;
-  scrp_forget(scr_net_poller, w->fd);
+  /* The caller keeps this fd open, so remove the read interest explicitly.
+   * The close-path helper may rely on close(2) to remove it. */
+  (void)scrp_watch_read(scr_net_poller, w->fd, NULL, false);
   w->fd = -1;
   if (w->prev != NULL) w->prev->next = w->next;
   else scr_net_fdws = w->next;
