@@ -889,7 +889,7 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       },
     ],
     positionals: [],
-    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm"],
+    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "proofs", "require-proofs"],
     toleratedOptions: [
       "libnode",
       "shape-overlay",

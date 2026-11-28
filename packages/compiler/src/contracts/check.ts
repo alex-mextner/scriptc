@@ -190,14 +190,30 @@ function baseName(file: string): string {
   return slash >= 0 ? file.slice(slash + 1) : file;
 }
 
+const EMPTY_ANNOTATIONS: ContractAnnotations = {
+  functions: new Map(),
+  bindings: new Map(),
+  fields: new Map(),
+  acyclic: [],
+  classes: new Map(),
+  inlineArrays: new Map(),
+  singleOwner: new Map(),
+  diagnostics: [],
+  count: 0,
+};
 export function checkContracts(
   mod: IrModule,
-  annotations: ContractAnnotations,
+  annotations: ContractAnnotations | undefined,
   sourceTexts: ReadonlyMap<string, string>,
   proofs?: ProofCheckOptions,
 ): ContractCheckResult {
   // Range proofs are keyed by node identity: check the module emission sees.
-  const checker = new ContractChecker(unshareNodes(mod), annotations, sourceTexts, proofs);
+  const checker = new ContractChecker(
+    unshareNodes(mod),
+    annotations ?? EMPTY_ANNOTATIONS,
+    sourceTexts,
+    proofs,
+  );
   return checker.run();
 }
 

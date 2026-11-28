@@ -6,6 +6,7 @@ import { expect, test } from "vitest";
 import {
   blake3Hex,
   compile,
+  compileLibrary,
   PROOF_CERT_SCHEMA,
   type ProofCert,
   type ProofSpan,
@@ -256,6 +257,92 @@ export function plainRead(buf: Uint32Array, i: Int32): number {
       expect(staleRes.diagnostics.some((d) => d.code === "SC7005")).toBe(true);
       expect(staleRes.diagnostics[0]!.message).toMatch(/stale.*BLAKE3/i);
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("static libraries consume exact-source certificates and do not replay stale proof output", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-library-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "lib.ts");
+    const profilePath = join(dir, "profile.json");
+    const proofsPath = join(dir, "proofs.json");
+    const source = `import type { Int32 } from "@scriptc/types";
+/** @checkfree */
+function loadOne(buf: Uint32Array, i: Int32): number { return buf[i]!; }
+export function read(i: number): number { return loadOne(new Uint32Array(1), i | 0); }
+`;
+    await writeFile(entry, source);
+    await writeFile(
+      profilePath,
+      JSON.stringify({
+        profile_format: 1,
+        name: "proof-library",
+        entry: "lib.ts",
+        emission: "llvm",
+        abi: {
+          prefix: "proof_",
+          init_symbol: "proof_init",
+          sink_register_symbol: "proof_set_panic_sink",
+          collect_symbol: null,
+          result_reset_symbol: null,
+        },
+        exports: [{ export: "read", symbol: "proof_read", params: ["f64"], returns: "f64" }],
+      }),
+    );
+    const opts = { profilePath, outDir: dir };
+    const missing = await compileLibrary({ ...opts, requireProofs: true });
+    if (missing.ok) throw new Error("library accepted unattested CheckFree");
+    expect(
+      missing.diagnostics.map((d) => d.code),
+      JSON.stringify(missing.diagnostics),
+    ).toContain("SC7005");
+
+    const cert: ProofCert = {
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "prover", version: "0.1.0" },
+      modules: [
+        {
+          path: entry,
+          blake3: blake3Hex(source),
+          functions: [
+            {
+              name: "loadOne",
+              span: spanOf(source, "function loadOne"),
+              claims: ["checkfree"],
+              accesses: [
+                {
+                  span: spanOf(source, "buf[i]"),
+                  kind: "typedArrayGet",
+                  receiver: "buf",
+                  width: 4,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(proofsPath, JSON.stringify(cert));
+    const built = await compileLibrary({ ...opts, proofsPath });
+    if (!built.ok) throw new Error(JSON.stringify(built.diagnostics));
+    const llvm = await readFile(built.llvmPath, "utf8");
+    expect(llvm).toMatch(/define [^\n]*@proof_init\(/);
+    expect(extractFn(llvm, "loadOne")).not.toContain("bytes.index.invalid");
+    await writeFile(proofsPath, "{}");
+    const invalid = await compileLibrary({ ...opts, proofsPath });
+    if (invalid.ok) throw new Error("library reused output for a different certificate");
+    expect(invalid.diagnostics.map((d) => d.code)).toContain("SC7005");
+    await writeFile(proofsPath, JSON.stringify(cert));
+
+    await writeFile(entry, `${source} `);
+    const stale = await compileLibrary({ ...opts, proofsPath });
+    if (stale.ok) throw new Error("library reused stale certificate output");
+    expect(
+      stale.diagnostics.some((d) => d.code === "SC7005" && /stale.*BLAKE3/i.test(d.message)),
+    ).toBe(true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

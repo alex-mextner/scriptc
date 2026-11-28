@@ -32,6 +32,7 @@ import { nodeIslandOptionsKey } from "./node-islands/policy.js";
 import { installNodeIslandBuildHost } from "./node-islands/host-node.js";
 import {
   prepareLibrary,
+  libraryProofOptions,
   libraryLocalizeSymbols,
   libraryWasmExports,
   libraryWasmRefusal,
@@ -3093,6 +3094,9 @@ async function compileLibraryTracked(
     }
   }
 
+  const proofOptions = libraryProofOptions(profile, opts);
+  if (!proofOptions.ok) return proofOptions;
+  const { proofs } = proofOptions;
   const cacheRoot =
     provenanceSources() === null ? await prepareBuildCacheRoot(buildCacheRoot()) : null;
   const earlyCacheOptions: EarlyLibraryCacheOptions = {
@@ -3107,6 +3111,7 @@ async function compileLibraryTracked(
     compiler: [process.env["SCRIPTC_CC"] ?? "clang"],
     nodeVersion: process.version,
     implementation: await libraryFrontendImplementationFingerprint(),
+    ...(proofs !== undefined ? { proofs: proofs.proofCert?.certHash ?? "none" } : {}),
   };
   const earlyHit = await readEarlyLibraryCache(
     cacheRoot,
@@ -3164,6 +3169,7 @@ async function compileLibraryTracked(
     buildPlatform,
     nodeFrontend,
     timing,
+    proofs,
   );
   if (!prepared.ok) return prepared;
   const { mod, sourceTexts, sidecarJson } = prepared;
@@ -3184,6 +3190,7 @@ async function compileLibraryTracked(
       objectAudit: opts.sanitize === true,
       sanitizeAttributes: opts.sanitize === true,
       timing,
+      ...(proofs !== undefined ? { ...proofs, positionSources: sourceTexts } : {}),
       ...inlineRcOption(profile.optimization, opts.sanitize === true),
       // A dev library carries the sources a dev executable does, so native
       // debuggers and stack frames name the TypeScript lines.

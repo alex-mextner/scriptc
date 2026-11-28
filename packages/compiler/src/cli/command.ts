@@ -281,6 +281,8 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values.out ? { outPath: resolve(values.out) } : {}),
       emitIr: values["emit-ir"],
       sanitize: values.sanitize,
+      ...(values.proofs !== undefined ? { proofsPath: resolve(values.proofs) } : {}),
+      ...(values["require-proofs"] ? { requireProofs: true } : {}),
     });
     if (!result.ok) {
       const color = process.stderr.isTTY ?? false;

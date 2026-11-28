@@ -1,5 +1,5 @@
 import { dirname, resolve } from "node:path";
-import type { CompileFailure } from "../compile-types.js";
+import type { CompileFailure, CompileLibraryOptions } from "../compile-types.js";
 import { frontendDisposed } from "../frontend/dispose-hook.js";
 import {
   fenceSpeculativeWasiFunctions,
@@ -58,7 +58,35 @@ import {
 } from "../ir/ir.js";
 import { moduleLibAsyncSurface, moduleLibNondeterministicSurface } from "./ir-policy.js";
 import { validateModule } from "../ir/validate.js";
-import { checkContracts } from "../contracts/check.js";
+import { checkContracts, type ProofCheckOptions } from "../contracts/check.js";
+import { loadProofCertFile } from "../contracts/proof-cert.js";
+
+/** Decode the certificate once, before the library checks any cached output. */
+export function libraryProofOptions(
+  profile: LibraryProfile,
+  options: CompileLibraryOptions,
+): { ok: true; proofs?: ProofCheckOptions } | CompileFailure {
+  if (options.proofsPath === undefined) {
+    return options.requireProofs === true
+      ? { ok: true, proofs: { requireProofs: true } }
+      : { ok: true };
+  }
+  const loaded = loadProofCertFile(options.proofsPath);
+  if (!loaded.ok) {
+    const diagnostic: ScrDiagnostic = {
+      code: "SC7005",
+      loc: { file: profile.entry, start: 0, end: 0 },
+      message: `invalid proof certificate: ${loaded.error}`,
+      hint: "regenerate the proof certificate with its prover and pass a valid scriptc-proof-cert/v1 JSON file",
+    };
+    return {
+      ok: false,
+      diagnostics: decorateLibraryRefusals([diagnostic], profile),
+      sourceTexts: new Map(),
+    };
+  }
+  return { ok: true, proofs: { proofCert: loaded.loaded, requireProofs: true } };
+}
 
 /** The marshalling-class fit over IR types (design §4.2 + the ratified
  * integer plumbing classes): number is every f64-backed class, bool/string
@@ -540,6 +568,7 @@ export function prepareLibrary(
   buildPlatform: string,
   createFrontend: FrontendFactory,
   timing: (phase: string, detail?: Record<string, unknown>) => void = () => {},
+  proofs?: ProofCheckOptions,
 ): PreparedLibrary | CompileFailure {
   const entryPath = profile.entry;
   // Library and executable graphs share automatic package eligibility.
@@ -693,8 +722,8 @@ export function prepareLibrary(
   const fenced = evaluateLibraryFences(mod, profile);
   if (fenced.length > 0) return fail(fenced);
   mod.lib = resolved.lib;
-  if (lowered.contracts) {
-    const checked = checkContracts(mod, lowered.contracts, sourceTexts);
+  if (lowered.contracts || proofs !== undefined) {
+    const checked = checkContracts(mod, lowered.contracts, sourceTexts, proofs);
     timing("contracts");
     if (checked.diagnostics.length > 0) return fail(checked.diagnostics);
     if (checked.contracts) mod.contracts = checked.contracts;
