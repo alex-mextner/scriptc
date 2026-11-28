@@ -1398,6 +1398,7 @@ async function prepareExecutableInput(
         targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
         ...debugOptions,
         positionSources: sourceTexts,
+        ...(outputKind === "llvm" ? { sourceOrigins: true } : {}),
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
         ...traceOptions,
         ...(await readFunctionLayout(opts)),

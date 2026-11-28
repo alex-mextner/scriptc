@@ -659,6 +659,7 @@ export function prepareNativeExecutable(
             ? { debugSources: prepared.sourceTexts }
             : {}),
           positionSources: prepared.sourceTexts,
+          ...(outputKind === "llvm" ? { sourceOrigins: true } : {}),
           ...(options.fromLowered === undefined
             ? {}
             : { positionSourceLoader: sourceTextLoader() }),
