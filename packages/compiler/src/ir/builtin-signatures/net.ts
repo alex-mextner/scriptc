@@ -49,6 +49,14 @@ export const netSignatures = defineLibFnSignatures({
    * emit); net.serverPort is the composed `server.address().port` read.
    * net.connect's host argument is a string ("localhost" pins to
    * 127.0.0.1 — SEMANTICS.md); the connect callback is once('connect'). */
+  /** @scriptc/experimental descriptorWatch* (scr_net.c ScrNetFdWatch): read
+   * readiness of a descriptor the program owns, on the net unit's poller.
+   * The callback MOVES into the watch and is released by the close; the
+   * watch is named by a positive integer id (0: none was made). */
+  "net.fdWatchOpen": { argTypes: [{ kind: "func", params: [], ret: VOID }], result: F64 },
+  "net.fdWatchArm": { argTypes: [F64, F64], result: BOOL },
+  "net.fdWatchDisarm": { argTypes: [F64], result: VOID },
+  "net.fdWatchClose": { argTypes: [F64], result: VOID },
   "net.createServer": { argTypes: [], result: NETSERVER_T },
   "net.createServerCb": { argTypes: [null], result: NETSERVER_T },
   "net.listen": { argTypes: [NETSERVER_T, F64], result: VOID },

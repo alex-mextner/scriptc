@@ -184,6 +184,35 @@ export declare function probeFire(
   ...args: (number | bigint)[]
 ): void;
 
+
+/** Opens a watch that calls `ready` while a file descriptor the program
+ * owns reads ready. Returns the watch, a positive integer, or 0 when none
+ * could be made. The watch starts disarmed and is reused: arm, disarm and
+ * arm it again as often as needed, then close it.
+ *
+ * scriptc registers the descriptor with the event loop's own poller (kqueue,
+ * epoll) and never reads, writes or closes it: an eventfd, a pidfd, a
+ * kqueue, a socket. `ready` runs on the loop's thread, once per loop turn
+ * while the descriptor still reads ready, so it must drain the descriptor
+ * (or disarm) to stop being called. It may arm, disarm and close any watch,
+ * its own included. Under Node.js and Bun every descriptorWatch function
+ * throws: they have no such registration. */
+export declare function descriptorWatchOpen(ready: () => void): number;
+
+/** Arms `watch` on `fd`; an armed watch keeps the program running. Arming a
+ * watch armed on the same descriptor changes nothing; on another descriptor
+ * it moves the watch. Returns false when `watch` is not an open watch, `fd`
+ * is not a descriptor number, or the poller refuses the registration. */
+export declare function descriptorWatchArm(watch: number, fd: number): boolean;
+
+/** Disarms `watch`: no call of `ready` follows for that descriptor,
+ * including for readiness already collected. Call it before closing the
+ * descriptor. Nothing happens when the watch is disarmed or not open. */
+export declare function descriptorWatchDisarm(watch: number): void;
+
+/** Disarms `watch` and releases it and its callback. Nothing happens when
+ * the watch is not open. */
+export declare function descriptorWatchClose(watch: number): void;
 /** Computes one value per chunk of the indices `0 .. count` and folds the
  * values from left to right in chunk order:
  * `combine(... combine(combine(initial, part(c0)), part(c1)) ..., part(cn))`.

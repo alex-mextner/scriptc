@@ -514,6 +514,14 @@ ScrNetFdWatch *scr_net_fd_watch_new(ScrNetFdReady ready, void *ctx);
 bool scr_net_fd_watch_arm(ScrNetFdWatch *w, int fd);
 void scr_net_fd_watch_disarm(ScrNetFdWatch *w);
 void scr_net_fd_watch_free(ScrNetFdWatch *w);
+/* The same watch for compiled programs (@scriptc/experimental): the token is
+ * a positive integer id, 0 when none could be made, and `ready` MOVES in and
+ * is released by the close. An id that names no open watch arms nothing
+ * (false) and is disarmed and closed as a no-op. */
+double scr_net_fd_watch_open(ScrClosure *ready /*moves*/);
+bool scr_net_fd_watch_arm_id(double id, double fd);
+void scr_net_fd_watch_disarm_id(double id);
+void scr_net_fd_watch_close_id(double id);
 /* Registers the netSocket handle-dispatch ops (SCR_DYNH_NET_SOCKET) —
  * emitted main() calls this alongside scr_net_install exactly when the
  * net unit is linked, so the always-linked dyn core never references

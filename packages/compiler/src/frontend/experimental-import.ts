@@ -22,7 +22,11 @@ export type ExperimentalMember =
   | "popcnt64"
   | "ctz64"
   | "probeEnabled"
-  | "probeFire";
+  | "probeFire"
+  | "descriptorWatchOpen"
+  | "descriptorWatchArm"
+  | "descriptorWatchDisarm"
+  | "descriptorWatchClose";
 
 /** The @scriptc/experimental export an identifier is a named-import binding of. */
 export function experimentalImportOf(
@@ -53,7 +57,11 @@ export function experimentalImportOf(
     member === "popcnt64" ||
     member === "ctz64" ||
     member === "probeEnabled" ||
-    member === "probeFire"
+    member === "probeFire" ||
+    member === "descriptorWatchOpen" ||
+    member === "descriptorWatchArm" ||
+    member === "descriptorWatchDisarm" ||
+    member === "descriptorWatchClose"
     ? member
     : null;
 }

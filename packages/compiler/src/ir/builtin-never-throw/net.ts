@@ -2,6 +2,14 @@ import type { IrLibFn } from "../builtin-signatures.js";
 
 /** The builtins in the net module decided never to throw. */
 export const netNeverThrow: readonly IrLibFn[] = [
+  // The descriptor watch stores the callback and registers, unregisters or
+  // frees a poller registration; the callback runs later, from the loop's
+  // dispatch. A refused registration answers false and an id that names no
+  // watch is a no-op.
+  "net.fdWatchOpen",
+  "net.fdWatchArm",
+  "net.fdWatchDisarm",
+  "net.fdWatchClose",
   // scr_net_server_listeners and scr_http_server_listeners copy the event's
   // listener list into a new array of the registered functions; running out
   // of memory ends the process.

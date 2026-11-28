@@ -1940,6 +1940,9 @@ export const LIB_FN_SYMS: Record<string, string> = {
   // writes borrow their payloads; the *Dyn chunk forms and setEncoding
   // are may-throw (generic pending check). Listener registrations and
   // the client request forms have non-generic shapes — special-cased.
+  "net.fdWatchArm": "scr_net_fd_watch_arm_id",
+  "net.fdWatchDisarm": "scr_net_fd_watch_disarm_id",
+  "net.fdWatchClose": "scr_net_fd_watch_close_id",
   "net.serverPort": "scr_net_server_port",
   "net.serverListening": "scr_net_server_listening",
   "net.listenPortDyn": "scr_net_listen_port_dyn",
@@ -2772,4 +2775,7 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   "nodeIsland.applyTo",
   "nodeIsland.construct",
   "nodeIsland.instanceof",
+  // An armed descriptor watch keeps the loop alive until it is disarmed.
+  "net.fdWatchOpen",
+  "net.fdWatchArm",
 ]);

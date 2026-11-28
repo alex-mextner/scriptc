@@ -1282,6 +1282,71 @@ void scr_net_fd_watch_free(ScrNetFdWatch *w) {
   scr_net_fdw_freed = w;
 }
 
+/* The compiled surface (@scriptc/experimental descriptorWatch*): a token is
+ * named by a small positive integer, so no number a program computes is
+ * ever read as an address. Slot i holds id i + 1. */
+static SCR_TL ScrNetFdWatch **scr_net_fdw_slots = NULL;
+static SCR_TL size_t scr_net_fdw_slots_n = 0;
+
+static void scr_net_fdw_call(void *ctx) {
+  ScrClosure *cb = (ScrClosure *)ctx;
+  /* The callback may close its own watch, which releases the closure. */
+  scr_closure_retain(cb);
+  ((void (*)(ScrClosure *))cb->fn)(cb);
+  scr_closure_release(cb);
+}
+
+static ScrNetFdWatch **scr_net_fdw_slot(double id) {
+  if (!(id >= 1 && id <= (double)scr_net_fdw_slots_n)) return NULL;
+  size_t i = (size_t)id;
+  if ((double)i != id || scr_net_fdw_slots[i - 1] == NULL) return NULL;
+  return &scr_net_fdw_slots[i - 1];
+}
+
+double scr_net_fd_watch_open(ScrClosure *ready) {
+  size_t i = 0;
+  while (i < scr_net_fdw_slots_n && scr_net_fdw_slots[i] != NULL) i++;
+  if (i == scr_net_fdw_slots_n) {
+    size_t n = scr_net_fdw_slots_n == 0 ? 8 : scr_net_fdw_slots_n * 2;
+    ScrNetFdWatch **grown =
+        (ScrNetFdWatch **)realloc(scr_net_fdw_slots, n * sizeof *grown);
+    if (grown == NULL) {
+      scr_closure_release(ready);
+      return 0;
+    }
+    for (size_t k = scr_net_fdw_slots_n; k < n; k++) grown[k] = NULL;
+    scr_net_fdw_slots = grown;
+    scr_net_fdw_slots_n = n;
+  }
+  ScrNetFdWatch *w = scr_net_fd_watch_new(scr_net_fdw_call, ready);
+  if (w == NULL) {
+    scr_closure_release(ready);
+    return 0;
+  }
+  scr_net_fdw_slots[i] = w;
+  return (double)(i + 1);
+}
+
+bool scr_net_fd_watch_arm_id(double id, double fd) {
+  ScrNetFdWatch **slot = scr_net_fdw_slot(id);
+  if (slot == NULL || !(fd >= 0 && fd <= 2147483647.0) || (double)(int)fd != fd) return false;
+  return scr_net_fd_watch_arm(*slot, (int)fd);
+}
+
+void scr_net_fd_watch_disarm_id(double id) {
+  ScrNetFdWatch **slot = scr_net_fdw_slot(id);
+  if (slot != NULL) scr_net_fd_watch_disarm(*slot);
+}
+
+void scr_net_fd_watch_close_id(double id) {
+  ScrNetFdWatch **slot = scr_net_fdw_slot(id);
+  if (slot == NULL) return;
+  ScrNetFdWatch *w = *slot;
+  *slot = NULL;
+  ScrClosure *ready = (ScrClosure *)w->ctx;
+  scr_net_fd_watch_free(w);
+  scr_closure_release(ready);
+}
 static void scr_net_fdw_reclaim(void) {
   while (scr_net_fdw_freed != NULL) {
     ScrNetFdWatch *w = scr_net_fdw_freed;
@@ -9784,6 +9849,12 @@ static void scr_net_cleanup_atexit(void) {
   free(scr_net_work_later);
   scr_net_work = scr_net_work_later = NULL;
   scr_net_work_n = scr_net_work_cap = scr_net_work_later_n = scr_net_work_later_cap = 0;
+  for (size_t i = 0; i < scr_net_fdw_slots_n; i++) {
+    if (scr_net_fdw_slots[i] != NULL) scr_net_fd_watch_close_id((double)(i + 1));
+  }
+  free(scr_net_fdw_slots);
+  scr_net_fdw_slots = NULL;
+  scr_net_fdw_slots_n = 0;
   while (scr_net_fdws != NULL) scr_net_fd_watch_disarm(scr_net_fdws);
   scr_net_fdw_reclaim();
 }

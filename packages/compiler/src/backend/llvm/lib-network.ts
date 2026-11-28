@@ -191,6 +191,14 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     host.emitPendingCheck();
     return { name: "", type: e.type };
   }
+  if (e.fn === "net.fdWatchOpen") {
+    const cb = host.emitExpr(e.args[0]!);
+    host.toHeap(cb);
+    host.declare(`declare double @scr_net_fd_watch_open(ptr)`);
+    const t = B.tmp();
+    B.line(`${t} = call double @scr_net_fd_watch_open(ptr ${cb.name})`);
+    return { name: t, type: e.type };
+  }
   if (e.fn === "net.createServer" || e.fn === "net.createServerCb") {
     const args = e.args.map((a) => host.emitExpr(a));
     let cb = "null";

@@ -53,6 +53,26 @@ export function probeEnabled(_provider, _name) {
 
 export function probeFire(_provider, _name, ..._args) {}
 
+function noDescriptorWatch() {
+  throw new Error("descriptorWatch needs a scriptc build: this runtime has no descriptor registration");
+}
+
+export function descriptorWatchOpen(_ready) {
+  return noDescriptorWatch();
+}
+
+export function descriptorWatchArm(_watch, _fd) {
+  return noDescriptorWatch();
+}
+
+export function descriptorWatchDisarm(_watch) {
+  return noDescriptorWatch();
+}
+
+export function descriptorWatchClose(_watch) {
+  return noDescriptorWatch();
+}
+
 export class LifetimeRegion {
   /** Calls `fn` and returns its result. */
   run(fn) {
