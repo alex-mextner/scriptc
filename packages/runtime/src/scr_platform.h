@@ -27,6 +27,9 @@
  *   one-shot timer(key)   EVFILT_TIMER ident=key,        one timerfd_create per armed key,
  *                         EV_ONESHOT, NOTE_* default ms  TFD_NONBLOCK, registered EPOLLIN
  *   drain (zero timeout)  kevent(evs, N, {0,0})          epoll_wait(evs, N, 0)
+ *   park (the sleep)      kevent(held, N, timeout)       epoll_wait(evs, N, timeout);
+ *                                                        the batch is held for the
+ *                                                        next drain on both
  *   EOF/error delivery    EV_EOF on the read filter      EPOLLHUP/EPOLLERR/EPOLLRDHUP
  *                                                        reported as READABLE (+WRITABLE
  *                                                        when write interest is armed) —
@@ -87,8 +90,10 @@ int scrp_poller_fd(const ScrPoller *p);
 bool scrp_watch_read(ScrPoller *p, int fd, void *udata, bool on);
 bool scrp_watch_write(ScrPoller *p, int fd, void *udata, bool on);
 
-/* Drop every registration for fd. MUST precede close(2) of a watched fd
- * (see the epoll obligation above); safe on unwatched fds. */
+/* Drop every registration for fd, and its events in a held batch. MUST
+ * precede close(2) of a watched fd on every backend: epoll keeps a closed
+ * fd registered while dup'd references exist, and a batch scrp_park holds
+ * is not the kernel's to clean up. Safe on unwatched fds. */
 void scrp_forget(ScrPoller *p, int fd);
 
 /* One-shot timer keyed by an arbitrary pointer (scr_net's idle timers:
@@ -101,8 +106,30 @@ void scrp_timer_cancel(ScrPoller *p, void *key);
 
 /* Zero-timeout drain of everything pending, at most `max` events (the
  * units' dispatch-top drains: kevent/epoll_wait with a zero timeout).
- * Returns the count; EINTR reads as 0 (a spurious pass, as today). */
+ * A batch scrp_park holds is returned first, with no system call; the
+ * kernel queue is read by the drain after it. Returns the count; EINTR
+ * reads as 0 (a spurious pass, as today). */
 int scrp_drain(ScrPoller *p, ScrPollerEvent *out, int max);
+
+/* The loop's sleep, for a loop whose ONLY wait source is this poller: wait
+ * at most `timeout_ms` milliseconds (negative: no deadline) for an event
+ * and collect the batch in the same system call. A loop with any other
+ * source sleeps in poll(2) on scrp_poller_fd and drains afterwards.
+ *
+ * The batch (at most 64 events) is held by the poller and returned by the
+ * next scrp_drain, so the unit dispatches it at its own station, after
+ * whatever the loop runs between the sleep and that station. Until then
+ * the held events are kept true to the registrations: unwatching a
+ * direction, forgetting an fd and cancelling or re-arming a timer remove
+ * its held events, and a watch that replaces udata replaces it there. What
+ * is NOT re-evaluated is the level: a held READABLE or WRITABLE may find
+ * the fd no longer ready (EAGAIN) if something consumed the condition in
+ * between, exactly as with any readiness report on a nonblocking fd.
+ *
+ * Returns the number of events held. A timeout and EINTR both hold nothing
+ * and return 0; the caller re-derives its deadline. While a batch is held
+ * a park returns at once without a system call. */
+int scrp_park(ScrPoller *p, int timeout_ms);
 
 /* ── child-exit wakeups: NOT here, deliberately ───────────────────────
  * scr_child.c keeps its narrow seam INLINE (scr_child_watch /

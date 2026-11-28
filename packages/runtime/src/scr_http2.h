@@ -280,6 +280,10 @@ void scr_tls_fetch_tunnel_wrap(ScrNetSocket *sock, void *ctx);
  * poll(2) sleep wakes on socket readiness (-1 = no fd yet). */
 void scr_loop_set_net(bool (*pending)(void), void (*dispatch)(void), int (*pollfd)(void));
 void scr_loop_set_net_io(bool (*io)(void));
+/* `park(timeout_ms)` takes the idle sleep in the unit's poller when its fd
+ * is the only one the loop would poll; the unit's next dispatch drains the
+ * batch the park collected. */
+void scr_loop_set_net_park(void (*park)(int timeout_ms));
 /* True when process.nextTick callbacks or microtask fibers are queued —
  * dispatch hooks use it to yield between event batches so ticks and
  * promise jobs interleave (net's sweep/drain alternation). */
