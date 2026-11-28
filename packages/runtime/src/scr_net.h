@@ -487,6 +487,33 @@ void scr_net_data_thunk_dyn(ScrClosure *cb, ScrBytes *chunk);
 void scr_net_conn_thunk0(ScrClosure *cb, ScrNetSocket *sock);
 void scr_net_conn_thunk_sock(ScrClosure *cb, ScrNetSocket *sock);
 void scr_net_install(void);
+
+/* ── caller-owned descriptors ────────────────────────────────────────────
+ * Read readiness of a descriptor the unit does not own, on the unit's one
+ * poller and at its dispatch station: an eventfd, a pidfd, a kqueue, one end
+ * of a datagram pair. The unit never reads, writes, closes or changes the
+ * mode of the descriptor, and never inspects its type.
+ *
+ * A token is one watcher. It is allocated once and armed and disarmed any
+ * number of times; arming keeps the loop alive. While the descriptor reads
+ * ready, `ready(ctx)` runs once per poller batch, on the loop's thread: the
+ * registration is level-triggered, so the owner drains the descriptor in the
+ * callback or is called again. A report is advice, as any readiness on a
+ * nonblocking descriptor: the owner's read may find nothing.
+ *
+ * Disarm MUST precede close(2) of the descriptor. After a disarm no report
+ * of that registration is delivered, including one a batch already holds,
+ * and a descriptor number the kernel reuses is a new registration. A
+ * callback may arm, disarm and free any token, its own included. */
+typedef struct ScrNetFdWatch ScrNetFdWatch;
+typedef void (*ScrNetFdReady)(void *ctx);
+/* NULL on allocation failure. */
+ScrNetFdWatch *scr_net_fd_watch_new(ScrNetFdReady ready, void *ctx);
+/* Arming an armed token on the same descriptor changes nothing; on another
+ * descriptor it moves the registration. False when the poller refuses. */
+bool scr_net_fd_watch_arm(ScrNetFdWatch *w, int fd);
+void scr_net_fd_watch_disarm(ScrNetFdWatch *w);
+void scr_net_fd_watch_free(ScrNetFdWatch *w);
 /* Registers the netSocket handle-dispatch ops (SCR_DYNH_NET_SOCKET) —
  * emitted main() calls this alongside scr_net_install exactly when the
  * net unit is linked, so the always-linked dyn core never references
