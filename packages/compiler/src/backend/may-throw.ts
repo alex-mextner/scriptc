@@ -3,9 +3,11 @@
 import type { IrExpr, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
 import { isFfiCallbackParam, MAY_THROW_ARR_METHODS, MAY_THROW_BYTES_METHODS } from "../ir/ir.js";
 import { MAY_THROW_LIB_FNS } from "../ir/builtin-effects.js";
+import { isDataViewNumberMethod } from "../ir/byte-numbers.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
+import { verifiedBytesBounds } from "./llvm/bytes-bounds.js";
 import { computePublishedTypes, writesPublished } from "./publication.js";
 import { analyzeIntegerRanges, INT32_RANGE, type IntegerRange, type IntegerRanges } from "../ir/integer-ranges.js";
 import { Int32Slots } from "../ir/int32-slots.js";
@@ -224,6 +226,7 @@ export function computeMayThrow(
       certFn !== null && options.proofCert !== undefined
         ? options.proofCert.attestedNonZeroDivisors(fn, certFn)
         : null;
+    let strictBounds: ReadonlySet<IrExpr | IrStmt> | undefined;
     let fnRanges: IntegerRanges | null = null;
     const getFnRanges = (): IntegerRanges => {
       if (fnRanges !== null) return fnRanges;
@@ -531,6 +534,16 @@ export function computeMayThrow(
           break;
         }
         case "bytesIntrinsic":
+          if (fnCheckFree && options.proofCert && isDataViewNumberMethod(rec.method)) {
+            strictBounds ??= verifiedBytesBounds(
+              fn,
+              getFnRanges(),
+              mod.bytesHeadersMutable === true,
+              certFn ? options.proofCert.attestedAccesses(fn, certFn).nodes : undefined,
+            );
+            if (!strictBounds.has(rec)) f.throws = true;
+            break;
+          }
           // setFrom and the numeric read/write families throw catchable
           // RangeErrors (Node's bounds discipline); the rest trap or
           // cannot fail. In CheckFree functions, numeric/DataView reads
@@ -1176,7 +1189,8 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
       // A module binding read before its declaration ran only throws.
       return rec.name === "module.tdzCheck";
     case "bytesIntrinsic":
-      return BOUNDED_BYTES_METHODS.has(rec.method);
+      // The scalar access can throw on bounds, but cannot invoke script. Its operands are visited separately.
+      return BOUNDED_BYTES_METHODS.has(rec.method) || isDataViewNumberMethod(rec.method);
     case "toString": {
       const operand = rec.operand.type.kind;
       return operand === "f64" || operand === "bool" || operand === "string";
