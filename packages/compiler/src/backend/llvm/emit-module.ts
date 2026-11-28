@@ -306,9 +306,14 @@ function readRange(dir: string, range: number): { result: ChunkResult; texts: st
 function functionAttributes(emitter: LlEmitter, hasNoInlineRecordClone: boolean): string[] {
   const cpu = targetCpuAttribute(emitter.targetCpu);
   const asan = emitter.sanitizeAttributes ? " sanitize_address" : "";
-  const noBuiltins = emitter.keepExports
-    ? ' "no-builtin-memset" "no-builtin-bzero" "no-builtin-memcpy" "no-builtin-memmove"'
-    : "";
+  // A kept export may be extracted as a copy-and-patch stencil, where a call
+  // LLVM synthesizes to memset or memcpy is a relocation the copy cannot
+  // carry. LLVM inlines a function with these attributes only into a caller
+  // that has them too, so exports linked by LTO (`--lto-exports`) omit them.
+  const noBuiltins =
+    emitter.keepExports && !emitter.ltoExports
+      ? ' "no-builtin-memset" "no-builtin-bzero" "no-builtin-memcpy" "no-builtin-memmove"'
+      : "";
   const common = `${asan}${emitter.wasi ? "" : " uwtable"}${noBuiltins}`;
   const base = `${common}${cpu}` || ` "scriptc-function"`;
   return [

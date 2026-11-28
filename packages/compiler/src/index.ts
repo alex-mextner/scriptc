@@ -1406,6 +1406,7 @@ async function prepareExecutableInput(
         wasi: buildPlatform === "wasi",
         runtimeAbiMarker: outputKind === "obj" && opts.keepExports !== true,
         ...(opts.keepExports === true ? { keepExports: true, omitMain: true } : {}),
+        ...(opts.ltoExports === true ? { ltoExports: true } : {}),
         ...(activeProofCert !== undefined ? { proofCert: activeProofCert } : {}),
         ...(opts.requireProofs === true || activeProofCert !== undefined
           ? { requireProofs: true }
@@ -2033,6 +2034,19 @@ async function compileTracked(
         nativeCodegenDiag(
           "SC3002",
           "--cpu-dispatch is only supported for executable output",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
+  if (opts.ltoExports === true && (opts.keepExports !== true || outputKind !== "llvm")) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--lto-exports keeps exports as LLVM IR for an LTO link: it requires --emit=llvm",
           entryPath,
         ),
       ],

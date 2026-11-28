@@ -143,6 +143,12 @@ export interface CompileBaseOptions {
    * and emit them as global `T` symbols with native scalar ABI in
    * `--emit=obj`/`--emit=asm`/`--emit=llvm` (for copy-and-patch stencils). */
   keepExports?: boolean;
+  /** `--lto-exports`: the kept exports are LLVM IR that LTO links into its
+   * callers. Valid only with `keepExports` and outputKind "llvm". Their
+   * functions omit the `no-builtin-*` attributes of `keepExports`, which LLVM
+   * refuses to inline into a caller without them; LLVM may then call
+   * `memset`/`memcpy` from them, so they are never copy-and-patch stencils. */
+  ltoExports?: boolean;
   /** `--proofs <path>`: path to an `httsc-proof-cert/v1` JSON proof certificate.
    * Implies `requireProofs: true` unless `allowUnverifiedCheckFree: true`. */
   proofsPath?: string;

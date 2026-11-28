@@ -944,6 +944,10 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   "npm-static": { keyed: (o) => ({ ...o, npmStatic: ["a-package"] }) },
   "shape-overlay": { keyed: (o) => ({ ...o, shapeOverlay: true }) },
   "keep-exports": { keyed: (o) => ({ ...o, keepExports: true }) },
+  "lto-exports": {
+    unkeyed:
+      "--lto-exports is refused for every output but LLVM IR, and only executables are cached",
+  },
   proofs: { keyed: (o) => ({ ...o, proofs: { hash: "a".repeat(64), requireProofs: true } }) },
   "require-proofs": { keyed: (o) => ({ ...o, proofs: { hash: "none", requireProofs: true } }) },
   "provenance-sources": {
