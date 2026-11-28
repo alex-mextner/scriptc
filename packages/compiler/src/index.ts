@@ -1399,6 +1399,7 @@ async function prepareExecutableInput(
         ...debugOptions,
         positionSources: sourceTexts,
         ...(outputKind === "llvm" ? { sourceOrigins: true } : {}),
+        ...(opts.artifactOrigins ? { artifactOrigins: true } : {}),
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
         ...traceOptions,
         ...(await readFunctionLayout(opts)),
@@ -2034,6 +2035,19 @@ async function compileTracked(
         nativeCodegenDiag(
           "SC3002",
           "--cpu-dispatch is only supported for executable output",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
+  if (opts.artifactOrigins && (outputKind !== "llvm" || opts.ltoExports)) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--artifact-origins requires --emit=llvm without --lto-exports",
           entryPath,
         ),
       ],

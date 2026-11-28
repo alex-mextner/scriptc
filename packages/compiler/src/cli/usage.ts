@@ -43,6 +43,7 @@ export const CLI_OPTIONS = {
   "shape-overlay": { type: "boolean" },
   "keep-exports": { type: "boolean", default: false },
   "lto-exports": { type: "boolean", default: false },
+  "artifact-origins": { type: "boolean", default: false },
   proofs: { type: "string" },
   "require-proofs": { type: "boolean", default: false },
   "provenance-sources": { type: "boolean", default: false },
@@ -516,6 +517,14 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  "artifact-origins": {
+    entries: [
+      {
+        term: "--artifact-origins",
+        help: ["keep TypeScript origins through native LLVM optimization (--emit=llvm only)"],
+      },
+    ],
+  },
   proofs: {
     entries: [
       {
@@ -795,6 +804,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "shape-overlay",
   "keep-exports",
   "lto-exports",
+  "artifact-origins",
   "proofs",
   "require-proofs",
   "provenance-sources",
