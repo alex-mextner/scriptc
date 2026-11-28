@@ -14,6 +14,7 @@ import { emitStringInputs } from "./string-lifetimes.js";
 import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
 import { emitUInt64 } from "./uint64-values.js";
+import { parseProbePrototype, probeWireCType } from "../../ir/probe-prototype.js";
 import { blake3Hex, ProofCertIndex, type LoadedProofCert } from "../../contracts/proof-cert.js";
 import { dirname, relative, sep } from "node:path";
 import {
@@ -9343,22 +9344,109 @@ export class LlEmitter {
   emitProbeFire(e: ExprOf<"intrinsic">): LlValue {
     const B = this.B;
     const provider = e.args[0]?.kind === "strLit" ? e.args[0].value : "scriptc";
-    const name = e.args[1]?.kind === "strLit" ? e.args[1].value : "probe";
+    const spelled = e.args[1]?.kind === "strLit" ? e.args[1].value : "probe";
+    const proto = parseProbePrototype(spelled);
+    if (typeof proto === "string") throw new Error(`experimental.probeFire: ${proto}`);
+    const name = proto.name;
     const payloadExprs = e.args.slice(2);
     const kind = this.usdtTargetKind();
     if (kind === "wasm") {
       return { name: "", type: { kind: "void" } };
     }
-    const argVals: { llTy: string; val: string; cTypeHex: string; sdtWidth: string }[] = [];
-    for (const argExpr of payloadExprs) {
-      if (argExpr.type.kind === "bigint") {
-        const v64 = emitUInt64(this, argExpr);
-        argVals.push({ llTy: "i64", val: v64, cTypeHex: "75696e7436345f74", sdtWidth: "8" });
-      } else {
-        const v = this.emitExpr(argExpr);
-        const v32 = this.emitToUint32(v.name, argExpr, v.uint32);
-        argVals.push({ llTy: "i32", val: v32, cTypeHex: "696e74", sdtWidth: "-4" });
+    // `llTy`/`val` are the Mach-O call operand: every integer zero-extended to
+    // the register DTrace reads as argN. `sdtTy`/`sdtVal` are the ELF operand at
+    // the width its note states.
+    const argVals: {
+      llTy: string;
+      val: string;
+      cTypeHex: string;
+      sdtWidth: string;
+      sdtTy: string;
+      sdtVal: string;
+    }[] = [];
+    const hex = (text: string): string => Buffer.from(text, "utf8").toString("hex");
+    for (let i = 0; i < payloadExprs.length; i++) {
+      const argExpr = payloadExprs[i]!;
+      const wire = proto.wire?.[i];
+      if (wire === undefined) {
+        if (argExpr.type.kind === "bigint") {
+          const v64 = emitUInt64(this, argExpr);
+          argVals.push({
+            llTy: "i64",
+            val: v64,
+            cTypeHex: hex("uint64_t"),
+            sdtWidth: "8",
+            sdtTy: "i64",
+            sdtVal: v64,
+          });
+        } else {
+          const v = this.emitExpr(argExpr);
+          const v32 = this.emitToUint32(v.name, argExpr, v.uint32);
+          argVals.push({
+            llTy: "i32",
+            val: v32,
+            cTypeHex: hex("int"),
+            sdtWidth: "-4",
+            sdtTy: "i32",
+            sdtVal: v32,
+          });
+        }
+        continue;
       }
+      const cTypeHex = hex(probeWireCType(wire));
+      if (wire === "char*") {
+        let ptr: string;
+        if (argExpr.kind === "strLit") ptr = this.cstr(argExpr.value);
+        else ptr = this.emitBytesData(this.emitExpr(argExpr).name);
+        argVals.push({
+          llTy: "ptr",
+          val: ptr,
+          cTypeHex,
+          sdtWidth: "8",
+          sdtTy: "ptr",
+          sdtVal: ptr,
+        });
+        continue;
+      }
+      if (wire === "uint64_t" && argExpr.type.kind === "bigint") {
+        const v64 = emitUInt64(this, argExpr);
+        argVals.push({
+          llTy: "i64",
+          val: v64,
+          cTypeHex,
+          sdtWidth: "8",
+          sdtTy: "i64",
+          sdtVal: v64,
+        });
+        continue;
+      }
+      const v = this.emitExpr(argExpr);
+      let v32 = this.emitToUint32(v.name, argExpr, v.uint32);
+      if (wire === "uint8_t") {
+        const masked = B.tmp();
+        B.line(`${masked} = and i32 ${v32}, 255`);
+        v32 = masked;
+      }
+      const v64 = B.tmp();
+      B.line(`${v64} = zext i32 ${v32} to i64`);
+      if (wire === "uint64_t")
+        argVals.push({
+          llTy: "i64",
+          val: v64,
+          cTypeHex,
+          sdtWidth: "8",
+          sdtTy: "i64",
+          sdtVal: v64,
+        });
+      else
+        argVals.push({
+          llTy: "i64",
+          val: v64,
+          cTypeHex,
+          sdtWidth: wire === "uint8_t" ? "1" : "4",
+          sdtTy: "i32",
+          sdtVal: v32,
+        });
     }
     if (kind === "darwin") {
       const symProv = provider.replace(/-/g, "__");
@@ -9379,7 +9467,7 @@ export class LlEmitter {
     const sema = this.elfSemaSymbol(provider, name);
     const sdtArgs = argVals.map((a, idx) => `${a.sdtWidth}@$${idx}`).join(" ");
     const constraints = argVals.map(() => "r").join(",");
-    const asmArgs = argVals.map((a) => `${a.llTy} ${a.val}`).join(", ");
+    const asmArgs = argVals.map((a) => `${a.sdtTy} ${a.sdtVal}`).join(", ");
     const asmTemplate = [
       `990: nop`,
       `.pushsection .note.stapsdt,"?","note"`,
@@ -9391,7 +9479,8 @@ export class LlEmitter {
       `.8byte _.stapsdt.base`,
       `.8byte ${sema}`,
       `.asciz "${provider}"`,
-      `.asciz "${name}"`,
+      // The note names a probe as DTrace does: `__` in the symbol is `-`.
+      `.asciz "${name.replace(/__/g, "-")}"`,
       `.asciz "${sdtArgs}"`,
       `994: .balign 4`,
       `.popsection`,
@@ -9403,7 +9492,10 @@ export class LlEmitter {
       `.size _.stapsdt.base, 1`,
       `.popsection`,
       `.endif`,
-    ].join("\\0A\\09");
+    ]
+      .join("\\0A\\09")
+      // A quote inside an LLVM string literal is its escape.
+      .replace(/"/g, "\\22");
     B.line(`call void asm sideeffect "${asmTemplate}", "${constraints}"(${asmArgs})`);
     return { name: "", type: { kind: "void" } };
   }

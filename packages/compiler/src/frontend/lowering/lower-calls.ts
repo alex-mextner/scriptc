@@ -1,5 +1,6 @@
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
+import { parseProbePrototype } from "../../ir/probe-prototype.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
 import { checkedIterableSpread } from "./checked-iterable-spread.js";
@@ -1703,7 +1704,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
         lowerer.noLowering(`${expMember} requires 1 numeric argument`, expr);
       const arg = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
-      if (arg.type.kind !== "f64") lowerer.noLowering(`${expMember} argument must be a number`, expr);
+      if (arg.type.kind !== "f64")
+        lowerer.noLowering(`${expMember} argument must be a number`, expr);
       return {
         kind: "intrinsic",
         name: expMember === "popcnt32" ? "experimental.popcnt32" : "experimental.ctz32",
@@ -1754,7 +1756,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
         lowerer.noLowering(`${expMember} requires 1 numeric argument (watch)`, expr);
       const watch = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
-      if (watch.type.kind !== "f64") lowerer.noLowering(`${expMember} argument must be a number`, expr);
+      if (watch.type.kind !== "f64")
+        lowerer.noLowering(`${expMember} argument must be a number`, expr);
       return {
         kind: "libCall",
         fn: expMember === "descriptorWatchDisarm" ? "net.fdWatchDisarm" : "net.fdWatchClose",
@@ -1769,7 +1772,10 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         ts.isSpreadElement(expr.arguments.nodes[0]!) ||
         ts.isSpreadElement(expr.arguments.nodes[1]!)
       )
-        lowerer.noLowering(`probeEnabled requires 2 string literal arguments (provider, name)`, expr);
+        lowerer.noLowering(
+          `probeEnabled requires 2 string literal arguments (provider, name)`,
+          expr,
+        );
       const provNode = expr.arguments.nodes[0]!;
       const nameNode = expr.arguments.nodes[1]!;
       if (!ts.isStringLiteral(provNode) || !ts.isStringLiteral(nameNode))
@@ -1799,28 +1805,77 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           expr,
         );
       for (const n of nodes) {
-        if (ts.isSpreadElement(n)) lowerer.noLowering(`probeFire does not accept spread arguments`, n);
+        if (ts.isSpreadElement(n))
+          lowerer.noLowering(`probeFire does not accept spread arguments`, n);
       }
       const provNode = nodes[0]!;
       const nameNode = nodes[1]!;
       if (!ts.isStringLiteral(provNode) || !ts.isStringLiteral(nameNode))
         lowerer.noLowering(`probeFire provider and name must be string literals`, expr);
       const idRe = /^[A-Za-z_][A-Za-z0-9_-]*$/;
-      if (!idRe.test(provNode.text) || !idRe.test(nameNode.text))
+      if (!idRe.test(provNode.text))
+        lowerer.noLowering(`probeFire provider must match /^[A-Za-z_][A-Za-z0-9_-]*$/`, expr);
+      const proto = parseProbePrototype(nameNode.text);
+      if (typeof proto === "string") lowerer.noLowering(`probeFire ${proto}`, nameNode);
+      if (proto.wire !== null && proto.wire.length !== nodes.length - 2)
         lowerer.noLowering(
-          `probeFire provider and name must match /^[A-Za-z_][A-Za-z0-9_-]*$/`,
+          `probeFire prototype ${nameNode.text} declares ${proto.wire.length} argument(s), the call passes ${nodes.length - 2}`,
           expr,
         );
       const loweredArgs: IrExpr[] = [
-        { kind: "strLit", value: provNode.text, type: STRING, loc: locOf(provNode) },
-        { kind: "strLit", value: nameNode.text, type: STRING, loc: locOf(nameNode) },
+        {
+          kind: "strLit",
+          value: provNode.text,
+          type: STRING,
+          loc: locOf(provNode),
+        },
+        {
+          kind: "strLit",
+          value: nameNode.text,
+          type: STRING,
+          loc: locOf(nameNode),
+        },
       ];
       for (let i = 2; i < nodes.length; i++) {
-        const arg = lowerer.lowerExpr(nodes[i]!);
-        if (arg.type.kind !== "f64" && arg.type.kind !== "bigint") {
+        const node = nodes[i]!;
+        const wire = proto.wire?.[i - 2];
+        if (wire === "char*" && ts.isStringLiteral(node)) {
+          if (node.text.includes("\0"))
+            lowerer.noLowering(`probeFire char* argument ${i - 1} holds a NUL`, node);
+          loweredArgs.push({
+            kind: "strLit",
+            value: node.text,
+            type: STRING,
+            loc: locOf(node),
+          });
+          continue;
+        }
+        const arg = lowerer.lowerExpr(node);
+        const kind = arg.type.kind;
+        if (wire === undefined) {
+          if (kind !== "f64" && kind !== "bigint")
+            lowerer.noLowering(
+              `probeFire argument ${i - 1} must be an unboxed Int32 (number) or UInt64 (bigint), got ${kind}`,
+              node,
+            );
+        } else if (wire === "char*") {
+          // A C string is a string literal or a held NUL-terminated Uint8Array;
+          // a JS string has no NUL-terminated byte image to point at.
+          if (!(arg.kind === "varRef" && kind === "bytes" && arg.type.elem === "u8"))
+            lowerer.noLowering(
+              `probeFire char* argument ${i - 1} must be a string literal or a Uint8Array variable holding NUL-terminated bytes, got ${kind}`,
+              node,
+            );
+        } else if (wire === "uint64_t") {
+          if (kind !== "f64" && kind !== "bigint")
+            lowerer.noLowering(
+              `probeFire uint64_t argument ${i - 1} must be an Int32 (number) or UInt64 (bigint), got ${kind}`,
+              node,
+            );
+        } else if (kind !== "f64") {
           lowerer.noLowering(
-            `probeFire argument ${i - 1} must be an unboxed Int32 (number) or UInt64 (bigint), got ${arg.type.kind}`,
-            nodes[i]!,
+            `probeFire ${wire} argument ${i - 1} must be an Int32 (number), got ${kind}`,
+            node,
           );
         }
         loweredArgs.push(arg);

@@ -5,6 +5,7 @@
  */
 import { validByteNumberToken } from "./byte-numbers.js";
 import { localScopeUses } from "./local-scopes.js";
+import { parseProbePrototype } from "./probe-prototype.js";
 import type {
   IrClassDef,
   IrExpr,
@@ -4197,7 +4198,8 @@ function validateFunction(
       return;
     }
     if (e.name === "experimental.comptimeHoleU32") {
-      if (e.args.length !== 2) err("experimental.comptimeHoleU32 takes exactly two arguments", e.loc);
+      if (e.args.length !== 2)
+        err("experimental.comptimeHoleU32 takes exactly two arguments", e.loc);
       for (const a of e.args) {
         checkExpr(a);
         if (a.type.kind !== "f64") err("experimental.comptimeHoleU32 arguments must be f64", a.loc);
@@ -4227,7 +4229,8 @@ function validateFunction(
       if (e.args.length !== 2) err("experimental.probeEnabled takes exactly two arguments", e.loc);
       for (const a of e.args) {
         checkExpr(a);
-        if (a.kind !== "strLit") err("experimental.probeEnabled arguments must be string literals", a.loc);
+        if (a.kind !== "strLit")
+          err("experimental.probeEnabled arguments must be string literals", a.loc);
       }
       if (e.type.kind !== "f64") err("experimental.probeEnabled must have type f64", e.loc);
       return;
@@ -4235,13 +4238,31 @@ function validateFunction(
     if (e.name === "experimental.probeFire") {
       if (e.args.length < 2 || e.args.length > 8)
         err("experimental.probeFire takes 2 to 8 arguments", e.loc);
+      const proto = e.args[1]?.kind === "strLit" ? parseProbePrototype(e.args[1].value) : null;
+      if (typeof proto === "string") err(`experimental.probeFire ${proto}`, e.loc);
+      const wire = proto !== null && typeof proto !== "string" ? proto.wire : null;
+      if (wire !== null && wire.length !== e.args.length - 2)
+        err("experimental.probeFire prototype arity differs from its payload", e.loc);
       for (let i = 0; i < e.args.length; i++) {
         const a = e.args[i]!;
         checkExpr(a);
         if (i < 2) {
           if (a.kind !== "strLit")
             err("experimental.probeFire provider and name must be string literals", a.loc);
-        } else if (a.type.kind !== "f64" && a.type.kind !== "bigint") {
+          continue;
+        }
+        const w = wire?.[i - 2];
+        const numeric = a.type.kind === "f64" || a.type.kind === "bigint";
+        if (w === "char*") {
+          const bytes = a.kind === "varRef" && a.type.kind === "bytes" && a.type.elem === "u8";
+          if (a.kind !== "strLit" && !bytes)
+            err(
+              "experimental.probeFire char* payload must be a string literal or a u8 bytes variable",
+              a.loc,
+            );
+        } else if (w === "uint8_t" || w === "uint32_t") {
+          if (a.type.kind !== "f64") err(`experimental.probeFire ${w} payload must be f64`, a.loc);
+        } else if (!numeric) {
           err("experimental.probeFire payload arguments must be f64 or bigint", a.loc);
         }
       }

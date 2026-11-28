@@ -173,17 +173,20 @@ export declare function ctz64(x: bigint): number;
  * must be string literals. Always returns 0 on WASM32 and under Node.js/Bun. */
 export declare function probeEnabled(provider: string, name: string): number;
 
-/** Fires a zero-cost native USDT probe `provider:name` with up to 6 unboxed
- * `Int32` (`number`) or `UInt64` (`bigint`) arguments. Both `provider` and
- * `name` must be string literals. Patched to a single `nop` + Mach-O `__dof`
- * by Apple `ld` on macOS and `.note.stapsdt` on Linux; erased on WASM32 and
- * no-op under Node.js/Bun. */
+/** Fires a zero-cost native USDT probe `provider:name` with up to 6
+ * arguments. `provider` and `name` must be string literals. A bare `name`
+ * takes unboxed `Int32` (`number`, wire `int`) and `UInt64` (`bigint`, wire
+ * `uint64_t`) arguments. A D prototype `name(type, ...)` names each
+ * argument's exact wire type: `uint8_t` and `uint32_t` take a number,
+ * `uint64_t` a number or a bigint, and `char*` a string literal or a
+ * `Uint8Array` variable holding NUL-terminated bytes. Patched to a single
+ * `nop` + Mach-O `__dof` by Apple `ld` on macOS and `.note.stapsdt` on Linux;
+ * erased on WASM32 and no-op under Node.js/Bun. */
 export declare function probeFire(
   provider: string,
   name: string,
-  ...args: (number | bigint)[]
+  ...args: (number | bigint | string | Uint8Array)[]
 ): void;
-
 
 /** Opens a watch that calls `ready` while a file descriptor the program
  * owns reads ready. Returns the watch, a positive integer, or 0 when none
