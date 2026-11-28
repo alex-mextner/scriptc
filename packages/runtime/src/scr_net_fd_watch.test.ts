@@ -29,6 +29,8 @@ test.skipIf(process.platform === "win32")(
 				...[
 					...EXECUTABLE_RUNTIME_SOURCES,
 					"scr_net.c",
+					"scr_dyn_handle.c",
+					"scr_stream_defaults.c",
 					"scr_loop_kqueue.c",
 					"scr_loop_epoll.c",
 					"scr_loop_wsapoll.c",
@@ -45,6 +47,7 @@ test.skipIf(process.platform === "win32")(
 				[
 					"a readable descriptor ends the sleep, before or after it begins",
 					"an undrained descriptor is reported again",
+					"a closed watch leaves its descriptor open and unwatched",
 					"a report of a closed registration reaches nobody",
 					"a killed peer is seen without a wake",
 					"",
