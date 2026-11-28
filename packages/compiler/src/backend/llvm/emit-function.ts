@@ -47,7 +47,7 @@ import { findLocalStackObjects, findReassignedStackObjects } from "./stack-objec
 import { findLocalUnionStorage } from "./local-union-storage.js";
 import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.js";
 import { beginLoopEntryVersions } from "./loop-entry-versions.js";
-import { findAllBytesAccesses, findBytesBounds } from "./bytes-bounds.js";
+import { findAllBytesAccesses, findBytesBounds, verifiedBytesBounds } from "./bytes-bounds.js";
 import { emitFunctionBytesHeaders } from "./bytes-headers.js";
 import { emitBytesHeaderLength } from "./expr-bytes.js";
 import { everyStmtList } from "../../ir/traverse.js";
@@ -393,18 +393,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   }
   emitter.currentCheckFreeMutatesBytesFields = mutatesBytesFields;
   if (emitter.requireProofs) {
-    // Under `--require-proofs` / `--proofs`, NEVER apply blanket bounds elision
-    // (`findAllBytesAccesses`): only elide bounds checks for accesses locally
-    // proven in-bounds OR span-attested by a proof certificate.
-    const localBounds =
-      emitter.mod.bytesHeadersMutable === true
-        ? new Set<IrExpr | IrStmt>()
-        : findBytesBounds(numericFn, emitter.integerRanges);
-    if (attested !== null && attested.nodes.size > 0) {
-      emitter.bytesBounds = new Set([...localBounds, ...attested.nodes]);
-    } else {
-      emitter.bytesBounds = localBounds;
-    }
+    emitter.bytesBounds = verifiedBytesBounds(
+      numericFn,
+      emitter.integerRanges,
+      emitter.mod.bytesHeadersMutable === true,
+      attested?.nodes,
+    );
   } else {
     emitter.bytesBounds = emitter.currentCheckFree
       ? findAllBytesAccesses(numericFn)

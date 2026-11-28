@@ -1,4 +1,4 @@
-import type { IrExpr } from "./ir.js";
+import type { IrBytesIntrinsicMethod, IrExpr } from "./ir.js";
 import type { IntegerRange } from "./integer-ranges.js";
 
 /** Numeric widths are properties of the standard byte operation, not of
@@ -54,6 +54,10 @@ const VIEW_FORMATS: Readonly<Record<string, string | undefined>> = {
   dvSetFloat32: "f32",
   dvSetFloat64: "f64",
 };
+
+export function isDataViewNumberMethod(method: IrBytesIntrinsicMethod): boolean {
+  return Object.hasOwn(VIEW_FORMATS, method);
+}
 
 function bufferFormat(token: string): ByteNumberFormat | null {
   const kind = token.length === 2 ? token : token.slice(0, -2);
@@ -118,7 +122,7 @@ export function byteNumberAccess(e: IrExpr): ByteNumberAccess | null {
       endianArg: -1,
     };
   }
-  if (!Object.hasOwn(VIEW_FORMATS, e.method)) return null;
+  if (!isDataViewNumberMethod(e.method)) return null;
   const format = FORMATS[VIEW_FORMATS[e.method]!]!,
     write = e.method.startsWith("dvSet");
   return {

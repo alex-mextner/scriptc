@@ -25,6 +25,20 @@ const FLIPPED: Readonly<Record<string, string>> = {
   "!=": "!=",
 };
 
+/** In proof mode only a local bounds proof (stable headers) or the exact attested access counts. */
+export function verifiedBytesBounds(
+  fn: IrFunction,
+  ranges: IntegerRanges,
+  headersMutable: boolean,
+  attested?: ReadonlySet<Node>,
+): ReadonlySet<Node> {
+  if (headersMutable) return attested ?? new Set();
+  const local = findBytesBounds(fn, ranges);
+  if (!attested?.size) return local;
+  if (local.size === 0) return attested;
+  return new Set([...local, ...attested]);
+}
+
 /** Relational proofs for fixed typed-array lengths. Cached lengths retain
  * their receiver identity only when that binding is never reassigned.
  * Loops may use offsets in either direction, but both index integrality

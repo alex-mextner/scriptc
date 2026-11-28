@@ -45,6 +45,134 @@ function extractFn(ll: string, name: string): string {
   return m[0];
 }
 
+test("a checked class caller can run span-attested DataView reads and writes without recursion", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-dataview-caller-"));
+  try {
+    await linkScriptcTypes(dir);
+    const read = "view.getInt32(0, true)";
+    const write = "view.setInt32(0, value, true)";
+    const reader = `function readWord(view: DataView): NoThrow<number> { if (view.byteLength < 4) return 0; return ${read}; }`;
+    const writer = `function writeWord(view: DataView, value: number): NoThrow<void> { if (view.byteLength >= 4) ${write}; }`;
+    const method =
+      "run(view: DataView, value: number): number { writeWord(view, value); return readWord(view); }";
+    const source = `import type { NoThrow } from "@scriptc/types";
+/** @checkfree */
+${reader}
+/** @checkfree */
+${writer}
+class Words {
+/** @checkfree */
+${method}
+}
+const words = new Words();
+console.log(words.run(new DataView(new ArrayBuffer(4)), -1929), words.run(new DataView(new ArrayBuffer(3)), 42));`;
+    const entry = join(dir, "main.ts");
+    const proofsPath = join(dir, "proofs.json");
+    const outPath = join(dir, "out");
+    const access = (expr: string, kind: "dataViewGet" | "dataViewSet") => ({
+      span: spanOf(source, expr),
+      kind,
+      receiver: "view",
+      width: 4,
+      rule: "guard",
+    });
+    const cert: ProofCert = {
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "prover", version: "test" },
+      modules: [
+        {
+          path: entry,
+          blake3: blake3Hex(source),
+          functions: [
+            {
+              name: "readWord",
+              span: spanOf(source, reader),
+              claims: ["checkfree", "nothrow"],
+              accesses: [access(read, "dataViewGet")],
+            },
+            {
+              name: "writeWord",
+              span: spanOf(source, writer),
+              claims: ["checkfree", "nothrow"],
+              accesses: [access(write, "dataViewSet")],
+            },
+            {
+              name: "Words.run",
+              span: spanOf(source, method),
+              claims: ["checkfree"],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(entry, source);
+    await writeFile(proofsPath, JSON.stringify(cert));
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath,
+      proofsPath,
+      requireProofs: true,
+    });
+    expect(result).toMatchObject({ ok: true });
+    expect(execFileSync(outPath)).toEqual(execFileSync(process.execPath, [entry]));
+
+    // Keep the exact module, declarations and read proof, but withhold the store's access proof.
+    cert.modules[0]!.functions[1]!.accesses = [];
+    await writeFile(proofsPath, JSON.stringify(cert));
+    const partial = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "partial.ll"),
+      outputKind: "llvm",
+      proofsPath,
+      requireProofs: true,
+    });
+    expect(partial).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: "SC7001", message: expect.stringMatching(/writeWord.*bytesIntrinsic dvSetInt32/) },
+      ],
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("NoThrow rejects both an unproved DataView offset and recursion through an offset callback", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-dataview-throws-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    await writeFile(
+      entry,
+      `import type { NoThrow } from "@scriptc/types";
+function unproved(view: DataView, offset: number): NoThrow<number> { return view.getInt32(offset); }
+class Words {
+  read(view: DataView, offset: () => number): NoThrow<number> {
+    try { return view.getInt32(offset()); } catch { return 0; }
+  }
+}
+const words = new Words();
+const view = new DataView(new ArrayBuffer(4));
+function again(): number { return words.read(view, again); }
+console.log(unproved(view, 1), again());`,
+    );
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "out"),
+      requireProofs: true,
+    });
+    if (result.ok) throw new Error("compiler accepted a throwing NoThrow function");
+    const reasons = result.diagnostics.filter((d) => d.code === "SC7001").map((d) => d.message);
+    expect(reasons).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/unproved.*bytesIntrinsic dvGetInt32/),
+        expect.stringMatching(/read.*stack guard may throw RangeError/),
+      ]),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 test("checked instance methods with the same name need their own qualified declaration spans", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-method-proofs-"));
   try {
