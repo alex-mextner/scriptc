@@ -348,7 +348,7 @@ export function read(i: number): number { return loadOne(new Uint32Array(1), i |
   }
 });
 
-test("proof-aware LLVM preserves each same-name declaration's exact origin", async () => {
+test("textual LLVM preserves each same-name declaration's exact origin without a certificate", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-function-origins-"));
   try {
     const entry = join(dir, "main.ts");
@@ -369,7 +369,6 @@ export function callBoth(n: number): number { return a(n) + b(n); }
       outPath: output,
       outputKind: "llvm",
       keepExports: true,
-      requireProofs: true,
     });
     if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
     const llvm = await readFile(output, "utf8");

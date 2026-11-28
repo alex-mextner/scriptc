@@ -660,6 +660,8 @@ export interface LlvmTargetOptions {
    * column constants): the sources stay in the compiler, only the numbers
    * reach the executable. */
   positionSources?: ReadonlyMap<string, string>;
+  /** Expose source origins in explicitly requested textual LLVM. */
+  sourceOrigins?: boolean;
   /** The file a location names, read when `positionSources` holds no text for
    * it: a build from an IR artifact, which records the file names and offsets
    * but not the sources (source-text-loader.ts). */
@@ -7593,7 +7595,8 @@ export class LlEmitter {
   emitFunction(fn: IrFunction): string {
     try {
       const text = emitFunction(this, fn);
-      if (this.targetOptions.requireProofs !== true) return text;
+      if (this.targetOptions.requireProofs !== true && this.targetOptions.sourceOrigins !== true)
+        return text;
       const { file, start, end } = fn.loc;
       const source = this.targetOptions.positionSources?.get(file);
       if (
