@@ -257,6 +257,8 @@ export interface CompileLibraryOptions {
   outPath?: string;
   emitIr?: boolean;
   sanitize?: boolean;
+  proofsPath?: string;
+  requireProofs?: boolean;
 }
 
 export type CompileLibraryResult =

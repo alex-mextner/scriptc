@@ -49,7 +49,7 @@ import {
   tokenPositionEquivalentSource,
 } from "../frontend/token-equivalence.js";
 import { llvmBytes, wtf8Bytes } from "../backend/literals.js";
-import { prepareLibrary } from "../library/prepare.js";
+import { libraryProofOptions, prepareLibrary } from "../library/prepare.js";
 import { libnodeCacheKeyFor } from "../node-islands/libnode.js";
 import type { LibraryProfile } from "../library/library-profile.js";
 import { serializeModuleParts } from "../ir/serialize.js";
@@ -717,6 +717,9 @@ export function prepareNativeLibrary(
   cache: NativeCache | null,
   timing: CompilationTiming = () => {},
 ): NativeExecutableInput | CompileFailure {
+  const proofOptions = libraryProofOptions(profile, options);
+  if (!proofOptions.ok) return proofOptions;
+  const { proofs } = proofOptions;
   const stem = basename(profile.entry).replace(/\.(ts|mts|cts|js|mjs|cjs)$/, "");
   const outputPaths = [
     archivePath,
@@ -747,6 +750,7 @@ export function prepareNativeLibrary(
           entry: profile.entry,
           profile: profile.profileBytes,
           options,
+          ...(proofs === undefined ? {} : { proofHash: proofs.proofCert?.certHash ?? "none" }),
           implementation: implementationIdentity(toolchain),
           target: toolchain.target.name,
           declarations: toolchain.declarationsRoot ?? null,
@@ -778,6 +782,7 @@ export function prepareNativeLibrary(
       toolchain.target.platform,
       frontend,
       timing,
+      proofs,
     );
   });
   if (!prepared.ok) return prepared;
@@ -788,6 +793,7 @@ export function prepareNativeLibrary(
     objectAudit: options.sanitize === true,
     sanitizeAttributes: options.sanitize === true,
     timing,
+    ...(proofs === undefined ? {} : { ...proofs, positionSources: prepared.sourceTexts }),
     ...inlineRcOption(profile.optimization, options.sanitize === true),
     // A dev library carries the sources a dev executable does, so native
     // debuggers and stack frames name the TypeScript lines.

@@ -29,7 +29,6 @@ import {
   loadProofCertObject,
   type LoadedProofCert,
 } from "../contracts/proof-cert.js";
-import type { ContractAnnotations } from "../frontend/contract-types.js";
 import {
   fenceSpeculativeWasiFunctions,
   moduleWasiUnavailableSurface,
@@ -808,26 +807,10 @@ function prepareRound(
       proofCert = loadedProofs.loaded;
     }
     if (lowered.contracts || proofCert !== undefined || proofsRequired) {
-      const emptyAnnotations: ContractAnnotations = {
-        functions: new Map(),
-        bindings: new Map(),
-        fields: new Map(),
-        acyclic: [],
-        classes: new Map(),
-        inlineArrays: new Map(),
-        singleOwner: new Map(),
-        diagnostics: [],
-        count: 0,
-      };
-      const checked = checkContracts(
-        lowered.module,
-        lowered.contracts ?? emptyAnnotations,
-        sourceTexts,
-        {
-          ...(proofCert !== undefined ? { proofCert } : {}),
-          requireProofs: proofsRequired,
-        },
-      );
+      const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts, {
+        ...(proofCert !== undefined ? { proofCert } : {}),
+        requireProofs: proofsRequired,
+      });
       timing("contracts");
       if (checked.diagnostics.length > 0) return fail(checked.diagnostics);
       if (checked.contracts) lowered.module.contracts = checked.contracts;

@@ -114,6 +114,8 @@ export interface EarlyLibraryCacheOptions {
    * frontend classification. */
   nodeVersion: string;
   implementation: string;
+  /** A certificate hash, or "none" when --require-proofs has no certificate. */
+  proofs?: string;
 }
 
 export interface EarlyLibraryCacheHit {
@@ -181,6 +183,7 @@ function cacheKey(options: EarlyLibraryCacheOptions): string {
     options.compiler.join("\x1f"),
     options.nodeVersion,
     options.implementation,
+    ...(options.proofs === undefined ? [] : ["proofs", options.proofs]),
   ]);
 }
 
@@ -403,7 +406,11 @@ export async function readSemanticLibraryCache(
     const semantic = frontendInputsSemanticallyMatch(
       stamp.frontend,
       previousSources,
-      carriesPositions ? tokenPositionEquivalentSource : semanticallyEqualSource,
+      options.proofs !== undefined
+        ? (before, after) => before === after
+        : carriesPositions
+          ? tokenPositionEquivalentSource
+          : semanticallyEqualSource,
       frontendOutputExclusions(
         options,
         stamp.native.backend,
