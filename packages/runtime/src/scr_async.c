@@ -1501,13 +1501,13 @@ static SCR_TL ScrFiber *scr_stackless_fibers;
 
 void *scr_fiber_self(void) { return scr_current; }
 
-#ifndef __wasi__
 /* LLVM's switched-resume coroutine frame begins with its resume and destroy
  * functions (what llvm.coro.resume / llvm.coro.destroy call). */
 typedef void (*ScrCoroFn)(void *);
 static inline void scr_coro_resume(void *handle) { ((ScrCoroFn *)handle)[0](handle); }
 static inline void scr_coro_destroy(void *handle) { ((ScrCoroFn *)handle)[1](handle); }
 
+#ifndef __wasi__
 void scr_coro_started(void *handle) {
   if (scr_current == NULL || !scr_current->stackless) {
     fputs("scriptc: internal error: coroutine started outside a stackless generator\n", stderr);
@@ -1518,8 +1518,8 @@ void scr_coro_started(void *handle) {
 #endif
 
 #ifdef __wasi__
-extern void scr_wasi_coro_resume(void *handle);
-extern void scr_wasi_coro_destroy(void *handle);
+void scr_wasi_coro_resume(void *handle) { scr_coro_resume(handle); }
+void scr_wasi_coro_destroy(void *handle) { scr_coro_destroy(handle); }
 
 void scr_wasi_coro_started(void *handle) {
   if (scr_current == NULL) {

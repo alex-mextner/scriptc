@@ -126,11 +126,9 @@ ScrPromise *scr_async_inline_leave(ScrAsyncInline *frame);
 void scr_async_inline_exit(ScrAsyncInline *frame);
 
 /* wasm32-wasi lowers async functions and generators through LLVM switched
- * coroutines instead of the native stack-switching implementations. The
- * first two adapters are emitted into the program module; the remaining
- * helpers let scr_async.c register, queue, and finish those coroutine
- * frames through the same ScrFiber scheduler. These declarations are part
- * of the LLVM/runtime ABI even though native targets never call them. */
+ * coroutines instead of native stack switching. The async runtime resumes
+ * and destroys every module's frames through the same switched-frame ABI;
+ * each compiled body registers its handle with its own ScrFiber. */
 void scr_wasi_coro_resume(void *handle);
 void scr_wasi_coro_destroy(void *handle);
 void scr_wasi_coro_started(void *handle);
