@@ -14,7 +14,8 @@ import { emitStringInputs } from "./string-lifetimes.js";
 import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
 import { emitUInt64 } from "./uint64-values.js";
-import { ProofCertIndex, type LoadedProofCert } from "../../contracts/proof-cert.js";
+import { blake3Hex, ProofCertIndex, type LoadedProofCert } from "../../contracts/proof-cert.js";
+import { dirname, relative, sep } from "node:path";
 import {
   CYC_BUF,
   CYC_HDR,
@@ -2555,6 +2556,7 @@ export class LlEmitter {
   readonly stackPositions: boolean;
   private readonly positionOf: ((loc: SrcLoc) => SourcePosition | null) | null;
   private readonly sourceTextOf: ((file: string) => string | undefined) | undefined;
+  private readonly originModules = new Map<string, string>();
   /** Whether the function being emitted has a source frame to position. */
   frameActive = false;
   /** The executable prints its frame chain when it aborts. */
@@ -7590,7 +7592,25 @@ export class LlEmitter {
   }
   emitFunction(fn: IrFunction): string {
     try {
-      return emitFunction(this, fn);
+      const text = emitFunction(this, fn);
+      if (this.targetOptions.requireProofs !== true) return text;
+      const { file, start, end } = fn.loc;
+      const source = this.targetOptions.positionSources?.get(file);
+      if (
+        source === undefined ||
+        !fn.sourceName ||
+        start < 0 ||
+        start >= end ||
+        end > source.length
+      )
+        return text;
+      let origin = this.originModules.get(file);
+      if (origin === undefined) {
+        const path = relative(dirname(this.mod.sourceFile), file).split(sep).join("/");
+        origin = `${Buffer.from(path, "utf8").toString("base64url")} ${blake3Hex(source)}`;
+        this.originModules.set(file, origin);
+      }
+      return `; scriptc.origin.v1 ${origin} ${start} ${end}\n${text}\n; scriptc.origin.end`;
     } catch (error) {
       // A refusal raised outside the function's statements (its signature,
       // locals and frame) takes the function's span.

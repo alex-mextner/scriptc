@@ -348,6 +348,50 @@ export function read(i: number): number { return loadOne(new Uint32Array(1), i |
   }
 });
 
+test("proof-aware LLVM preserves each same-name declaration's exact origin", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-function-origins-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const left = "// 😀\nexport function same(n: number): number { return n + 1; }\n";
+    const right = "export function same(n: number): number { return n + 1; }\n";
+    await writeFile(join(dir, "left.ts"), left);
+    await writeFile(join(dir, "right.ts"), right);
+    await writeFile(
+      entry,
+      `import { same as a } from './left.ts';
+import { same as b } from './right.ts';
+export function callBoth(n: number): number { return a(n) + b(n); }
+`,
+    );
+    const output = join(dir, "out.ll");
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: output,
+      outputKind: "llvm",
+      keepExports: true,
+      requireProofs: true,
+    });
+    if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
+    const llvm = await readFile(output, "utf8");
+    for (const [name, source] of [
+      ["left.ts", left],
+      ["right.ts", right],
+    ] as const) {
+      const encoded = Buffer.from(name).toString("base64url");
+      const start = source.indexOf("export");
+      expect(llvm).toContain(
+        `; scriptc.origin.v1 ${encoded} ${blake3Hex(source)} ${start} ${source.length - 1}\ndefine `,
+      );
+    }
+    const groups = [
+      ...llvm.matchAll(/^; scriptc\.origin\.v1[^\n]*\n([\s\S]*?)^; scriptc\.origin\.end$/gm),
+    ];
+    expect(groups.some((g) => g[1]!.match(/^define /gm)?.length === 2)).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("BigInt(Int32) + u64 / 1_000_000n pass NoThrow; bounded Number(u64) folds to trunc i64->i32 while unbounded preserves IEEE-754 rounding (2^53+1)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-u64-lowering-"));
   try {
