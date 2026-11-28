@@ -1450,23 +1450,6 @@ export function emitGenScaffolding(emitter: LlEmitter): string[] {
  * fiber eagerly to its first suspension and returns the promise). */
 export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
   const out: string[] = [];
-  if (emitter.wasi) {
-    emitter.declare(`declare void @llvm.coro.resume(ptr)`);
-    emitter.declare(`declare void @llvm.coro.destroy(ptr)`);
-    out.push(
-      `define void @scr_wasi_coro_resume(ptr %handle) ${FN_ATTRS} {`,
-      `entry:`,
-      `  call void @llvm.coro.resume(ptr %handle)`,
-      `  ret void`,
-      `}`,
-      `define void @scr_wasi_coro_destroy(ptr %handle) ${FN_ATTRS} {`,
-      `entry:`,
-      `  call void @llvm.coro.destroy(ptr %handle)`,
-      `  ret void`,
-      `}`,
-      ``,
-    );
-  }
   const fiberless = emitter.fiberlessAsyncFunctions();
   for (const fn of emitter.mod.functions) {
     if (fn.async !== true || fn.generator !== undefined) continue;
