@@ -119,6 +119,13 @@ declare module "node:fs" {
       [option: string]: unknown;
     },
   ): void;
+  /* An open descriptor keeps its flags, offset, and caller-owned lifetime. */
+  export function appendFileSync(fd: number, data: string | ScriptcBufferView): void;
+  export function appendFileSync(
+    fd: number,
+    data: string | ScriptcBufferView,
+    encoding: "utf8" | "utf-8",
+  ): void;
   export function existsSync(path: string | Uint8Array | URL): boolean;
   /* Node's overload set: `recursive: true` answers the first directory the
    * walk created (or undefined when the path already existed), the single

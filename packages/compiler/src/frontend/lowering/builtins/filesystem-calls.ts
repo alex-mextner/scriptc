@@ -1583,14 +1583,13 @@ function lowerFsWriteDataCall(
   };
 }
 
-// The writeFileSync(fd, data[, "utf8"]) form — Node accepts a file
-// descriptor where it accepts a path (write to a descriptor openSync
-// returned, the descriptor staying open: closeSync owns its lifetime).
-// Routed by the ARGUMENT's static type, like readFileSync(fd).
+// Neither spelling opens or closes the descriptor. Its existing flags
+// (including O_APPEND) choose where the bytes are written.
 export function lowerFsWriteDescriptorCall(
   lowerer: Lowerer,
   expr: ts.CallExpression,
   loc: SrcLoc,
+  member: "writeFileSync" | "appendFileSync",
 ): IrExpr {
   const supported = "string, Buffer, TypedArray or DataView data with an optional utf8 encoding";
   const dataNode = expr.arguments.nodes[1]!;
@@ -1598,7 +1597,7 @@ export function lowerFsWriteDescriptorCall(
   const dataIsString = dataIr?.kind === "string";
   if (expr.arguments.nodes.length > 3) {
     lowerer.noLowering(
-      `writeFileSync(fd) with ${expr.arguments.nodes.length} arguments`,
+      `${member}(fd) with ${expr.arguments.nodes.length} arguments`,
       expr,
       supported,
     );
@@ -1615,17 +1614,38 @@ export function lowerFsWriteDescriptorCall(
       (encodingType.value !== "utf8" && encodingType.value !== "utf-8")
     ) {
       lowerer.noLowering(
-        "writeFileSync(fd) with an options argument",
+        `${member}(fd) with an options argument`,
         encodingNode,
-        'the lowered descriptor form is writeFileSync(fd, data) and writeFileSync(fd, data, "utf8"); Node\'s option record over a descriptor (a non-utf8 encoding, flush, signal, or the flag and mode the utf8 fast path parses) has no lowering yet',
+        'the descriptor form supports an omitted encoding or "utf8"; option records and other encodings have no lowering yet',
       );
     }
   }
   const fd = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
-  return {
+  const dataType = dataIsString ? STRING : DYN;
+  const data = lowerer.lowerExprExpecting(dataNode, dataType);
+  const write = (fd: IrExpr, data: IrExpr): IrExpr => ({
     kind: "libCall",
     fn: dataIsString ? "fs.writeFileSyncFd" : "fs.writeFileSyncFdData",
-    args: [fd, lowerer.lowerExprExpecting(dataNode, dataIsString ? STRING : DYN)],
+    args: [fd, data],
+    type: VOID,
+    loc,
+  });
+  if (encodingNode === undefined || ts.isStringLiteralLike(encodingNode)) return write(fd, data);
+  // An expression typed as "utf8" still runs, after the other two arguments.
+  const fdLocal = lowerer.declareHiddenLocal("%writeFd", F64);
+  const dataLocal = lowerer.declareHiddenLocal("%writeData", dataType);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: fdLocal.id, init: fd, loc: fd.loc },
+      { kind: "varDecl", localId: dataLocal.id, init: data, loc: data.loc },
+      {
+        kind: "exprStmt",
+        expr: lowerer.lowerExprExpecting(encodingNode, STRING),
+        loc: locOf(encodingNode),
+      },
+    ],
+    result: write(varRef(fdLocal.id, F64, loc), varRef(dataLocal.id, dataType, loc)),
     type: VOID,
     loc,
   };
