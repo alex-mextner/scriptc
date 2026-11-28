@@ -250,7 +250,11 @@ test("UInt64 DataView getBigUint64 lowers to direct load i64 (+ bswap for big-en
 });
 
 test("binary search while (lo < hi) keeps lo, hi, mid in exact int32 ranges and LLVM i32 slots", () => {
-  const midExpr = bin("|", bin("+", ref("lo"), bin(">>>", bin("-", ref("hi"), ref("lo")), num(1))), num(0));
+  const midExpr = bin(
+    "|",
+    bin("+", ref("lo"), bin(">>>", bin("-", ref("hi"), ref("lo")), num(1))),
+    num(0),
+  );
   const midUse = ref("mid");
   const loUse = ref("lo");
   const hiUse = ref("hi");
@@ -760,7 +764,9 @@ test("USDT probeEnabled & probeFire emit Mach-O __dtrace_*, Linux .note.stapsdt,
     'call void @"__dtrace_probe$containium$op_settle$v1$696e74$75696e7436345f74"(i32 ',
   );
   expect(darwinLl).toContain(".reference ___dtrace_typedefs$$containium$$v2");
-  expect(darwinLl).toContain(".reference ___dtrace_stability$$containium$$v1$$1_1_0_1_1_0_1_1_0_1_1_0_1_1_0");
+  expect(darwinLl).toContain(
+    ".reference ___dtrace_stability$$containium$$v1$$1_1_0_1_1_0_1_1_0_1_1_0_1_1_0",
+  );
   expect(darwinLl).not.toContain("@scr_exc_active");
 
   const linuxLl = emitLlvmModule(mod, {
@@ -768,7 +774,9 @@ test("USDT probeEnabled & probeFire emit Mach-O __dtrace_*, Linux .note.stapsdt,
     keepExports: true,
     omitMain: true,
   });
-  expect(linuxLl).toContain('@__usdt_sema_containium_op_settle = internal global i16 0, section ".probes"');
+  expect(linuxLl).toContain(
+    '@__usdt_sema_containium_op_settle = internal global i16 0, section ".probes"',
+  );
   expect(linuxLl).toContain(".pushsection .note.stapsdt");
   expect(linuxLl).not.toContain("__dtrace_");
 
@@ -781,4 +789,109 @@ test("USDT probeEnabled & probeFire emit Mach-O __dtrace_*, Linux .note.stapsdt,
   expect(wasmLl).not.toContain("__dtrace_");
   expect(wasmLl).not.toContain(".note.stapsdt");
   expect(wasmLl).not.toContain("__usdt_sema_");
+});
+
+test("a probeFire D prototype carries exact uint8_t/uint32_t/uint64_t/char* wire types to Mach-O symbols and SystemTap notes", () => {
+  const fire = (name: string, args: IrExpr[]): IrStmt => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "intrinsic",
+      name: "experimental.probeFire",
+      args: [str("containium"), str(name), ...args],
+      type: VOID,
+      loc,
+    },
+    loc,
+  });
+  const fn: IrFunction = {
+    name: "fireTyped",
+    params: [
+      { localId: "id", name: "id", type: F64 },
+      { localId: "val", name: "val", type: BIGINT_T },
+      { localId: "text", name: "text", type: bytesOf("u8") },
+    ],
+    locals: [
+      { id: "id", name: "id", type: F64, mutable: false },
+      { id: "val", name: "val", type: BIGINT_T, mutable: false },
+      { id: "text", name: "text", type: bytesOf("u8"), mutable: false },
+    ],
+    returnType: VOID,
+    body: [
+      fire("egress__stream__terminal(uint32_t, uint8_t)", [ref("id"), ref("id")]),
+      fire("ingress__pending__full(uint32_t, uint64_t, uint64_t)", [
+        ref("id"),
+        ref("id"),
+        ref("val", BIGINT_T),
+      ]),
+      fire("recover__realm__cross(char*)", [str("decide")]),
+      fire("js__profile(uint64_t, uint64_t, char*, uint64_t)", [
+        ref("id"),
+        ref("id"),
+        ref("text", bytesOf("u8")),
+        ref("val", BIGINT_T),
+      ]),
+      { kind: "return", value: null, loc },
+    ],
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "fireTyped",
+    functions: [fn],
+    exportedFunctions: ["fireTyped"],
+    contracts: { int32Params: ["fireTyped\0id"], uint64Params: ["fireTyped\0val"] },
+  };
+  expect(validateModule(mod)).toEqual([]);
+
+  const hex = (text: string): string => Buffer.from(text, "utf8").toString("hex");
+  const darwinLl = emitLlvmModule(mod, {
+    targetTriple: "arm64-apple-darwin",
+    keepExports: true,
+    omitMain: true,
+  });
+  expect(darwinLl).toContain(
+    `@"__dtrace_probe$containium$egress__stream__terminal$v1$${hex("uint32_t")}$${hex("uint8_t")}"(i64 `,
+  );
+  expect(darwinLl).toContain(
+    `@"__dtrace_probe$containium$ingress__pending__full$v1$${hex("uint32_t")}$${hex("uint64_t")}$${hex("uint64_t")}"(i64 `,
+  );
+  expect(darwinLl).toContain(
+    `@"__dtrace_probe$containium$recover__realm__cross$v1$${hex("char *")}"(ptr @`,
+  );
+  expect(darwinLl).toContain(
+    `@"__dtrace_probe$containium$js__profile$v1$${hex("uint64_t")}$${hex("uint64_t")}$${hex("char *")}$${hex("uint64_t")}"(i64 `,
+  );
+
+  const linuxLl = emitLlvmModule(mod, {
+    targetTriple: "x86_64-unknown-linux-gnu",
+    keepExports: true,
+    omitMain: true,
+  });
+  expect(linuxLl).toContain(".asciz \\22egress-stream-terminal\\22");
+  expect(linuxLl).toContain(".asciz \\224@$0 1@$1\\22");
+  expect(linuxLl).toContain(".asciz \\224@$0 8@$1 8@$2\\22");
+  expect(linuxLl).toContain(".asciz \\228@$0 8@$1 8@$2 8@$3\\22");
+  expect(linuxLl).not.toContain("__dtrace_");
+
+  const wrongArity: IrModule = {
+    ...mod,
+    functions: [{ ...fn, body: [fire("ingress__ring__full(uint32_t)", []), fn.body.at(-1)!] }],
+  };
+  expect(JSON.stringify(validateModule(wrongArity))).toContain("prototype arity differs");
+  const wrongType: IrModule = {
+    ...mod,
+    functions: [
+      {
+        ...fn,
+        body: [fire("ingress__ring__full(uint32_t)", [ref("val", BIGINT_T)]), fn.body.at(-1)!],
+      },
+    ],
+  };
+  expect(JSON.stringify(validateModule(wrongType))).toContain("uint32_t payload must be f64");
+  const unknownType: IrModule = {
+    ...mod,
+    functions: [{ ...fn, body: [fire("ingress__ring__full(int)", [ref("id")]), fn.body.at(-1)!] }],
+  };
+  expect(JSON.stringify(validateModule(unknownType))).toContain("wire type \\\"int\\\"");
 });
