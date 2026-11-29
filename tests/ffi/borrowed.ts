@@ -53,6 +53,18 @@ function overridden(bytes: Uint8Array): number {
   return n;
 }
 
+// A finally whose own return overrides the try's: the view never reaches
+// the caller, so the release in the finally ends nothing it uses.
+function dropped(handle: number): Uint8Array | null {
+  try {
+    return bvView(handle);
+  } finally {
+    bvFree(handle);
+    // oxlint-disable-next-line no-unsafe-finally
+    return null;
+  }
+}
+
 // A release the caller's body cannot see: the runtime detaches the views.
 function release(handle: number): void {
   bvFree(handle);
@@ -80,6 +92,7 @@ function main(): void {
     dv.getUint16(0, true),
   );
   console.log(overridden(view));
+  console.log(dropped(bvOpen(3)) === null);
   release(handle);
   console.log(view.length, tail.length, view.byteLength, tail.byteLength);
   console.log(bvView(handle) === null);

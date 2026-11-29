@@ -123,12 +123,11 @@ interface Context {
   changed: boolean;
 }
 
-/** A local an event made dead, and the sources of the views it held that
- * the event ended. */
-interface Dead {
-  finding: Finding;
-  sources: readonly Source[];
-}
+/** Per local an event made dead, each source of a view it held that an
+ * event ended, with the finding of the first event that ended it. A later
+ * event adds the sources it ends; a merge takes the union. The inner maps
+ * are never changed once in a state, so states share them when copied. */
+type Dead = ReadonlyMap<Source, Finding>;
 type State = Map<string, Dead> | null;
 
 /** An await, a yield or a release, in walk order: what it ends and the
@@ -321,7 +320,8 @@ class FunctionCheck {
         what: `kept by generator '${this.name}' until it is resumed`,
       };
       for (const [id, sources] of this.localSources) {
-        if (sources.some((source) => source.kind !== "borrow")) entry.set(id, { finding, sources });
+        if (sources.some((source) => source.kind !== "borrow"))
+          entry.set(id, new Map(sources.map((source) => [source, finding])));
       }
     }
     this.runList(this.fn.body, entry);
@@ -1012,6 +1012,9 @@ class FunctionCheck {
     for (const returned of frame.returns) {
       const mark = this.events.length;
       const out = runFinally(returned.state);
+      // A finally that completes abruptly overrides the return: no view
+      // reaches the caller.
+      if (out === null) continue;
       for (let i = mark; i < this.events.length; i++) {
         const event = this.events[i]!;
         const ended = endedBy(returned.sources, event.release);
@@ -1025,7 +1028,7 @@ class FunctionCheck {
             returned.loc,
           );
       }
-      if (out !== null && outer !== undefined) outer.returns.push({ ...returned, state: out });
+      outer?.returns.push({ ...returned, state: out });
     }
     return runFinally(after);
   }
@@ -1073,7 +1076,7 @@ class FunctionCheck {
       }
       exit = joinAll(exit, target.breaks);
       const next = join(new Map(entry), back)!;
-      if (next.size === entry.size) return exit;
+      if (deadCount(next) === deadCount(entry)) return exit;
       entry = next;
     }
   }
@@ -1170,9 +1173,13 @@ class FunctionCheck {
     if (state === null) return null;
     this.events.push({ finding, release });
     for (const [id, sources] of this.localSources) {
-      if (state.has(id)) continue;
       const ended = endedBy(sources, release);
-      if (ended.length > 0) state.set(id, { finding, sources: ended });
+      const dead = state.get(id);
+      const fresh = ended.filter((source) => !(dead?.has(source) ?? false));
+      if (fresh.length === 0) continue;
+      const next = new Map(dead);
+      for (const source of fresh) next.set(source, finding);
+      state.set(id, next);
     }
     this.raise(state);
     return state;
@@ -1180,15 +1187,29 @@ class FunctionCheck {
 
   private read(id: string, loc: SrcLoc, state: Map<string, Dead>): void {
     const dead = state.get(id);
-    if (dead !== undefined) this.apply(dead.finding, dead.sources, loc);
+    if (dead === undefined) return;
+    for (const [source, finding] of dead) this.apply(finding, [source], loc);
   }
 }
 
 function join(a: State, b: State): State {
   if (a === null) return b;
   if (b === null) return a;
-  for (const [id, dead] of b) if (!a.has(id)) a.set(id, dead);
+  for (const [id, dead] of b) {
+    const mine = a.get(id);
+    if (mine === undefined) a.set(id, dead);
+    else if ([...dead.keys()].some((source) => !mine.has(source)))
+      a.set(id, new Map([...dead, ...mine]));
+  }
   return a;
+}
+
+/** The (local, source) pairs a state holds dead: it only grows along a
+ * loop's iterations, so equal counts mean the loop's entry is stable. */
+function deadCount(state: Map<string, Dead>): number {
+  let count = 0;
+  for (const dead of state.values()) count += dead.size;
+  return count;
 }
 
 function joinAll(base: State, others: readonly State[]): State {

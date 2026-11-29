@@ -42,6 +42,18 @@ const visit = {
   returns: "void",
 };
 
+// A second borrowing family, for releases that end only their own views.
+const extras = [
+  visit,
+  {
+    name: "otherView",
+    symbol: "other_view",
+    params: ["i32"],
+    returns: { "borrowed-bytes": { owner: 0, released_by: "otherFree" } },
+  },
+  { name: "otherFree", symbol: "other_free", params: ["i32"], returns: "void" },
+];
+
 const declarations = [
   "declare function bvOpen(fill: number): number;",
   "declare function bvView(handle: number): Uint8Array | null;",
@@ -49,6 +61,8 @@ const declarations = [
   "declare function bvSum(bytes: Uint8Array): number;",
   "declare function bvFill(bytes: Uint8Array, value: number): void;",
   "declare function bvVisit(bytes: Uint8Array, visit: () => void): void;",
+  "declare function otherView(handle: number): Uint8Array | null;",
+  "declare function otherFree(handle: number): void;",
 ].join("\n");
 
 function profile(dir: string, libraries: string[], withVisit: boolean): string {
@@ -58,7 +72,7 @@ function profile(dir: string, libraries: string[], withVisit: boolean): string {
     JSON.stringify({
       ffi_format: 8,
       libraries,
-      functions: withVisit ? [...functions, visit] : functions,
+      functions: withVisit ? [...functions, ...extras] : functions,
     }),
   );
   return path;
@@ -290,6 +304,21 @@ describe("FFI borrowed-bytes views", () => {
       ].join("\n"),
     ],
     [
+      "used after its own release that follows another family's release",
+      "SC5011",
+      [
+        "function read(p: Uint8Array, h: number, a: number, pick: boolean): number {",
+        "  let v: Uint8Array | null = p;",
+        "  if (pick) v = bvView(h);",
+        "  if (v === null) return 0;",
+        "  otherFree(a);",
+        "  bvFree(h);",
+        "  return v.length;",
+        "}",
+        "console.log(read(new Uint8Array(0), bvOpen(1), 0, true));",
+      ].join("\n"),
+    ],
+    [
       "returned from a try whose finally releases it",
       "SC5011",
       [
@@ -411,7 +440,7 @@ describe("FFI borrowed-bytes views", () => {
         ffi_format: 8,
         functions: [
           ...functions,
-          visit,
+          ...extras,
           {
             name: "bvOnTick",
             symbol: "bv_on_tick",
