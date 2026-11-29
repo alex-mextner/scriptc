@@ -515,6 +515,7 @@ import {
   emitLibDefs,
   emitModuleParts,
   emitParts,
+  initBodySymbols,
   helperDefs,
   workerMinFunctions,
 } from "./emit-module.js";
@@ -3618,6 +3619,7 @@ export class LlEmitter {
             profiled,
             this.cpuCopies,
             this.cpuCopies === "dispatch" ? this.copySelection() : undefined,
+            new Set(initBodySymbols(this)),
           );
     const all = this.heapCensus === null ? out : [...out, this.heapCensus.definitions().join("\n")];
     return alignFunctionEntries(all);

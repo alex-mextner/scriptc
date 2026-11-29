@@ -329,6 +329,10 @@ interface Definition {
  * Direct calls between cloned functions go to the caller's own tier, so the
  * level is tested once on entry into the program's code.
  *
+ * A function named in `oneBody` keeps its one body under its own name: the
+ * bodies an exported initializer runs, which run once and are listed by
+ * name for the artifact's audit (emit-module.ts initBodySymbols).
+ *
  * With a `selection`, only the functions it keeps are copied, and the
  * others keep their one body: the functions a profile names when the build
  * uses one, whose body has a loop, up to the text the cap allows
@@ -337,6 +341,7 @@ export function cloneForCpuDispatch(
   parts: readonly string[],
   mode: CpuCopies = "dispatch",
   selection?: CpuCopySelection,
+  oneBody: ReadonlySet<string> = new Set(),
 ): string[] {
   const program: { index: number; chunks: string[] }[] = [];
   for (let i = 1; i < parts.length; i++)
@@ -351,7 +356,7 @@ export function cloneForCpuDispatch(
       const close = chunk.indexOf("\n}", newline);
       if (close < 0) continue;
       const body = chunk.slice(newline + 1, close + 2);
-      if (!cloneable(header, body)) continue;
+      if (oneBody.has(header.name) || !cloneable(header, body)) continue;
       defs.set(header.name, { header, body, after: chunk.slice(close + 2) });
     }
   if (defs.size === 0) return [...parts];

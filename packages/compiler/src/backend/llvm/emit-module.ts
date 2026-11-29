@@ -1538,12 +1538,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       // mangles like a module initializer. The compiler names them here, by
       // names that are its own (no source identifier holds `%`). LLVM keeps
       // the list and nulls the entry of a body it removes.
-      const bodies = [
-        emitter.exportInit,
-        ...emitter.mod.functions
-          .filter((fn) => fn.name === emitter.mod.entry || /^%init\.\d+$/.test(fn.name))
-          .map((fn) => mangleFunction(fn.name)),
-      ];
+      const bodies = initBodySymbols(emitter);
       out.push(
         `${INIT_BODIES_METADATA} = !{!${INIT_BODIES_NODE}}`,
         `!${INIT_BODIES_NODE} = !{${bodies.map((symbol) => `ptr @${symbol}`).join(", ")}}`,
@@ -3248,6 +3243,18 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
     defs.push(`}`, ``);
   }
   return { globals, defs };
+}
+
+/** The symbols of the bodies an exported initializer runs: the initializer,
+ * the entry function and each module's initializer. None without one. */
+export function initBodySymbols(emitter: LlEmitter): string[] {
+  if (emitter.exportInit === null) return [];
+  return [
+    emitter.exportInit,
+    ...emitter.mod.functions
+      .filter((fn) => fn.name === emitter.mod.entry || /^%init\.\d+$/.test(fn.name))
+      .map((fn) => mangleFunction(fn.name)),
+  ];
 }
 
 export function emitParts(emitter: LlEmitter): string[] {

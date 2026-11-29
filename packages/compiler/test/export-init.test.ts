@@ -4,7 +4,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { compile } from "../src/index.js";
+import { compile, deserializeModule } from "../src/index.js";
+import { emitLlvmModule } from "../src/backend/llvm/emitter.js";
 
 test("--export-init gives a kept-exports module the initializer its exports' module values need", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-export-init-"));
@@ -151,8 +152,10 @@ test.skipIf(process.platform !== "darwin" || process.arch !== "arm64" || !exists
     try {
       const modules = {
         fine: `const TABLE = new Int32Array([3, 5, 8]);
+let runs = 0;
+runs++;
 export function total(): number {
-  return TABLE[0]! + TABLE[1]! + TABLE[2]!;
+  return TABLE[0]! + TABLE[1]! + TABLE[2]! + runs * 100;
 }
 `,
         failing: `if (Date.now() > 0) throw new RangeError("no clock");
@@ -189,19 +192,86 @@ int main(void) {
   bool after_fine = scr_exc_pending();
   double sum = total();
   int again = fine_init();
+  double sum_again = total();
   int failing = failing_init();
-  printf("%d %d %g %d %d %d\\n", fine, after_fine, sum, again, failing, scr_exc_pending());
+  printf("%d %d %g %d %g %d %d\\n", fine, after_fine, sum, again, sum_again, failing, scr_exc_pending());
   return 0;
 }
 `,
       );
       const binary = join(dir, "host");
       execFileSync("clang", [host, ...objects, await runtimeArchive(dir), "-o", binary]);
-      // fine: 0, nothing pending, the table is made, a second call is a no-op.
+      // fine: 0, nothing pending, the table is made and the top level ran
+      // once; a second call answers 0 and runs nothing again.
       // failing: 1, and the exception is the host's to read.
-      expect(execFileSync(binary, { encoding: "utf8" })).toBe("0 0 16 0 1 1\n");
+      expect(execFileSync(binary, { encoding: "utf8" })).toBe("0 0 116 0 116 1 1\n");
+
+      // The optimizer keeps the list of the initializer's bodies.
+      const ll = join(dir, "fine.ll");
+      const res = await compile(join(dir, "fine.ts"), {
+        outDir: dir,
+        outPath: ll,
+        outputKind: "llvm",
+        keepExports: true,
+        exportInit: "fine_init",
+      });
+      if (!res.ok) throw new Error(res.diagnostics.map((d) => d.message).join("\n"));
+      const optimized = execFileSync("clang", ["-O3", "-S", "-emit-llvm", "-Wno-override-module", ll, "-o", "-"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const list = /^!scriptc\.init_bodies = !\{!(\d+)\}$/m.exec(optimized);
+      const node = new RegExp(`^!${list![1]} = !\\{(.*)\\}$`, "m").exec(optimized);
+      expect(node![1]!.split(", ").sort()).toEqual([
+        "ptr @fine_init",
+        "ptr @sc_f__x25_init_0",
+        "ptr @sc_f__x25_main",
+      ]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   },
 );
+
+test("an x86-64-v3 artifact keeps each listed body as the one definition of its name", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-export-init-v3-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const irPath = join(dir, "main.ir.json");
+    await writeFile(
+      entry,
+      `const TABLE = new Int32Array(64);
+for (let i = 0; i < TABLE.length; i++) TABLE[i] = i * 3;
+export function at(i: number): number {
+  let sum = 0;
+  for (let k = 0; k <= i && k < TABLE.length; k++) sum += TABLE[k]!;
+  return sum;
+}
+`,
+    );
+    const res = await compile(entry, { outDir: dir, outPath: irPath, outputKind: "ir", keepExports: true });
+    if (!res.ok) throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const ll = emitLlvmModule(deserializeModule(await readFile(irPath, "utf8")), {
+      targetTriple: "x86_64-unknown-linux-gnu",
+      unwindAbi: true,
+      targetCpu: "x86-64-v3",
+      keepExports: true,
+      omitMain: true,
+      exportInit: "main_init",
+    });
+    const list = /^!scriptc\.init_bodies = !\{!(\d+)\}$/m.exec(ll);
+    const node = new RegExp(`^!${list![1]} = !\\{(.*)\\}$`, "m").exec(ll);
+    const bodies = node![1]!.split(", ").map((operand) => operand.slice("ptr @".length));
+    expect(bodies.sort()).toEqual(["main_init", "sc_f__x25_init_0", "sc_f__x25_main"]);
+    // The pass that copies a function for the baseline and the x86-64-v3
+    // level leaves a dispatcher under its name. A listed body is not copied:
+    // its name is its code.
+    expect(ll).toMatch(/^define [^\n]*@at\.v3\(/m);
+    for (const body of bodies) {
+      expect(ll).toMatch(new RegExp(`^define [^\\n]*@${body}\\(`, "m"));
+      expect(ll).not.toMatch(new RegExp(`@${body}\\.(base|v3)\\(`));
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
