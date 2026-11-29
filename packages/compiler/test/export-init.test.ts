@@ -70,6 +70,9 @@ function _x25_init_user(): number {
     // it and only once it is: every other request is refused, and writes none.
     const refused = join(dir, "refused.json");
     await symlink(dir, join(dir, "alias"));
+    await symlink("refused.json", join(dir, "linked.ll"));
+    await symlink(refused, join(dir, "linked.o"));
+    await symlink(join("alias", "linked.ll"), join(dir, "twice.ll"));
     const kept = { keepExports: true, exportInit: "main_init", initBodiesPath: refused } as const;
     for (const options of [
       { outPath: llPath, outputKind: "llvm", keepExports: true, initBodiesPath: refused },
@@ -79,6 +82,12 @@ function _x25_init_user(): number {
       { outPath: refused, outputKind: "llvm", ...kept },
       // The same file through a symbolic link to its directory.
       { outPath: join(dir, "alias", "refused.json"), outputKind: "llvm", ...kept },
+      // The same file through a link at the artifact's own name, which a
+      // write follows: to the list that is not there yet, and through a
+      // second link.
+      { outPath: join(dir, "linked.ll"), outputKind: "llvm", ...kept },
+      { outPath: join(dir, "linked.o"), outputKind: "obj", ...kept },
+      { outPath: join(dir, "twice.ll"), outputKind: "llvm", ...kept },
     ] as const) {
       const res = await compile(entry, { outDir: dir, ...options });
       expect(res.ok).toBe(false);

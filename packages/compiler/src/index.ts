@@ -95,7 +95,17 @@ import { frontendProcessExecArgv } from "./frontend-process-args.js";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3401,20 +3411,36 @@ async function compileLibraryTracked(
   };
 }
 
-/** The file `path` names, through any symbolic link in its directory: the
- * real path of the nearest directory that exists, and the rest below it. */
+/** The file a write to `path` reaches: through any symbolic link in its
+ * directories, and through one at the name itself, dangling or not. */
 async function fileIdentity(path: string): Promise<string> {
-  let dir = dirname(resolve(path));
-  let rest = basename(path);
-  for (;;) {
-    try {
-      return join(await realpath(dir), rest);
-    } catch {
-      const parent = dirname(dir);
-      if (parent === dir) return join(dir, rest);
-      rest = join(basename(dir), rest);
-      dir = parent;
+  let at = resolve(path);
+  for (let hops = 0; hops < 40; hops++) {
+    let dir = dirname(at);
+    let rest = basename(at);
+    // The real path of the nearest directory that exists, and the rest below it.
+    for (;;) {
+      try {
+        at = join(await realpath(dir), rest);
+        break;
+      } catch {
+        const parent = dirname(dir);
+        if (parent === dir) {
+          at = join(dir, rest);
+          break;
+        }
+        rest = join(basename(dir), rest);
+        dir = parent;
+      }
     }
+    let target: string;
+    try {
+      target = await readlink(at);
+    } catch {
+      return at; // not a link, or not there yet
+    }
+    at = resolve(dirname(at), target);
   }
+  return at;
 }
 
