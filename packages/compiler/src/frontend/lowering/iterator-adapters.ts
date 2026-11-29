@@ -6,6 +6,7 @@ import { boolLit, dynUndefinedExpr, numLit, varRef } from "../../ir/build.js";
 import {
   BOOL,
   DYN,
+  collectionCursorBackingClosed,
   F64,
   STRING,
   type IrExpr,
@@ -57,6 +58,15 @@ export function lowerLibraryCollectionIteratorCall(
           ? receiver.type.key
           : receiver.type.value;
     if (element.kind !== resultType.elem) return null;
+
+    if (
+      !collectionCursorBackingClosed(
+        receiver.type,
+        (id) => lowerer.shapes.get(id),
+        (id) => lowerer.unions.get(id),
+      )
+    )
+      lowerer.unsupported("SC1090", call, "a collection whose backing can retain its own cursor");
     return {
       kind: "libCall",
       fn: "dyn.newCollectionIterator",

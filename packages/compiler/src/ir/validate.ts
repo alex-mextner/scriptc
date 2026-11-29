@@ -50,6 +50,7 @@ import {
   isSupportedArrayElem,
   isSupportedIndexValue,
   isSupportedMapKey,
+  collectionCursorBackingClosed,
   isSupportedMapValue,
   isSupportedSetElem,
   isUnitType,
@@ -4549,6 +4550,16 @@ function validateFunction(
         keys?.kind !== "boolLit"
       )
         err("collection cursor must be built from an exact typed Map/Set projection", e.loc);
+
+      if (
+        source &&
+        !collectionCursorBackingClosed(
+          source,
+          (id) => records.get(id),
+          (id) => unions.get(id),
+        )
+      )
+        err("collection backing can retain its own cursor", e.loc);
     }
     if (e.fn === "dyn.stepCollectionIterator" && e.args[0]?.type.kind !== "collectionIterator")
       err("collection cursor stepping requires a typed collection iterator", e.loc);

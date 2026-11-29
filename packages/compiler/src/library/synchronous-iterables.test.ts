@@ -97,3 +97,17 @@ test("a structural iterator implementation is not admitted as a builtin collecti
   );
   expect(result.ok).toBe(false);
 });
+
+test("primitive projection cannot hide a cursor cycle in its backing Map", () => {
+  const result = prepare(
+    "interface Holder { cursor?: Iterator<string, undefined, undefined>; } " +
+      "export function f(): number { " +
+      "const holder: Holder = {}; const map = new Map<string, Holder>(); " +
+      "map.set('key', holder); holder.cursor = map.keys(); return map.size; }",
+  );
+  expect(result.ok).toBe(false);
+  if (!result.ok)
+    expect(result.diagnostics.some((diag) => diag.message.includes("retain its own cursor"))).toBe(
+      true,
+    );
+});
