@@ -676,14 +676,16 @@ test("a module binding declared UInt64 divides in 64 bits only when its one stor
       join(dir, "tag.ts"),
       `import type { UInt64 } from "@scriptc/types";
 export const tag: UInt64 = 0x7ff1000000000000n;
+export const bad: UInt64 = -1n;
 export let moving: UInt64 = 1n;
 export function lower(): void { moving = moving - 2n; }`,
     );
     await writeFile(
       entry,
       `import type { UInt64 } from "@scriptc/types";
-import { lower, moving, tag } from "./tag.js";
+import { bad, lower, moving, tag } from "./tag.js";
 export function half(): UInt64 { return tag / 2n; }
+export function halfBad(): UInt64 { return bad / 2n; }
 export function halfMoving(): UInt64 { return moving / 2n; }
 export function drop(): void { lower(); }`,
     );
@@ -693,9 +695,26 @@ export function drop(): void { lower(); }`,
     const ll = await readFile(outPath, "utf8");
     // The constant holds a UInt64: its low 64 bits are its value.
     expect(extractFn(ll, "half")).toContain("udiv i64");
-    // A binding that is assigned again may hold -1n, whose half is 0n and
-    // not half of 2^64 - 1: the division stays a BigInt's.
+    // A constant whose one store is no UInt64, and a binding that is
+    // assigned again, may hold -1n, whose half is 0n and not half of
+    // 2^64 - 1: the division stays a BigInt's.
+    expect(extractFn(ll, "halfBad")).not.toContain("udiv i64");
     expect(extractFn(ll, "halfMoving")).not.toContain("udiv i64");
+    // And the program computes what Node does.
+    const program = join(dir, "run.ts");
+    await writeFile(
+      program,
+      `import { drop, half, halfBad, halfMoving } from "./main.js";
+console.log(String(half()), String(halfBad()));
+drop();
+console.log(String(halfMoving()));`,
+    );
+    const binary = join(dir, "run");
+    const linked = await compile(program, { outDir: dir, outPath: binary });
+    if (!linked.ok) throw new Error(linked.diagnostics.map((d) => d.message).join("\n"));
+    const ran = spawnSync(binary, [], { encoding: "utf8" });
+    expect(ran.status).toBe(0);
+    expect(ran.stdout).toBe(`${0x7ff1000000000000n / 2n} 0\n0\n`);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
