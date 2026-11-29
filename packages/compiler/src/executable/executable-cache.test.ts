@@ -4,11 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { CLI_COMMANDS, CLI_OPTIONS } from "../cli/usage.js";
-import {
-  FrontendInputTracker,
-  trackedFileExists,
-  trackedReadFile,
-} from "../frontend/input-tracker.js";
+import { NodeFrontendInputTracker as FrontendInputTracker } from "../frontend/input-tracker-node.js";
+import { trackedFileExists, trackedReadFile } from "../frontend/input-tracker.js";
 import { nativeProgramPartitions } from "../backend/native-codegen-core.js";
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import {

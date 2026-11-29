@@ -71,7 +71,7 @@ async function fixture(): Promise<{
 test("early library cache restores generated artifacts and metadata", async () => {
   const f = await fixture();
   const tracker = new FrontendInputTracker();
-  tracker.run(() => {
+  tracker.runSynchronous(() => {
     trackedReadSource(f.source);
     trackedFileExists(f.missing);
   });
@@ -121,7 +121,7 @@ test("early library cache publishes after creating a fresh output directory", as
   const llvmPath = join(outDir, "entry.lib.ll");
   const options = { ...f.options, outDir, emitIr: false };
   const tracker = new FrontendInputTracker();
-  tracker.run(() => {
+  tracker.runSynchronous(() => {
     trackedAccessibleEntries(f.options.outDir);
     trackedDirectoryExists(outDir);
     trackedAccessibleEntries(outDir);
@@ -161,7 +161,7 @@ test("early library cache publishes after creating a fresh output directory", as
 test("early library cache hits refresh every payload's LRU time", async () => {
   const f = await fixture();
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
     irPath: f.irPath,
@@ -207,7 +207,7 @@ test("early library cache hits refresh every payload's LRU time", async () => {
 test("early library cache misses on source edits and newly-resolved candidates", async () => {
   const f = await fixture();
   const tracker = new FrontendInputTracker();
-  tracker.run(() => {
+  tracker.runSynchronous(() => {
     trackedReadSource(f.source);
     trackedFileExists(f.missing);
   });
@@ -240,7 +240,7 @@ test("early library cache misses on source edits and newly-resolved candidates",
   expect(await readEarlyLibraryCache(f.root, f.options, null)).toBeNull();
   await writeFile(f.llvmPath, "; generated llvm v2\n");
   const editedTracker = new FrontendInputTracker();
-  editedTracker.run(() => {
+  editedTracker.runSynchronous(() => {
     trackedReadSource(f.source);
     trackedFileExists(f.missing);
   });
@@ -296,7 +296,7 @@ test("semantic library cache restores and rebases IR after a comment-only edit",
     entry: "__main",
   } satisfies IrModule;
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
     irPath: f.irPath,
@@ -363,7 +363,7 @@ test("semantic library cache refuses token and directive edits", async () => {
     entry: "__main",
   } satisfies IrModule;
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
     irPath: f.irPath,
@@ -415,7 +415,7 @@ test("semantic LLVM cache accepts comment edits that shift source lines", async 
     entry: "__main",
   } satisfies IrModule;
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
     irPath: f.irPath,
@@ -457,7 +457,7 @@ test("semantic LLVM cache accepts line separator normalization", async () => {
     ].join(separator);
     await writeFile(f.source, sourceBefore);
     const tracker = new FrontendInputTracker();
-    tracker.run(() => trackedReadSource(f.source));
+    tracker.runSynchronous(() => trackedReadSource(f.source));
     await publishEarlyLibraryCache(f.root, f.options, {
       llvmPath: f.llvmPath,
       irPath: f.irPath,
@@ -519,7 +519,7 @@ test("semantic LLVM cache rebases comment edits in multi-source graphs", async (
     entry: "__main",
   } satisfies IrModule;
   const tracker = new FrontendInputTracker();
-  tracker.run(() => {
+  tracker.runSynchronous(() => {
     trackedReadSource(f.source);
     trackedReadSource(imported);
   });
@@ -565,7 +565,7 @@ test("semantic LLVM cache rebases comment edits in multi-source graphs", async (
 test("early library cache is separated by the host Node version", async () => {
   const f = await fixture();
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
     irPath: f.irPath,
@@ -600,7 +600,7 @@ test("early library cache is separated by the host Node version", async () => {
 test("early library cache rejects corrupted artifacts and metadata", async () => {
   const f = await fixture();
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
     irPath: f.irPath,
@@ -638,7 +638,7 @@ test("early library cache rejects corrupted artifacts and metadata", async () =>
 test("disabled early library cache performs no reads or writes", async () => {
   const f = await fixture();
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   const publish = {
     llvmPath: f.llvmPath,
     irPath: f.irPath,
@@ -689,7 +689,7 @@ test("a dev library reuses cached LLVM only when an edit keeps source positions"
     entry: "__main",
   } satisfies IrModule;
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
     irPath: f.irPath,

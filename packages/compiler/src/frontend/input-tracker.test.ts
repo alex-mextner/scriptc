@@ -4,9 +4,9 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
+import { NodeFrontendInputTracker as FrontendInputTracker } from "./input-tracker-node.js";
 import {
   type FrontendInputProbe,
-  FrontendInputTracker,
   changedFrontendInput,
   frontendInputsSemanticallyMatch,
   frontendInputsStillMatch,
@@ -1090,6 +1090,26 @@ test("a nested observation reports its own inputs and passes them to the running
   expect(alone.inputs.probes.map((probe) => probe.path)).toEqual([inside]);
 });
 
+test("Node tracking scopes stay separate across interleaved continuations", async () => {
+  const left = new FrontendInputTracker();
+  const right = new FrontendInputTracker();
+  const paused = left.run(async () => {
+    trackedHostFact("left:before", "yes");
+    await Promise.resolve();
+    observeFrontendInputs(() => {
+      trackedHostFact("left:after", "yes");
+      markFrontendInputsUnstable("left observation");
+    });
+  });
+  await right.run(async () => {
+    await paused;
+    trackedHostFact("right:after", "yes");
+  });
+  expect(left.snapshot().probes.map((probe) => probe.path)).toEqual(["left:after", "left:before"]);
+  expect(left.snapshot().unstable).toBe("left observation");
+  expect(right.snapshot().probes.map((probe) => probe.path)).toEqual(["right:after"]);
+  expect(right.snapshot().stable).toBe(true);
+});
 test("a replay names the first input that changed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-inputs-"));
   scratch.push(dir);

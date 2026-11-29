@@ -225,9 +225,10 @@ import { dynIndexFastpath } from "./ir/js-ic.js";
 import { representationReportPath } from "./backend/llvm/repr-report.js";
 import {
   type FrontendInputSnapshot,
-  FrontendInputTracker,
+  type FrontendInputTracker,
   trackedReadFile,
 } from "./frontend/input-tracker.js";
+import { NodeFrontendInputTracker } from "./frontend/input-tracker-node.js";
 import {
   libraryFrontendImplementationFingerprint,
   publishEarlyLibraryCache,
@@ -619,7 +620,7 @@ export async function compile(
   const overlayEnv = process.env["SCRIPTC_SHAPE_OVERLAY"];
   if (opts.shapeOverlay !== undefined)
     process.env["SCRIPTC_SHAPE_OVERLAY"] = opts.shapeOverlay ? "1" : "0";
-  const frontendInputs = new FrontendInputTracker();
+  const frontendInputs = new NodeFrontendInputTracker();
   const warnings: CompileWarningSink = { warnings: [], sourceTexts: null };
   // compileTracked starts it for a build with no earlier build of the same invocation.
   const frontendProcess = preparesInChildProcess(opts) ? new FrontendProcess() : undefined;
@@ -1958,7 +1959,7 @@ export async function runFrontendProcess(requestPath: string, resultPath: string
       ? await prepareBuildCacheRoot(buildCacheRoot())
       : null,
   );
-  const frontendInputs = new FrontendInputTracker();
+  const frontendInputs = new NodeFrontendInputTracker();
   const warnings: CompileWarningSink = { warnings: [], sourceTexts: null };
   let result: FrontendProcessResult = { kind: "failed" };
   try {
@@ -3112,7 +3113,7 @@ async function emitSemanticLibraryHit(
 
 export async function compileLibrary(opts: CompileLibraryOptions): Promise<CompileLibraryResult> {
   clearCompileSessionCaches();
-  const frontendInputs = new FrontendInputTracker();
+  const frontendInputs = new NodeFrontendInputTracker();
   try {
     return await frontendInputs.run(() => compileLibraryTracked(opts, frontendInputs));
   } catch (error) {
@@ -3134,7 +3135,7 @@ export async function compileLibrary(opts: CompileLibraryOptions): Promise<Compi
 
 async function compileLibraryTracked(
   opts: CompileLibraryOptions,
-  frontendInputs: FrontendInputTracker,
+  frontendInputs: NodeFrontendInputTracker,
 ): Promise<CompileLibraryResult> {
   const timingOn = process.env["SCRIPTC_TIMING"] === "1";
   const timingStart = performance.now();

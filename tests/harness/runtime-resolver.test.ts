@@ -401,7 +401,7 @@ test("runtime lookup tracks failed candidates as well as selected files", () => 
   try {
     makeCases(directory);
     const tracker = new FrontendInputTracker();
-    tracker.run(() => resolveCjsRuntime(join(directory, "app/main.cjs"), "./data"));
+    tracker.runSynchronous(() => resolveCjsRuntime(join(directory, "app/main.cjs"), "./data"));
     const probes = tracker.snapshot().probes;
     expect(probes).toContainEqual({
       op: "kind",

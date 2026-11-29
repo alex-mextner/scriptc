@@ -112,7 +112,7 @@ test("pure runtime URL and builtin resolution needs no process services", () => 
 test("a relative lookup path records the working directory as an input", () => {
   const entry = join(process.cwd(), "main.mjs");
   const relative = new FrontendInputTracker();
-  relative.run(() => {
+  relative.runSynchronous(() => {
     resolveRequireRuntime(entry, "lookup-fixture", process.platform, ["./vendor"]);
   });
   const cwdProbe = { op: "host", path: "cwd", value: process.cwd() };
@@ -122,7 +122,7 @@ test("a relative lookup path records the working directory as an input", () => {
   // without lookup paths starts from the requesting file.
   for (const paths of [[process.cwd()], undefined]) {
     const absolute = new FrontendInputTracker();
-    absolute.run(() => {
+    absolute.runSynchronous(() => {
       resolveRequireRuntime(entry, "lookup-fixture", process.platform, paths);
     });
     expect(absolute.snapshot().probes).not.toContainEqual(cwdProbe);
@@ -132,7 +132,7 @@ test("a relative lookup path records the working directory as an input", () => {
 test("a frontend entry recorded under another working directory is not reused", () => {
   const entry = join(process.cwd(), "main.mjs");
   const tracker = new FrontendInputTracker();
-  tracker.run(() => {
+  tracker.runSynchronous(() => {
     resolveRequireRuntime(entry, "lookup-fixture", process.platform, ["./vendor"]);
   });
   const snapshot = tracker.snapshot();
