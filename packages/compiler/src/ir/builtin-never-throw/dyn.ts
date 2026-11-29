@@ -26,4 +26,10 @@ export const dynNeverThrow: readonly IrLibFn[] = [
   // A count and a table lookup by the wrapped instance's address.
   "dyn.prototypesReplaced",
   "dyn.prototypeReplaced",
+  // Typed cursors only read scalar storage; no user code or pending exception.
+  "dyn.newCollectionIterator",
+  "dyn.stepCollectionIterator",
+  "dyn.collectionIteratorBoolean",
+  "dyn.collectionIteratorNumber",
+  "dyn.collectionIteratorString",
 ];
