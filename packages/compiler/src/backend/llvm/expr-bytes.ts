@@ -639,6 +639,13 @@ export function emitToUint32(
 ): string {
   if (uint32 !== undefined) return uint32;
   const B = host.B;
+  if (expr && host.finiteU32Inputs?.has(expr)) {
+    // Ordered, finite and in the unsigned word domain. Truncation towards
+    // zero is JS ToUint32 on this domain, including for fractions and -0.
+    const out = B.tmp();
+    B.line(`${out} = fptoui double ${value} to i32`);
+    return out;
+  }
   if (expr && host.integerRanges.get(expr)) {
     const integer = B.tmp();
     const out = B.tmp();

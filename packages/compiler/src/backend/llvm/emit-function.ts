@@ -367,6 +367,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       : slotFacts,
   );
   emitter.integerRanges = rangeFacts.ranges;
+  emitter.finiteU32Inputs = rangeFacts.finiteU32Inputs;
   emitter.integerLoopRanges = rangeFacts.loopRanges;
   beginLoopEntryVersions(emitter, numericFn, slotFacts, rangeFacts);
   emitter.int32Elements = slotFacts.elements ?? null;
@@ -534,7 +535,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
 
   const paramIds = new Set(fn.params.map((p) => p.localId));
   if (emitter.debug === null) {
-    for (const id of findIntegerViews(numericFn, emitter.nodeIndex)) {
+    for (const id of findIntegerViews(numericFn, emitter.nodeIndex, rangeFacts.finiteU32Inputs)) {
       // An i32 slot is its own view.
       if (emitter.int32Locals.has(id)) continue;
       const slot = B.slot();

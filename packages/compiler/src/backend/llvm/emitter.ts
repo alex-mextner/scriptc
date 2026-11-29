@@ -2421,6 +2421,7 @@ export class LlEmitter {
    * not a constructor (where they change), not async or a generator. */
   finalFieldBorrows = false;
   integerRanges: IntegerRanges = new Map();
+  finiteU32Inputs: ReadonlySet<IrExpr> | undefined;
   /** The current function's parameters whose every call passes an array of a
    * known number of present elements (IrParam.constLength). */
   constLengthParams = new Map<string, number>();

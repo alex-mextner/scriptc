@@ -1425,3 +1425,46 @@ test("a cursor of a loop over a typed array keeps its writes within the largest 
   // write takes the loop range instead.
   expect(analyzeIntegerRanges(f).get(counted)).toEqual({ min: 1, max: 2 ** 48 });
 });
+
+test("ordered u32 guard proves only the immediately dominated f64 conversion input", () => {
+  const guard = (id: string, negated = true): Extract<IrStmt, { kind: "if" }> => {
+    const within: IrExpr = {
+      loc,
+      kind: "logical",
+      op: "&&",
+      type: BOOL,
+      left: { ...bin(">=", ref(id), num(0)), type: BOOL },
+      right: { ...bin("<=", ref(id), num(4294967295)), type: BOOL },
+    };
+    return {
+      loc,
+      kind: "if",
+      cond: negated ? { loc, kind: "unary", op: "!", operand: within, type: BOOL } : within,
+      then: [{ loc, kind: "return", value: num(-1) }],
+      else_: null,
+    };
+  };
+  const x = ref();
+  const convert: IrStmt = {
+    loc,
+    kind: "varDecl",
+    localId: "cell",
+    init: bin(">>>", x, num(0)),
+  };
+  for (const [body, granted] of [
+    [[guard("x"), convert], true],
+    [[guard("x", false), convert], false],
+    [[guard("other"), convert], false],
+    [[guard("x"), assign(ref("unknown")), convert], false],
+    [[guard("x"), convert, { loc, kind: "exprStmt", expr: x }], false],
+    [[{ loc, kind: "exprStmt", expr: x }, guard("x"), convert], false],
+    [[{ ...guard("x"), then: [] }, convert], false],
+  ] satisfies [IrStmt[], boolean][]) {
+    const facts = analyzeIntegerRangeFacts(fn(body));
+    expect(facts.finiteU32Inputs?.has(x) ?? false).toBe(granted);
+    expect(facts.ranges.get(x) ?? null).toBeNull();
+  }
+  expect(
+    analyzeIntegerRangeFacts(fn([guard("x"), convert], true)).finiteU32Inputs?.has(x) ?? false,
+  ).toBe(false);
+});

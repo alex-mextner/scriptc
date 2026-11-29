@@ -17,7 +17,11 @@ const LOOP_KINDS: readonly IrNodeKind[] = ["for", "forOf", "while", "doWhile"];
  * compare converts the stored number back, and LLVM moves that number's
  * conversion into the join of a NaN-coded typed-array read (`phi [sitofp x,
  * 0.0]`), where nothing folds it back to the integer. */
-export function findIntegerViews(fn: IrFunction, nodes?: IrNodeIndex): Set<string> {
+export function findIntegerViews(
+  fn: IrFunction,
+  nodes?: IrNodeIndex,
+  finiteU32Inputs?: ReadonlySet<IrExpr>,
+): Set<string> {
   const wanted = new Set<string>();
   if (fn.async || fn.generator) return wanted;
   // Every view is wanted inside a loop: a body without one wants none.
@@ -33,7 +37,12 @@ export function findIntegerViews(fn: IrFunction, nodes?: IrNodeIndex): Set<strin
   );
   let loopDepth = 0;
   const operand = (expr: IrExpr): void => {
-    if (loopDepth > 0 && expr.kind === "varRef" && expr.type.kind === "f64")
+    if (
+      loopDepth > 0 &&
+      expr.kind === "varRef" &&
+      expr.type.kind === "f64" &&
+      !finiteU32Inputs?.has(expr)
+    )
       wanted.add(expr.localId);
   };
   const declared = new Set<string>();
