@@ -58,6 +58,7 @@ import {
   makeCycleAdmission,
   orderedImportsOf,
   requireSpecOf,
+  resolveBorrowedModule,
   resolveImport,
   resolveNpmImport,
 } from "../program.js";
@@ -1067,6 +1068,8 @@ function boundedProgramTargetOf(
   sf: ts.SourceFile,
   spec: string,
 ): ts.SourceFile | null {
+  const borrowed = resolveBorrowedModule(program, sf, spec, "runtime");
+  if (borrowed !== undefined) return borrowed;
   const path = resolveNodeRuntimeModule(sf.fileName, spec);
   return path === null ? null : (program.getSourceFile(path) ?? null);
 }

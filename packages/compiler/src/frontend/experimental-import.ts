@@ -3,9 +3,9 @@
  * scriptc builds lower its exports (lowering/lifetime-regions.ts,
  * lowering/intern-tables.ts, lowering/thread-slots.ts) and never compile
  * its body. */
-import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import * as ts from "./ts7/adapter.js";
+import { trackedReadFile } from "./input-tracker.js";
 
 export const EXPERIMENTAL_MODULE = "@scriptc/experimental";
 
@@ -79,10 +79,13 @@ export function isExperimentalDeclarationFile(
   if (answer === undefined) {
     const manifest = join(dir, "package.json");
     try {
+      const text = trackedReadFile(manifest);
+      const data: unknown = text === null ? null : JSON.parse(text);
       answer =
-        existsSync(manifest) &&
-        (JSON.parse(readFileSync(manifest, "utf8")) as { name?: unknown }).name ===
-          EXPERIMENTAL_MODULE;
+        data !== null &&
+        typeof data === "object" &&
+        "name" in data &&
+        data.name === EXPERIMENTAL_MODULE;
     } catch {
       answer = false;
     }

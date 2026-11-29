@@ -27,7 +27,7 @@ import {
 } from "../executable/lowered.js";
 import { prepareExecutableModule } from "../executable/prepare.js";
 import type { FfiProfile } from "../ffi/ffi-manifest.js";
-import type { FrontendFactory } from "../frontend/pipeline.js";
+import type { BorrowedFrontend, FrontendFactory } from "../frontend/pipeline.js";
 import {
   FrontendInputTracker,
   changedFrontendInput,
@@ -491,7 +491,7 @@ export function prepareNativeExecutable(
   options: CompileRequestOptions,
   ffi: FfiProfile | null,
   toolchain: NativeToolchain,
-  frontend: FrontendFactory,
+  frontend: FrontendFactory | BorrowedFrontend,
   cache: NativeCache | null,
   timing: CompilationTiming = () => {},
   /** The input observations this build's output depends on, when they are
@@ -499,6 +499,25 @@ export function prepareNativeExecutable(
    * cache entry is published): the unchanged-build record stores them. */
   onInputs?: (probes: FrontendInputSnapshot) => void,
 ): NativeExecutableInput | CompileFailure {
+  const borrowed = typeof frontend !== "function";
+  const factory = typeof frontend === "function" ? frontend : frontend.create;
+  if (borrowed) {
+    const refusal = usesLoweredProgram(options)
+      ? "a borrowed TypeScript program cannot use lowered program replay"
+      : options.define !== undefined
+        ? "a borrowed TypeScript program cannot use build definitions"
+        : options.nodeIslands !== undefined || options.npmStatic !== undefined
+          ? "a borrowed TypeScript program cannot change its selected module world"
+          : null;
+    if (refusal !== null) {
+      return {
+        ok: false,
+        diagnostics: [nativeCodegenDiag("SC3002", refusal, entry)],
+        sourceTexts: new Map(),
+      };
+    }
+    cache = null;
+  }
   const outputKind = options.outputKind ?? "exe";
   const targetCpuRefusal = targetCpuTargetRefusal(
     options.targetCpu,
@@ -526,7 +545,7 @@ export function prepareNativeExecutable(
   // A toolchain input that cannot be read leaves the build to its cache misses.
   let inputs: Record<string, unknown> | null = null;
   try {
-    inputs = nativeFrontendInputs(entry, options, ffi, toolchain);
+    if (!borrowed) inputs = nativeFrontendInputs(entry, options, ffi, toolchain);
   } catch {
     inputs = null;
     keyless = "the compiler's toolchain could not be identified";
@@ -572,7 +591,10 @@ export function prepareNativeExecutable(
   }
   // Why an edit that keeps the tokens still runs the frontend.
   timing("frontend-cache-miss", missReason === null ? undefined : { reason: missReason });
-  const tracker = new FrontendInputTracker(previous);
+  const tracker = new FrontendInputTracker(
+    previous,
+    typeof frontend === "function" ? undefined : frontend.readPackageJson,
+  );
   // The island steps (executable/islands.ts) follow lowering inside the
   // tracker, so the project configuration they read is an input too.
   const lowered = tracker.runSynchronous(() => {
@@ -591,7 +613,7 @@ export function prepareNativeExecutable(
           options,
           ffi,
           toolchain.target.platform,
-          frontend,
+          factory,
           timing,
           new Map(),
           true,
@@ -645,8 +667,8 @@ export function prepareNativeExecutable(
           objectAudit: options.sanitize === true,
           sanitizeAttributes: options.sanitize === true,
           lowRegion: lowRegionTarget(toolchain.target.platform, options.sanitize === true),
-          functionWorkers: emitWorkers(),
-          forkPrimitives: emitForkPrimitives(),
+          functionWorkers: borrowed ? 1 : emitWorkers(),
+          forkPrimitives: borrowed ? undefined : emitForkPrimitives(),
           timing,
           ...inlineRcOption(options.optimization, options.sanitize === true),
           ...(options.detachedExit === true && outputKind === "exe" ? { detachedExit: true } : {}),
@@ -716,13 +738,30 @@ export function prepareNativeLibrary(
   options: CompileLibraryOptions,
   archivePath: string,
   toolchain: NativeToolchain,
-  frontend: FrontendFactory,
+  frontend: FrontendFactory | BorrowedFrontend,
   cache: NativeCache | null,
   timing: CompilationTiming = () => {},
 ): NativeExecutableInput | CompileFailure {
   const proofOptions = libraryProofOptions(profile, options);
   if (!proofOptions.ok) return proofOptions;
   const { proofs } = proofOptions;
+  const factory = typeof frontend === "function" ? frontend : frontend.create;
+  if (typeof frontend !== "function") {
+    if (profile.npmStatic.length > 0) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            "a borrowed TypeScript program cannot select library packages",
+            profile.entry,
+          ),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+    cache = null;
+  }
   const stem = basename(profile.entry).replace(/\.(ts|mts|cts|js|mjs|cjs)$/, "");
   const outputPaths = [
     archivePath,
@@ -770,7 +809,10 @@ export function prepareNativeLibrary(
     }
   }
   timing("frontend-cache-miss");
-  const tracker = new FrontendInputTracker();
+  const tracker = new FrontendInputTracker(
+    undefined,
+    typeof frontend === "function" ? undefined : frontend.readPackageJson,
+  );
   const prepared = tracker.runSynchronous(() => {
     for (let directory = dirname(profile.entry); ; directory = dirname(directory)) {
       trackedReadFile(join(directory, "tsconfig.json"));
@@ -783,7 +825,7 @@ export function prepareNativeLibrary(
       options.profilePath,
       toolchain.compilerVersion,
       toolchain.target.platform,
-      frontend,
+      factory,
       timing,
       proofs,
     );

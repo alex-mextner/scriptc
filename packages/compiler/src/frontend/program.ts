@@ -832,6 +832,8 @@ export interface LoadResult {
   /** How scriptc's type world differs from the project's own tsc setup —
    * used only to label the TypeScript errors those differences cause. */
   typeWorld?: TypeWorldDifferences;
+  /** Authoritative checkJs choice of a supplied project with no Scriptc type-world rewrite. */
+  projectCheckJs?: boolean;
   /** Whether a file is a dependency's shipped JavaScript (see
    * dependencyJsPredicate): preflight reports no checker diagnostics for it,
    * and the lowering compiles it as unchecked JavaScript. */
@@ -7083,6 +7085,42 @@ function typeOnlyNamespace7(decl: ts.ModuleDeclaration): boolean {
   );
 }
 
+/** Answers the host's exact runtime edge within its checked snapshot. Null
+ * is a miss in that snapshot, not permission to read an edge from disk. */
+export type BorrowedModuleResolver = (
+  from: ts.SourceFile,
+  specifier: string,
+  resolutionKind: "import" | "require" | "runtime",
+) => ts.SourceFile | null;
+
+const borrowedModuleResolvers = new WeakMap<ts.Program, BorrowedModuleResolver>();
+
+export function borrowModuleResolution(
+  program: ts.Program,
+  resolver: BorrowedModuleResolver,
+): () => void {
+  if (borrowedModuleResolvers.has(program))
+    throw new Error("TypeScript program is already borrowed");
+  borrowedModuleResolvers.set(program, resolver);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    borrowedModuleResolvers.delete(program);
+  };
+}
+/** Undefined means ordinary Scriptc resolution; null is the borrower's
+ * definitive miss. Runtime queries are exact (no TypeScript extension
+ * substitution), for bounded non-literal import expressions. */
+export function resolveBorrowedModule(
+  program: ts.Program,
+  from: ts.SourceFile,
+  specifier: string,
+  kind: "import" | "require" | "runtime",
+): ts.SourceFile | null | undefined {
+  const resolver = borrowedModuleResolvers.get(program);
+  return resolver === undefined ? undefined : resolver(from, specifier, kind);
+}
 /** Resolves an import specifier from `from` to a source file of the
  * program, or null (unresolvable / outside the program). Exported (as
  * resolveImport) for the lowering: CommonJS require statements lower to
@@ -7098,6 +7136,8 @@ function resolveImport7(
    * classify it. The walks that model real loads pass the default. */
   reportMiss = true,
 ): ts.SourceFile | null {
+  const borrowed = resolveBorrowedModule(program, from, specifier, resolutionKind);
+  if (borrowed !== undefined) return borrowed;
   const resolved = resolveProjectModule(from.fileName, specifier);
   if (resolved !== null) return program.getSourceFile(resolved) ?? null;
   // A JSON document is data, not a package's module surface: Node reads it in
@@ -8775,7 +8815,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
   // a call with the wrong arity, and a subclass member that does not
   // match its base (the rows that say `checkedJs: "enforce"` in
   // JS_OPINIONS).
-  const projectCheckJs = load.typeWorld?.projectCheckJs ?? false;
+  const projectCheckJs = load.projectCheckJs ?? load.typeWorld?.projectCheckJs ?? false;
   // The opinion sites this preflight admits (tsc-codes.ts, JS_OPINIONS),
   // deduped across the worlds the gate consults (the lowering world, the
   // project world, the JSX text). The lowering asks opinionAt about one of

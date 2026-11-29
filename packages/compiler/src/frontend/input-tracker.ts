@@ -368,7 +368,10 @@ export class FrontendInputTracker {
   /** `previous` is the snapshot of an earlier run whose cache entry is being
    * rebuilt: a file whose settled identity has not changed since then has the
    * content it hashed, so its digest is not computed again. */
-  constructor(previous?: FrontendInputSnapshot) {
+  constructor(
+    previous?: FrontendInputSnapshot,
+    readonly readPackageJson?: (path: string) => string | null,
+  ) {
     for (const probe of previous?.probes ?? [])
       if (probe.op === "file" && probe.identity !== undefined)
         this.known.set(probe.path, { identity: probe.identity, digest: probe.digest });
@@ -771,7 +774,7 @@ export function observeFrontendInputs<T>(fn: () => T): {
   result: T;
   inputs: FrontendInputSnapshot;
 } {
-  const tracker = new FrontendInputTracker();
+  const tracker = new FrontendInputTracker(undefined, activeFrontendTracker()?.readPackageJson);
   const result =
     synchronousTracker !== undefined || activeTracker.getStore() === undefined
       ? tracker.runSynchronous(fn)
@@ -780,7 +783,15 @@ export function observeFrontendInputs<T>(fn: () => T): {
 }
 
 /** `path`'s kind, from this compile's answers when it already asked. */
+/** A borrowed build reads package scopes from its caller, including absence.
+ * Nested observers cannot make an absent manifest fall back to disk. */
+function borrowedPackageJson(path: string): string | null | undefined {
+  if (basename(path) !== "package.json") return undefined;
+  return activeFrontendTracker()?.readPackageJson?.(path);
+}
 function kindOf(path: string, tracked: boolean): FrontendPathKind {
+  const manifest = borrowedPackageJson(path);
+  if (manifest !== undefined) return manifest === null ? "missing" : "file";
   const tracker = activeFrontendTracker();
   const cached = tracker?.kindFor(path);
   if (cached !== undefined) return cached;
@@ -890,6 +901,8 @@ export function trackedWholeText(path: string): void {
  * (SourceTextObserver). */
 export function trackedReadSource(path: string): string | null {
   path = resolve(path);
+  const manifest = borrowedPackageJson(path);
+  if (manifest !== undefined) return manifest;
   const virtual = virtualSources.get(path);
   if (virtual !== undefined) return virtual;
   const tracker = activeFrontendTracker();
@@ -919,6 +932,8 @@ export function trackedReadSource(path: string): string | null {
 /** A file's raw bytes, recorded by their digest. */
 export function trackedReadBytes(path: string): Uint8Array | null {
   path = resolve(path);
+  const manifest = borrowedPackageJson(path);
+  if (manifest !== undefined) return manifest === null ? null : new TextEncoder().encode(manifest);
   const virtual = virtualSources.get(path);
   if (virtual !== undefined) return new TextEncoder().encode(virtual);
   const tracker = activeFrontendTracker();
