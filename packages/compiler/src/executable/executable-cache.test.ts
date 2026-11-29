@@ -950,6 +950,10 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
       "--lto-exports is refused for every output but LLVM IR, and only executables are cached",
   },
   "export-init": { keyed: (o) => ({ ...o, exportInit: "module_init" }) },
+  "init-bodies": {
+    unkeyed:
+      "--init-bodies is refused for every output but LLVM IR, assembly and objects, and only executables are cached",
+  },
   proofs: { keyed: (o) => ({ ...o, proofs: { hash: "a".repeat(64), requireProofs: true } }) },
   "require-proofs": { keyed: (o) => ({ ...o, proofs: { hash: "none", requireProofs: true } }) },
   "provenance-sources": {
