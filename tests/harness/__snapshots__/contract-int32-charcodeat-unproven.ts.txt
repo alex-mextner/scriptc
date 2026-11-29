@@ -60,3 +60,21 @@ contract-int32-charcodeat-unproven.ts:51:22 - error SC7002: the value stored int
   52 |     return c;
 
   hint: make the int32 conversion explicit, for example 'text.charCodeAt(i) | 0', so Node computes the same value
+
+contract-int32-charcodeat-unproven.ts:63:22 - error SC7002: the value stored into 'c' (Int32) is not provably an int32: 'text.charCodeAt(i)'
+
+  62 |     i = i - 9007199254740991;
+  63 |     const c: Int32 = text.charCodeAt(i);
+     |                      ^~~~~~~~~~~~~~~~~~
+  64 |     return c;
+
+  hint: make the int32 conversion explicit, for example 'text.charCodeAt(i) | 0', so Node computes the same value
+
+contract-int32-charcodeat-unproven.ts:73:22 - error SC7002: the value stored into 'c' (Int32) is not provably an int32: 'text.charCodeAt(i + 2)'
+
+  72 |     i = i + 1;
+  73 |     const c: Int32 = text.charCodeAt(i + 2);
+     |                      ^~~~~~~~~~~~~~~~~~~~~~
+  74 |     return c;
+
+  hint: make the int32 conversion explicit, for example 'text.charCodeAt(i + 2) | 0', so Node computes the same value

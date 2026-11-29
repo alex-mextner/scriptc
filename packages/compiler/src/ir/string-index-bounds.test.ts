@@ -162,10 +162,19 @@ function widened(text: string): number {
 export function viaMaybe(x: string | undefined): number {
   return widened(x!);
 }
+// An integer parameter (through | 0) that a condition bounds keeps the bound across an exact step.
+export function integerParameter(s: string, p: number): number {
+  let i = p | 0;
+  if (i >= 0 && i + 3 < s.length) {
+    i = i + 1;
+    return s.charCodeAt(i + 2);
+  }
+  return -1;
+}
 console.log(loopLength("ab"), loopIncrement("ab"), aliasLoop("ab"), whileStep("ab"), lookahead("ab"));
 console.log(pairSkip("ab"), andPairSkip("ab", "cd"), earlyReturn("ab"), orGuard("sa"), guardThenStep("ab"));
 console.log(lengthMinusOne("ab"), ternary("ab"), checkedParameter("ab", 1), strideTwo("abcd"));
-console.log(optionalParam("ab"), viaMaybe("ab"));
+console.log(optionalParam("ab"), viaMaybe("ab"), integerParameter("abcdef", 1));
 `;
 
 const UNPROVEN = `
@@ -260,17 +269,44 @@ export function writeInsideOr(s: string, i: number): number {
   if (i < 0 || i >= s.length || (i = s.length) < 0) return -1;
   return s.charCodeAt(i);
 }
+// A step carries the bound only when the arithmetic is exact: a huge step rounds, so i + K - K is not always i.
+export function hugeStep(s: string): number {
+  let i = 1;
+  if (i < s.length) {
+    i = i + 9007199254740991;
+    i = i - 9007199254740991;
+    return s.charCodeAt(i);
+  }
+  return -1;
+}
+export function hugeStepUp(s: string): number {
+  let i = 0;
+  if (i + 1 < s.length) {
+    i = i + 4294967296;
+    return s.charCodeAt(i);
+  }
+  return -1;
+}
+// A number with a fraction can round up across a power of two when it steps, so its bound is dropped.
+export function fractionalStep(s: string, i: number): number {
+  if (i >= 0 && i + 3 < s.length) {
+    i = i + 1;
+    return s.charCodeAt(i + 2);
+  }
+  return -1;
+}
 console.log(unguarded("ab", 1), lookaheadUnguarded("ab"), counterReset("ab", 0), counterDown("ab"));
 console.log(otherString("ab", "cd"), reassigned("a", "b"), writtenAfterGuard("ab", 0), orTrue("a", false));
 console.log(continueAfterReset("ab", 0), shiftedIndex("ab"), afterLoop("ab"), nanGuard("ab", 1));
 console.log(writeInsideAnd("ab", 1), writeInsideNegatedAnd("ab", 1), writeInsideOr("ab", 1));
+console.log(hugeStep("ab"), hugeStepUp("ab"), fractionalStep("abcdef", 0.5));
 `;
 
 describe("provenCharCodeReads", () => {
   test("proves the reads whose index is below the string's length on every path", async () => {
     const reads = await readsOf(PROVEN);
     const names = [...reads.keys()].filter((name) => reads.get(name)!.total > 0);
-    expect(names.length).toBe(16);
+    expect(names.length).toBe(17);
     for (const name of names) {
       const { total, proven } = reads.get(name)!;
       expect({ name, proven }).toEqual({ name, proven: total });

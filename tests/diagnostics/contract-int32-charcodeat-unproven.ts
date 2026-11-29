@@ -54,5 +54,28 @@ function rewrittenInCondition(text: string, i: number): Int32 {
   return -1;
 }
 
+// A huge step rounds, so adding and subtracting the same amount does not bring the index back.
+function roundTrip(text: string): Int32 {
+  let i = 1;
+  if (i < text.length) {
+    i = i + 9007199254740991;
+    i = i - 9007199254740991;
+    const c: Int32 = text.charCodeAt(i);
+    return c;
+  }
+  return -1;
+}
+
+// A number with a fraction can round up when it steps, so the bound does not survive the step.
+function fractional(text: string, i: number): Int32 {
+  if (i >= 0 && i + 3 < text.length) {
+    i = i + 1;
+    const c: Int32 = text.charCodeAt(i + 2);
+    return c;
+  }
+  return -1;
+}
+
 console.log(unguarded("ab", 1), lookahead("ab"), otherString("ab", "cd"), reset("ab", 0), shifted("ab"));
 console.log(rewrittenInCondition("ab", 1));
+console.log(roundTrip("ab"), fractional("abcdef", 0.5));

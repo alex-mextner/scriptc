@@ -13,18 +13,25 @@ const ZERO = "#0";
  *   Using a fact therefore needs `nonneg(base)`. */
 interface State {
   nonneg: Set<string>;
+  /** Locals holding an integer: no NaN and no fraction, so arithmetic on them is exact below 2^53. */
+  int: Set<string>;
   lt: Map<string, number>;
 }
 
-const EMPTY: State = { nonneg: new Set(), lt: new Map() };
+const EMPTY: State = { nonneg: new Set(), int: new Set(), lt: new Map() };
 
-const copy = (state: State): State => ({ nonneg: new Set(state.nonneg), lt: new Map(state.lt) });
+const copy = (state: State): State => ({
+  nonneg: new Set(state.nonneg),
+  int: new Set(state.int),
+  lt: new Map(state.lt),
+});
 const ltKey = (base: string, string: string): string => `${base}\0${string}`;
 const baseOf = (key: string): string => key.slice(0, key.indexOf("\0"));
 
 function intersect(a: State, b: State): State {
-  const out: State = { nonneg: new Set(), lt: new Map() };
+  const out: State = { nonneg: new Set(), int: new Set(), lt: new Map() };
   for (const id of a.nonneg) if (b.nonneg.has(id)) out.nonneg.add(id);
+  for (const id of a.int) if (b.int.has(id)) out.int.add(id);
   for (const [key, c] of a.lt) {
     const other = b.lt.get(key);
     if (other !== undefined) out.lt.set(key, Math.min(c, other));
@@ -40,7 +47,10 @@ const join = (a: State | null, b: State | null): State | null =>
 function kill(state: State, ids: ReadonlySet<string>): State {
   if (ids.size === 0) return state;
   const out = copy(state);
-  for (const id of ids) out.nonneg.delete(id);
+  for (const id of ids) {
+    out.nonneg.delete(id);
+    out.int.delete(id);
+  }
   for (const key of state.lt.keys()) if (ids.has(baseOf(key))) out.lt.delete(key);
   return out;
 }
@@ -204,6 +214,27 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
     }
   };
 
+  /** Whether the expression is a number with no fraction (and not NaN): a literal, a bitwise result, a length, a local
+   * known to be one, or a sum or difference of such values. */
+  const intValue = (state: State, e: IrExpr): boolean => {
+    if (e.type.kind !== "f64") return false;
+    switch (e.kind) {
+      case "numLit":
+        return Number.isInteger(e.value);
+      case "strIntrinsic":
+        return e.method === "length" || e.method === "byteLength";
+      case "varRef":
+        return state.int.has(e.localId) || alias.has(e.localId);
+      case "bin":
+        return (
+          ["|", "&", "^", "<<", ">>", ">>>"].includes(e.op) ||
+          ((e.op === "+" || e.op === "-") && intValue(state, e.left) && intValue(state, e.right))
+        );
+      default:
+        return false;
+    }
+  };
+
   /** Whether `i + k | 0` cannot wrap for a step up `k >= 0`: `i + c < length` with `k <= c + 1`, and a length is at
    * most 2^31 - 1. */
   const noWrap = (state: State, id: string, k: number): boolean => {
@@ -217,20 +248,38 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
   const continues: State[][] = [];
   let dry = 0;
 
-  /** The state after `id` takes a step of `k` (`i += k`, `i = (i + k) | 0`, `i++`), `wrapped` for the `| 0` forms. */
+  /** The state after `id` takes a step of `k` (`i += k`, `i = (i + k) | 0`, `i++`), `wrapped` for the `| 0` forms.
+   * A step carries the bound `i + c < length` to `i + (c - k) < length` only when the JavaScript arithmetic is exact:
+   * `i` is an integer, at least 0, below `length - c` (so below 2^32 for a small `c`), and `|k|` is at most 2^31, which
+   * keeps every sum far inside 2^53. Any other step drops the bound: a fraction can round up to the next whole
+   * number, and a huge step rounds so that `i + K - K` is not `i`. */
   const step = (state: State, id: string, k: number, wrapped: boolean): State => {
     const out = copy(state);
     const nonneg = state.nonneg.has(id);
-    // `| 0` turns NaN into 0, so only a number that is known not to be NaN keeps its facts through one.
-    const exact = !wrapped || (nonneg && k >= 0 && noWrap(state, id, k));
+    const whole = state.int.has(id);
+    let bounded = false;
+    for (const [key, c] of state.lt)
+      if (baseOf(key) === id && Math.abs(c) <= 2 ** 40) bounded = true;
+    // `| 0` turns NaN into 0 and wraps past int32, so a wrapped step also needs the bound that rules a wrap out.
+    const exact =
+      whole &&
+      nonneg &&
+      bounded &&
+      Math.abs(k) <= 2 ** 31 &&
+      (!wrapped || k < 0 || noWrap(state, id, k));
     out.nonneg.delete(id);
-    if (exact && nonneg && k >= 0) out.nonneg.add(id);
-    for (const [key, c] of state.lt) {
-      if (baseOf(key) !== id) continue;
-      if (exact) out.lt.set(key, c - k);
-      else out.lt.delete(key);
+    out.int.delete(id);
+    for (const key of state.lt.keys()) if (baseOf(key) === id) out.lt.delete(key);
+    if (wrapped || whole) out.int.add(id);
+    if (exact) {
+      for (const [key, c] of state.lt) if (baseOf(key) === id) out.lt.set(key, c - k);
+      if (k >= 0) out.nonneg.add(id);
+    } else if (!wrapped && nonneg && k >= 0) {
+      // Rounding is monotone, so a sum of non-negative numbers stays non-negative; nothing else survives.
+      out.nonneg.add(id);
     }
-    if (nonneg && !out.nonneg.has(id)) for (const v of failed) v.add(id);
+    if ((nonneg && !out.nonneg.has(id)) || (whole && !out.int.has(id)))
+      for (const v of failed) v.add(id);
     return out;
   };
 
@@ -246,7 +295,9 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
     if (offset !== null && offset.base === id) return step(state, id, offset.k, wrapped);
     const out = kill(state, new Set([id]));
     if (nonnegValue(state, value)) out.nonneg.add(id);
-    if (state.nonneg.has(id) && !out.nonneg.has(id)) for (const v of failed) v.add(id);
+    if (intValue(state, value)) out.int.add(id);
+    if ((state.nonneg.has(id) && !out.nonneg.has(id)) || (state.int.has(id) && !out.int.has(id)))
+      for (const v of failed) v.add(id);
     return out;
   };
 
@@ -423,11 +474,12 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
       entry = after;
     }
     const written = writesIn(s.kind === "for" ? { ...s, init: null } : s);
-    let candidates = new Set([...entry.nonneg].filter((id) => written.has(id)));
+    let candidates = new Set([...entry.nonneg, ...entry.int].filter((id) => written.has(id)));
     for (;;) {
-      const head: State = { nonneg: new Set(), lt: new Map() };
+      const head: State = { nonneg: new Set(), int: new Set(), lt: new Map() };
       for (const id of entry.nonneg)
         if (!written.has(id) || candidates.has(id)) head.nonneg.add(id);
+      for (const id of entry.int) if (!written.has(id) || candidates.has(id)) head.int.add(id);
       for (const [key, c] of entry.lt) if (!written.has(baseOf(key))) head.lt.set(key, c);
       const lost = new Set<string>();
       failed.push(lost);
