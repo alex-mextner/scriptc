@@ -430,7 +430,8 @@ export class Int32Slots {
    * position in `mod` (function index, then walk order): two analyses of
    * equal modules hold the same facts when their summaries are equal. */
   summary(mod: IrModule): string {
-    const sorted = (values: Iterable<string>): string => [...values].sort().join(",");
+    const sorted = (values: readonly string[] | ReadonlySet<string>): string =>
+      [...values].sort().join(",");
     const lines = [
       `fields ${sorted(this.fields)}`,
       `params ${sorted([...this.paramFacts].flatMap(([fn, params]) => [...params].map(([id, r]) => `${fn}\0${id}=${r.min}:${r.max}`)))}`,

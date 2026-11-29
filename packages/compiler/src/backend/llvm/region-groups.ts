@@ -621,14 +621,18 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
         directAlloc.add(fn.name);
     });
   }
-  /** Runs `step` on the functions named, and again on the referrers of each
-   * whose summary it reports changed, until nothing changes. */
+  const allNames = (): string[] => {
+    const names: string[] = [];
+    for (const name of fns.keys()) names.push(name);
+    return names;
+  };
+  /** Runs `step` on the functions owned by the seed queue, and again on the
+   * referrers of each whose summary it reports changed, until nothing changes. */
   const solve = (
-    names: Iterable<string>,
+    queue: string[],
     by: Map<string, Set<string>>,
     step: (fn: IrFunction) => boolean,
   ): void => {
-    const queue = [...names];
     const queued = new Set(queue);
     while (queue.length > 0) {
       const name = queue.pop()!;
@@ -943,7 +947,7 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
         });
       deep.set(fn.name, safe);
     }
-    solve(fns.keys(), referrers, (fn) => {
+    solve(allNames(), referrers, (fn) => {
       const safe = deep.get(fn.name)!;
       if (safe.size === 0) return false;
       const esc = escapingLocals(fn, null);
@@ -1010,7 +1014,7 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
     return fn.params.findIndex((p) => p.localId === id);
   };
   for (const fn of mod.functions) callbacks.set(fn.name, new Set());
-  solve(fns.keys(), callers, (fn) => {
+  solve(allNames(), callers, (fn) => {
     const set = callbacks.get(fn.name)!;
     const before = set.size;
     for (const node of flatOf(fn).nodes) {
@@ -1344,7 +1348,7 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
     current = null;
     return { leakFree: clean, fresh: clean && returnsFresh };
   };
-  solve(leakFree, referrers, (fn) => {
+  solve([...leakFree], referrers, (fn) => {
     if (!leakFree.has(fn.name)) return false;
     internalChanged = false;
     const r = analyze(fn);
@@ -1362,7 +1366,7 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
   solveDeep();
   // Functions that allocate, directly or through what they call.
   const allocates = new Set<string>();
-  solve(directAlloc, callers, (fn) => {
+  solve([...directAlloc], callers, (fn) => {
     if (allocates.has(fn.name)) return false;
     allocates.add(fn.name);
     return true;
