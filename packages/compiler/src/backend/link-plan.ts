@@ -49,6 +49,7 @@ export async function createNativeLinkPlan(options: {
   strip?: boolean;
   staticLink?: boolean;
   windowsSubsystem?: WindowsSubsystem;
+  artifactOrigins?: boolean;
   profileGenerate?: boolean;
   profileLayout?: boolean;
   /** `false` keeps 4 KiB segment alignment for large program code. */
@@ -77,6 +78,7 @@ export async function createNativeLinkPlan(options: {
       options.target.platform,
       options.optimization,
       options.strip,
+      options.artifactOrigins,
     ),
     outputPath: options.outPath,
     ...executableLinkInputs({

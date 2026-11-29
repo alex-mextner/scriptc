@@ -69,6 +69,7 @@ export class LlvmDebugInfo {
     /** Unions whose values are the nullable arm pointer itself. */
     private readonly nullableArms: ReadonlyMap<string, IrType> = new Map(),
     private readonly originOf?: (fn: IrFunction) => string | undefined,
+    private readonly linkedOrigins = false,
   ) {
     this.source = new SourceLocations(sources);
     this.unit(sourceFile);
@@ -106,7 +107,7 @@ export class LlvmDebugInfo {
       const file = this.file(path);
       const globalList = this.add("!{}");
       const id = this.add(
-        `distinct !DICompileUnit(language: DW_LANG_C11, file: ${file}, producer: "scriptc", isOptimized: ${!!this.originOf}, runtimeVersion: 0, emissionKind: ${this.originOf ? "NoDebug" : "FullDebug"}, globals: ${globalList})`,
+        `distinct !DICompileUnit(language: DW_LANG_C11, file: ${file}, producer: "scriptc", isOptimized: ${!!this.originOf}, runtimeVersion: 0, emissionKind: ${this.originOf && !this.linkedOrigins ? "NoDebug" : "FullDebug"}, globals: ${globalList})`,
       );
       unit = { id, globalList, globals: [] };
       this.units.set(path, unit);

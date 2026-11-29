@@ -663,7 +663,7 @@ export interface LlvmTargetOptions {
   positionSources?: ReadonlyMap<string, string>;
   /** Expose source origins in explicitly requested textual LLVM. */
   sourceOrigins?: boolean;
-  artifactOrigins?: boolean;
+  artifactOrigins?: boolean | "linked";
   /** The file a location names, read when `positionSources` holds no text for
    * it: a build from an IR artifact, which records the file names and offsets
    * but not the sources (source-text-loader.ts). */
@@ -2695,6 +2695,7 @@ export class LlEmitter {
             undefined,
             undefined,
             (fn) => this.sourceOrigin(fn),
+            options.artifactOrigins === "linked",
           )
         : null);
     this.constantNumericTables = findConstantNumericTables(mod);

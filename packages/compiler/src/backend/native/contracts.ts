@@ -25,6 +25,7 @@ export interface CcOptions {
   optimization?: NativeOptimization;
   /** Remove symbol/debug payload from the linked executable. */
   strip?: boolean;
+  artifactOrigins?: boolean;
   /** PE executable subsystem; omitted and console use the driver default. */
   windowsSubsystem?: WindowsSubsystem;
   /** Optional equivalent LLVM modules for dev compilation. Unsupported

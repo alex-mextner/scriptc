@@ -807,6 +807,7 @@ async function compileExecutableNative(
   profileLayout = false,
   hugeText = true,
   startupSymbols: readonly string[] = [],
+  artifactOrigins = false,
 ): Promise<void> {
   const programIsObject = /\.(?:o|obj)$/.test(llvmPath);
   const runtimePackTarget = programIsObject && !sanitize ? nativeCodegenTarget() : null;
@@ -820,6 +821,7 @@ async function compileExecutableNative(
       ffi,
       optimization: features.optimization ?? "release",
       ...(strip ? { strip: true } : {}),
+      ...(artifactOrigins ? { artifactOrigins } : {}),
       ...(staticLink ? { staticLink: true } : {}),
       ...(windowsSubsystem === undefined ? {} : { windowsSubsystem }),
       ...(profileGenerate ? { profileGenerate: true } : {}),
@@ -861,6 +863,7 @@ async function compileExecutableNative(
     cacheIdentity: "scriptc-generated-v1",
     ...optimizationField(features.optimization),
     ...(strip ? { strip: true } : {}),
+    ...(artifactOrigins ? { artifactOrigins } : {}),
     ...(windowsSubsystem === undefined ? {} : { windowsSubsystem }),
     ...(effectiveProgramSplit === null
       ? {}
@@ -1514,6 +1517,7 @@ async function prepareExecutableInput(
       targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
       ...debugOptions,
       positionSources: sourceTexts,
+      ...(opts.artifactOrigins ? { artifactOrigins: "linked" } : {}),
       ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
       ...traceOptions,
       ...(await readFunctionLayout(opts)),
@@ -2052,13 +2056,13 @@ async function compileTracked(
       sourceTexts: new Map(),
     };
   }
-  if (opts.artifactOrigins && (outputKind !== "llvm" || opts.ltoExports)) {
+  if (opts.artifactOrigins && ((outputKind !== "llvm" && outputKind !== "exe") || opts.ltoExports || opts.strip)) {
     return {
       ok: false,
       diagnostics: [
         nativeCodegenDiag(
           "SC3002",
-          "--artifact-origins requires --emit=llvm without --lto-exports",
+          "--artifact-origins requires an unstripped --emit=llvm or --emit=exe without --lto-exports",
           entryPath,
         ),
       ],
@@ -2379,6 +2383,7 @@ async function compileTracked(
       ...(jsIcWays === null ? {} : { jsIcWays }),
       ...(dynIndexFastpath() ? { dynIndexFastpath: true as const } : {}),
       ...(opts.keepExports === true ? { keepExports: true as const } : {}),
+      ...(opts.artifactOrigins ? { artifactOrigins: true as const } : {}),
       ...(proofsCacheKey !== undefined ? { proofs: proofsCacheKey } : {}),
       ffiProfile:
         opts.ffiProfilePath === undefined || ffiProfileBytes === null
@@ -2562,6 +2567,7 @@ async function compileTracked(
         nativeProfileLayout(profile),
         opts.hugeText !== false,
         startupSymbols,
+        opts.artifactOrigins,
       );
       if (nativeProgramObject !== null && opts.nativeProgramObject === true) {
         await rename(nativeProgramObject.linkPath, nativeProgramObject.artifactPath);
@@ -2725,6 +2731,7 @@ async function compileTracked(
       nativeProfileLayout(profile),
       opts.hugeText !== false,
       startupSymbols,
+      opts.artifactOrigins,
     );
     timing("native-link");
     if (nativeProgramObject !== null && opts.nativeProgramObject === true) {

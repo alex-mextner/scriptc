@@ -333,6 +333,7 @@ export interface EarlyExecutableCacheOptions {
   ffiProfile: { path: string; bytes: Uint8Array } | null;
   /** Omitted unless `--keep-exports` is set. */
   keepExports?: true;
+  artifactOrigins?: true;
   /** Omitted unless `--proofs` or `--require-proofs` is set. `hash` is
    * `blake3(certBytes)` when a certificate is supplied, or `"none"`. */
   proofs?: { hash: string; requireProofs: boolean };
@@ -518,6 +519,7 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     ...(options.jsIcWays !== undefined ? [`js-ic-ways:${options.jsIcWays}`] : []),
     ...(options.dynIndexFastpath ? ["dyn-index-fastpath"] : []),
     ...(options.keepExports ? ["keep-exports"] : []),
+    ...(options.artifactOrigins ? ["artifact-origins"] : []),
     ...(options.proofs !== undefined
       ? [`proofs:${options.proofs.hash}:${options.proofs.requireProofs ? "strict" : "lax"}`]
       : []),
@@ -581,6 +583,7 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
   if (options.jsIcWays !== undefined) hash.update(`js-ic-ways:${options.jsIcWays}\0`);
   if (options.dynIndexFastpath) hash.update("dyn-index-fastpath\0");
   if (options.keepExports) hash.update("keep-exports\0");
+  if (options.artifactOrigins) hash.update("artifact-origins\0");
   if (options.proofs !== undefined) {
     hash.update(`proofs:${options.proofs.hash}:${options.proofs.requireProofs ? "strict" : "lax"}\0`);
   }
@@ -794,6 +797,7 @@ async function readExecutableCache(
           options.target.split(":")[1] ?? "",
           options.optimization,
           options.strip,
+          options.artifactOrigins,
         ) !==
           (stamp.files.debugSymbols !== undefined)) ||
       (stamp.files.executable === null) !== (stamp.nativeDependencies === null) ||
@@ -1130,6 +1134,7 @@ export async function publishEarlyExecutableCache(
         options.target.split(":")[1] ?? "",
         options.optimization,
         options.strip,
+        options.artifactOrigins,
       )
     ) {
       const bytes = await readDarwinDebugSymbols(options.outPath);
