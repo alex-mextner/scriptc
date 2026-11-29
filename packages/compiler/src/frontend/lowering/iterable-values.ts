@@ -14,13 +14,16 @@ import { varRef, numLit } from "../../ir/build.js";
 import {
   BOOL,
   F64,
+
+  UNDEFINED_T,
+  VOID,
   iterableArmsElem,
   typeEquals,
   type IrExpr,
   type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
-import { iterableUnionType, typeKey } from "../type-mapper.js";
+import { genResultRecord, iterableUnionType, typeKey } from "../type-mapper.js";
 import { keyedHelperName } from "./stable-names.js";
 import { PoisonError, type Lowerer } from "./lowerer.js";
 import { noLoweringDiag, unsupportedDiag } from "../../diagnostics/diagnostic.js";
@@ -85,8 +88,16 @@ function iterableSlotUnionOf(lowerer: Lowerer, t: IrType): IterableUnion | null 
 
 /** The generator arm of an iterable union (what a generator function
  * declared to return Iterable<T> returns), or `t` itself. */
-export function iterableGeneratorArm(lowerer: Lowerer, t: IrType): IrType {
-  return iterableUnionOf(lowerer, t)?.gen ?? t;
+export function iterableGeneratorArm(lowerer: Lowerer, t: IrType, source: ts.Type): IrType {
+  const info = iterableUnionOf(lowerer, t);
+  if (info?.gen) return info.gen;
+  if (lowerer.typeCtx.libraryCollections !== true || !source.isTypeReference()) return t;
+  const symbol = source.getTarget()?.getSymbol();
+  if (!symbol || ts.symbolName(symbol) !== "Iterable" || !lowerer.isStdlibSymbol(symbol)) return t;
+  const elem = t.kind === "array" ? t.elem : info?.elem;
+  return elem && genResultRecord(elem, VOID, lowerer.shapes, lowerer.unions)
+    ? { kind: "generator", yieldT: elem, retT: VOID, nextT: UNDEFINED_T }
+    : t;
 }
 
 /** A value flowing into an iterable-typed slot, optional or nullable

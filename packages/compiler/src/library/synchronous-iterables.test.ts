@@ -64,3 +64,13 @@ test("the synchronous library still refuses a genuine user generator", () => {
   expect(result.ok).toBe(false);
   if (!result.ok) expect(result.diagnostics.map((diag) => diag.code)).toContain("SC4005");
 });
+
+
+test("a real generator declared Iterable reaches the same library refusal", () => {
+  const result = prepare(
+    "function* values(): Iterable<number> { yield 4; } " +
+      "export function f(): number { let n = 0; for (const x of values()) n += x; return n; }",
+  );
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.diagnostics.map((diag) => diag.code)).toContain("SC4005");
+});

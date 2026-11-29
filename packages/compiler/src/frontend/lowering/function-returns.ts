@@ -469,7 +469,7 @@ function declaredReturnTypeInner(
       : DYN;
   // A generator declared to return Iterable<T> returns a generator over T.
   if (mappedReturn && decl.asteriskToken)
-    mappedReturn = iterableGeneratorArm(lowerer, mappedReturn);
+    mappedReturn = iterableGeneratorArm(lowerer, mappedReturn, retTsType);
   if (mappedReturn === null && asyncStar)
     mappedReturn = mapAsyncGeneratorAnnotation(retTsType, lowerer.typeCtx);
   if (
