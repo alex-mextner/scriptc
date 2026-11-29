@@ -185,6 +185,8 @@ Each value stored into an `Int32` slot (initializers, assignments, compound assi
 
 scriptc refuses an `Int32` slot whose writes it cannot all see (SC7003): a parameter of a function used as a value, or a field of a class whose instances are stored in `any` or `unknown` values.
 
+A defaulted parameter, such as `by: Int32 = 2`, holds the default or the argument the call passes in its place. The default must be an int32 and so must every argument passed for the parameter, at each call scriptc can see; an omitted argument and `undefined` both select the default.
+
 ## Int32 arrays
 
 `Int32[]` promises that every element stored into the array is an int32, so an element read that finds a value reads an int32. Integer kernels over such arrays, such as sums, hashes and prefix sums written with `| 0` or `Math.imul`, then compute in 32-bit integer operations instead of converting every element and intermediate result between doubles and integers:

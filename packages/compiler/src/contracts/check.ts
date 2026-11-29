@@ -906,6 +906,25 @@ function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   else map.set(key, [value]);
 }
 
+/** The hidden ABI slot of the defaulted parameter whose body local is `bodyLocal`: the lowerer declares it as
+ * `const x = slot is undefined ? e : narrow(slot)` first in the function body (lowerer.declareParams), or null
+ * when `bodyLocal` is not such a local. */
+function defaultedSlot(fn: IrFunction, bodyLocal: string): string | null {
+  for (const s of fn.body) {
+    if (s.kind !== "varDecl" || s.localId !== bodyLocal) continue;
+    const init = s.init;
+    if (init?.kind !== "ternary" || init.cond.kind !== "unionIsTag" || init.cond.negated)
+      return null;
+    if (init.else_.kind !== "unionNarrow") return null;
+    const read = init.else_.value;
+    const test = init.cond.value;
+    if (read.kind !== "varRef" || test.kind !== "varRef" || read.localId !== test.localId)
+      return null;
+    return fn.params.some((p) => p.localId === read.localId) ? read.localId : null;
+  }
+  return null;
+}
+
 /* ─────────────────────────────── Int32 ─────────────────────────────── */
 
 class Int32Contracts {
@@ -915,6 +934,10 @@ class Int32Contracts {
   private readonly params = new Map<string, ContractNote>(); // fn\0localId
   private readonly returns = new Map<string, ContractNote>(); // fn
   private readonly locals = new Map<string, ContractNote>(); // fn\0localId or \0globalId
+  /** The hidden ABI slot (`number | undefined`) of each defaulted parameter `x: Int32 = e`, with the note of `x`:
+   * the body local `x` reads the slot only when an argument was passed, so every argument must be an int32
+   * (or the undefined that selects the default), which the call sites are checked for. */
+  private readonly defaulted = new Map<string, ContractNote>(); // fn\0slotLocalId
 
   constructor(
     private readonly c: ContractChecker,
@@ -991,6 +1014,8 @@ class Int32Contracts {
         this.locals.set(`${b.fn.name}\0${b.id}`, note);
         if (b.fn.params.some((p) => p.localId === b.id))
           this.params.set(`${b.fn.name}\0${b.id}`, note);
+        const slot = defaultedSlot(b.fn, b.id);
+        if (slot !== null) this.defaulted.set(`${b.fn.name}\0${slot}`, note);
       }
     }
     for (const [key, note] of c.notes.fields) {
@@ -1090,7 +1115,7 @@ class Int32Contracts {
           );
       }
     }
-    if (this.params.size > 0) {
+    if (this.params.size + this.defaulted.size > 0) {
       const children = new Map<string, string[]>();
       for (const cls of c.classes.values()) if (cls.base) push(children, cls.base, cls.name);
       const subtree = (name: string): string[] => {
@@ -1105,7 +1130,7 @@ class Int32Contracts {
       };
       const calls = functionCallFacts(mod, c.classes, subtree);
       const exported = new Set(mod.exportedFunctions ?? []);
-      for (const [key, note] of this.params) {
+      for (const [key, note] of [...this.params, ...this.defaulted]) {
         const fnName = key.slice(0, key.indexOf("\0"));
         if (calls.valueEscaped.has(fnName) && !exported.has(fnName))
           this.refuse(
@@ -1175,13 +1200,35 @@ class Int32Contracts {
         const target = c.functions.get(callee);
         if (!target) return;
         target.params.forEach((param, i) => {
-          const note = this.params.get(`${callee}\0${param.localId}`);
+          const key = `${callee}\0${param.localId}`;
+          const slotNote = this.defaulted.get(key);
+          const note = this.params.get(key) ?? slotNote;
           if (!note) return;
           const arg = args[i - offset];
           if (i < offset) return;
-          if (arg === undefined) fail(note, null, at, "a call passes no argument for");
+          if (slotNote) {
+            // A missing argument and an undefined one both select the default, which is checked where it is stored.
+            if (arg !== undefined && !defaultedArgument(arg))
+              fail(note, arg, arg.loc, "the argument for");
+          } else if (arg === undefined) fail(note, null, at, "a call passes no argument for");
           else if (!int32(arg)) fail(note, arg, arg.loc, "the argument for");
         });
+      };
+      // `x: Int32 = e`: the prologue stores `slot is undefined ? e : narrow(slot)`; the narrowed arm is the
+      // caller's argument, checked at the call, so only the default `e` is proven here.
+      const defaultOf = (id: string, value: IrExpr): IrExpr | null => {
+        const slot = defaultedSlot(fn, id);
+        return slot !== null &&
+          this.defaulted.has(`${fn.name}\0${slot}`) &&
+          value.kind === "ternary"
+          ? value.then
+          : null;
+      };
+      // An argument for a defaulted slot: the undefined arm, or an int32 in the number arm.
+      const defaultedArgument = (arg: IrExpr): boolean => {
+        if (arg.kind !== "unionWrap") return false;
+        const arm = c.mod.unions?.find((u) => u.id === arg.unionId)?.arms[arg.tag];
+        return arm?.kind === "undefinedT" || (arm?.kind === "f64" && int32(arg.value));
       };
       const incDecStored = (e: IrExpr, prefix: boolean, op: "+" | "-"): boolean => {
         const result = ranges.get(e);
@@ -1194,7 +1241,10 @@ class Int32Contracts {
           if (s.kind === "varDecl" || s.kind === "assign") {
             const note = localNote(s.localId);
             const value = s.kind === "varDecl" ? s.init : s.value;
-            if (note && value && !int32(value))
+            const dflt = s.kind === "varDecl" && value ? defaultOf(s.localId, value) : null;
+            if (note && dflt) {
+              if (!int32(dflt)) fail(note, dflt, dflt.loc, "the default stored into");
+            } else if (note && value && !int32(value))
               fail(note, value, value.loc, "the value stored into");
           } else if (s.kind === "forOf" || (s.kind === "tryCatch" && s.catchLocalId !== null)) {
             const id = s.kind === "forOf" ? s.localId : s.catchLocalId!;

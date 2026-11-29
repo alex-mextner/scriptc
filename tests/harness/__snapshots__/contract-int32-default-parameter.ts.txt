@@ -1,0 +1,44 @@
+contract-int32-default-parameter.ts:5:38 - error SC7002: the default stored into 'by' (Int32) is not provably an int32: '2.5'
+
+  4 | 
+  5 | function scale(x: Int32, by: Int32 = 2.5): Int32 {
+    |                                      ^~~
+  6 |   return (x * by) | 0;
+
+  hint: make the int32 conversion explicit, for example '2.5 | 0', so Node computes the same value
+
+contract-int32-default-parameter.ts:25:32 - error SC7002: the argument for 'by' (Int32) is not provably an int32: 'half'
+
+  24 | const half = 7 / 2;
+  25 | console.log(scale(1), widen(3, half), widen(3, maybe(5)), new Box(half).size);
+     |                                ^~~~
+  26 | console.log(widen(3), widen(3, undefined), widen(3, 4), new Box().size);
+
+  hint: make the int32 conversion explicit, for example 'half | 0', so Node computes the same value
+
+contract-int32-default-parameter.ts:25:48 - error SC7002: the argument for 'by' (Int32) is not provably an int32: 'maybe(5)'
+
+  24 | const half = 7 / 2;
+  25 | console.log(scale(1), widen(3, half), widen(3, maybe(5)), new Box(half).size);
+     |                                                ^~~~~~~~
+  26 | console.log(widen(3), widen(3, undefined), widen(3, 4), new Box().size);
+
+  hint: make the int32 conversion explicit, for example 'maybe(5) | 0', so Node computes the same value
+
+contract-int32-default-parameter.ts:25:67 - error SC7002: the argument for 'size' (Int32) is not provably an int32: 'half'
+
+  24 | const half = 7 / 2;
+  25 | console.log(scale(1), widen(3, half), widen(3, maybe(5)), new Box(half).size);
+     |                                                                   ^~~~
+  26 | console.log(widen(3), widen(3, undefined), widen(3, 4), new Box().size);
+
+  hint: make the int32 conversion explicit, for example 'half | 0', so Node computes the same value
+
+contract-int32-default-parameter.ts:29:8 - error SC7002: the value stored into 'by' (Int32) is not provably an int32: 'by / 2'
+
+  28 | function halve(by: Int32 = 8): Int32 {
+  29 |   by = by / 2;
+     |        ^~~~~~
+  30 |   return by;
+
+  hint: make the int32 conversion explicit, for example '(by / 2) | 0', so Node computes the same value
