@@ -6,7 +6,9 @@
  *
  * The definitions are emitted, weak_odr, by every object that has a
  * step-local site, so a link holds one of each; a host that links no such
- * object binds nothing. The runtime archive defines none of them.
+ * object binds nothing. The runtime archive defines none of them: this
+ * header declares them so every name the backend emits has its C
+ * declaration (scr_runtime.h includes it).
  *
  * Host protocol:
  * - The host lends the descriptor and its bytes exclusively to one thread
@@ -41,6 +43,9 @@ typedef struct ScrLentRegion {
   uint64_t hwm;       /* highest top any interval reached */
   uint64_t exhausted; /* the top a refused allocation needed; 0 while none was */
 } ScrLentRegion;
+
+/* The region bound on the calling thread, or NULL; bind and reset own it. */
+extern _Thread_local ScrLentRegion *scr_lent_region_cur;
 
 int32_t scr_lent_region_bind(ScrLentRegion *region);
 int32_t scr_lent_region_reset(ScrLentRegion *region, uint64_t *peak);

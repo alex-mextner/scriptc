@@ -61,6 +61,7 @@
 #include "scr_object.h"
 #include "scr_region.h"
 #include "scr_arena.h"
+#include "scr_lent_region.h"
 #include "scr_itable.h"
 #include "scr_slots.h"
 #include "scr_parallel.h"
