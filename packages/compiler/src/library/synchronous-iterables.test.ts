@@ -111,3 +111,46 @@ test("primitive projection cannot hide a cursor cycle in its backing Map", () =>
       true,
     );
 });
+
+test.each([
+  "interface Holder { label: string }; class Side { cursor?: Iterator<string, undefined, undefined> }; " +
+    "function check(value: unknown): Holder { return value as Holder; } " +
+    "export function f(): number { " +
+    'const side = new Side(); const src = JSON.parse(\'{"label":"x"}\'); src.side = side; ' +
+    "const map = new Map<string, Holder>(); map.set('k', check(src)); " +
+    "side.cursor = map.keys(); return map.size; }",
+  "interface Holder { label: string }; " +
+    "interface Rich { label: string; cursor?: Iterator<string, undefined, undefined> }; " +
+    "export function f(): number { " +
+    "const rich: Rich = { label: 'x' }; const map = new Map<string, Holder>(); " +
+    "map.set('k', rich); rich.cursor = map.keys(); return map.size; }",
+])("an owned cursor refuses a record backing, including hidden properties (%#)", (source) => {
+  const result = prepare(source);
+  expect(result.ok).toBe(false);
+  if (!result.ok)
+    expect(result.diagnostics.some((diag) => diag.message.includes("retain its own cursor"))).toBe(
+      true,
+    );
+});
+
+test("fused Map.keys iteration does not need an owned cursor", () => {
+  const result = prepare(
+    "interface Holder { label: string }; " +
+      "export function f(): number { " +
+      "const map = new Map<string, Holder>([['key', { label: 'value' }]]); " +
+      "let count = 0; for (const name of map.keys()) count += name.length; return count; }",
+  );
+  if (!result.ok) throw new Error(result.diagnostics.map((diag) => diag.message).join("; "));
+  expect(result.mod.functions.some((fn) => fn.generator !== undefined)).toBe(false);
+});
+
+test("a checked widened collection cursor seeds a Set without a generator", () => {
+  const result = prepare(
+    "function count(input: Iterable<string>): number { return new Set(input).size; } " +
+      "export function f(): number { " +
+      "const map = new Map<string, number>([['yes', 1]]); " +
+      "return count(map.keys()) + count(['yes', 'yes']) + count(new Set(['no'])); }",
+  );
+  if (!result.ok) throw new Error(result.diagnostics.map((diag) => diag.message).join("; "));
+  expect(result.mod.functions.some((fn) => fn.generator !== undefined)).toBe(false);
+});

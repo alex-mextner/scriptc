@@ -58,7 +58,11 @@ import { arrayElementRead } from "./array-iteration.js";
 import { isMimeParamsIterable } from "../builtins/mime.js";
 import { isSearchParamsIterable } from "../builtins/url.js";
 import { classGeneratorIterable } from "../class-iterables.js";
-import { generatorDrain, lowerCollectionIteratorValue } from "../iterator-adapters.js";
+import {
+  appendCollectionCursor,
+  generatorDrain,
+  lowerCollectionIteratorValue,
+} from "../iterator-adapters.js";
 
 /** `<collection>.forEach(...)` in a JavaScript source whose call form the
  * typed desugar cannot express (a non-callable or differently shaped
@@ -1485,6 +1489,24 @@ function setFromSeedValue(
   }
   // A generator, or a class whose [Symbol.iterator] is a generator method:
   // the Set takes every value it yields, in order.
+  if (source.type.kind === "collectionIterator" && source.type.elem === setT.elem.kind) {
+    const cursor = lowerer.declareHiddenLocal("%setSeedCursor", source.type);
+    const result = lowerer.declareHiddenLocal("%setSeedResult", setT);
+    const out = varRef(result.id, setT, loc);
+    const append = appendCollectionCursor(lowerer, varRef(cursor.id, source.type, loc), out, loc);
+    if (append === null) return null;
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: cursor.id, init: source, loc },
+        { kind: "varDecl", localId: result.id, init: { kind: "setNew", type: setT, loc }, loc },
+        { kind: "exprStmt", expr: append, loc },
+      ],
+      result: out,
+      type: setT,
+      loc,
+    };
+  }
   const generator =
     classGeneratorIterable(lowerer, source) ?? (source.type.kind === "generator" ? source : null);
   if (generator) {

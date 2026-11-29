@@ -4551,14 +4551,7 @@ function validateFunction(
       )
         err("collection cursor must be built from an exact typed Map/Set projection", e.loc);
 
-      if (
-        source &&
-        !collectionCursorBackingClosed(
-          source,
-          (id) => records.get(id),
-          (id) => unions.get(id),
-        )
-      )
+      if (source && !collectionCursorBackingClosed(source))
         err("collection backing can retain its own cursor", e.loc);
     }
     if (e.fn === "dyn.stepCollectionIterator" && e.args[0]?.type.kind !== "collectionIterator")

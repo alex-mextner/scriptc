@@ -59,13 +59,7 @@ export function lowerLibraryCollectionIteratorCall(
           : receiver.type.value;
     if (element.kind !== resultType.elem) return null;
 
-    if (
-      !collectionCursorBackingClosed(
-        receiver.type,
-        (id) => lowerer.shapes.get(id),
-        (id) => lowerer.unions.get(id),
-      )
-    )
+    if (!collectionCursorBackingClosed(receiver.type))
       lowerer.unsupported("SC1090", call, "a collection whose backing can retain its own cursor");
     return {
       kind: "libCall",
@@ -196,33 +190,48 @@ export function appendCollectionCursor(
 ): IrExpr | null {
   if (
     source.type.kind !== "collectionIterator" ||
-    destination.type.kind !== "array" ||
+    (destination.type.kind !== "array" && destination.type.kind !== "set") ||
     source.type.elem !== destination.type.elem.kind
   )
     return null;
   const cursorT = source.type;
-  const arrayT = destination.type;
-  const key = "appendCollectionCursor:" + typeKey(cursorT) + ":" + typeKey(arrayT);
+  const destinationType = destination.type;
+  const key = "appendCollectionCursor:" + typeKey(cursorT) + ":" + typeKey(destinationType);
   let name = lowerer.valueHelpers.get(key);
   if (name === undefined) {
     name = keyedHelperName(lowerer, "%coll.appendCursor", key);
     lowerer.valueHelpers.set(key, name);
-    const out = varRef("dst.0", arrayT, loc);
+    const out = varRef("dst.0", destinationType, loc);
     lowerer.liftedFns.push({
       name,
       params: [
         { localId: "cursor.0", name: "cursor", type: cursorT },
-        { localId: "dst.0", name: "dst", type: arrayT },
+        { localId: "dst.0", name: "dst", type: destinationType },
       ],
       returnType: VOID,
       locals: [
         { id: "cursor.0", name: "cursor", type: cursorT, mutable: false },
-        { id: "dst.0", name: "dst", type: arrayT, mutable: false },
+        { id: "dst.0", name: "dst", type: destinationType, mutable: false },
         { id: "index.0", name: "index", type: F64, mutable: true },
       ],
       body: [
         collectionCursorWalk(cursorT, "cursor.0", "index.0", loc, (item) =>
-          appendElement(lowerer, out, item, arrayT.elem, "item.0", loc),
+          destinationType.kind === "array"
+            ? appendElement(lowerer, out, item, destinationType.elem, "item.0", loc)
+            : [
+                {
+                  kind: "exprStmt",
+                  expr: {
+                    kind: "setIntrinsic",
+                    method: "add",
+                    receiver: out,
+                    args: [item],
+                    type: VOID,
+                    loc,
+                  },
+                  loc,
+                },
+              ],
         ),
       ],
       loc,

@@ -682,18 +682,11 @@ export const SECURECTX_T: IrType = { kind: "secureCtx" };
 export const CRYPTOHASH_T: IrType = { kind: "cryptoHash" };
 export const CRYPTOHMAC_T: IrType = { kind: "cryptoHmac" };
 
-/** A cursor can hold its backing only when no storage reachable through
- * the backing's declared layout can hold that cursor. Closed data may
- * itself be recursive, but cannot introduce the otherwise untraced edge
- * through the cursor. Closures, classes, opaque and dynamic slots are open. */
-export function collectionCursorBackingClosed(
-  collection: IrType,
-  record: (id: string) => IrRecordShape | undefined,
-  union: (id: string) => IrUnionDef | undefined,
-): boolean {
-  const records = new Set<string>();
-  const unions = new Set<string>();
-  const closed = (type: IrType): boolean => {
+/** The native cursor owns the collection, but that edge is not traced.
+ * Only scalar backing slots can prove there is no way back to the cursor.
+ * A record with only scalar fields can still keep undeclared own values. */
+export function collectionCursorBackingClosed(collection: IrType): boolean {
+  const scalar = (type: IrType): boolean => {
     switch (type.kind) {
       case "f64":
       case "bool":
@@ -703,31 +696,14 @@ export function collectionCursorBackingClosed(
       case "nullT":
       case "undefinedT":
         return true;
-      case "map":
-        return closed(type.key) && closed(type.value);
-      case "set":
-      case "array":
-        return closed(type.elem);
-      case "record": {
-        if (records.has(type.shapeId)) return true;
-        const shape = record(type.shapeId);
-        if (shape === undefined) return false;
-        records.add(type.shapeId);
-        if (shape.indexValue !== undefined && !closed(shape.indexValue)) return false;
-        return shape.fields.every((field) => closed(field.type));
-      }
-      case "union": {
-        if (unions.has(type.unionId)) return true;
-        const shape = union(type.unionId);
-        if (shape === undefined) return false;
-        unions.add(type.unionId);
-        return shape.arms.every(closed);
-      }
       default:
         return false;
     }
   };
-  return (collection.kind === "set" || collection.kind === "map") && closed(collection);
+  return (
+    (collection.kind === "set" && scalar(collection.elem)) ||
+    (collection.kind === "map" && scalar(collection.key) && scalar(collection.value))
+  );
 }
 
 export type CollectionIteratorType = Extract<IrType, { kind: "collectionIterator" }>;
