@@ -21,6 +21,7 @@ export function findIntegerViews(
   fn: IrFunction,
   nodes?: IrNodeIndex,
   finiteU32Inputs?: ReadonlySet<IrExpr>,
+  compareMayUseWord?: (read: IrExpr) => boolean,
 ): Set<string> {
   const wanted = new Set<string>();
   if (fn.async || fn.generator) return wanted;
@@ -60,11 +61,16 @@ export function findIntegerViews(
     if (node.kind === "assignExpr") stored(node.localId, node.value);
     else if (node.kind === "incDec") nonBitwise.add(node.localId);
     else if (loopDepth > 0 && node.kind === "bin" && COMPARES.has(node.op)) {
-      for (const side of [node.left, node.right])
-        if (side.kind === "varRef" && side.type.kind === "f64") compared.add(side.localId);
+      for (const side of [node.left, node.right]) {
+        if (side.kind !== "varRef" || side.type.kind !== "f64") continue;
+        compared.add(side.localId);
+        // A direct comparison can spend the eager word too, for example a
+        // charCodeAt local compared to a literal. Ask its existing range
+        // owner; if demand is unknown, keep the view.
+        if (guardedOnly?.has(side.localId) && compareMayUseWord?.(side) !== false)
+          guardedOnly.delete(side.localId);
+      }
       if (guardedOnly?.size && node.left.type.kind === "f64" && node.right.type.kind === "f64") {
-        // Only the immediate reads are comparisons. Any operand expression
-        // can itself contain a word consumer, so visit it normally.
         if (node.left.kind !== "varRef") expr(node.left);
         if (node.right.kind !== "varRef") expr(node.right);
         return true;

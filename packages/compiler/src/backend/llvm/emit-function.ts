@@ -82,7 +82,7 @@ import { emitIntegerClone, emitIntegerDispatcher } from "./integer-clones.js";
 import { beginFunctionLoops, LOOPS } from "./loop-state.js";
 import { beginFunctionLanes } from "./lanes.js";
 import { runningExtremumUpdates } from "./running-extrema.js";
-import { findIntegerOrNaNLocals } from "./wrapping-sums.js";
+import { findIntegerOrNaNLocals, integerOrNaNRange } from "./wrapping-sums.js";
 import { UNWIND_PERSONALITY, UNWIND_RESUME_DECLARATION, UNWIND_SLOT } from "./unwind-abi.js";
 import { frameText } from "./frame-positions.js";
 import { isLazyGroupRun } from "../lazy-initializers.js";
@@ -535,7 +535,14 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
 
   const paramIds = new Set(fn.params.map((p) => p.localId));
   if (emitter.debug === null) {
-    for (const id of findIntegerViews(numericFn, emitter.nodeIndex, rangeFacts.finiteU32Inputs)) {
+    for (const id of findIntegerViews(
+      numericFn,
+      emitter.nodeIndex,
+      rangeFacts.finiteU32Inputs,
+      rangeFacts.finiteU32Inputs?.size
+        ? (read) => integerOrNaNRange(emitter, read) !== null
+        : undefined,
+    )) {
       // An i32 slot is its own view.
       if (emitter.int32Locals.has(id)) continue;
       const slot = B.slot();

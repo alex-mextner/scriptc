@@ -26,6 +26,15 @@ test("only an ordered guard elides the general ToUint32 fallback", async () => {
         return cell;
       }
       export function general(x: number): number { return x >>> 0; }
+      export function codeUnit(s: string, n: number): number {
+        let sum=0;
+        for(let i=0;i<n;i=(i+1)|0){const x=s.charCodeAt(i);
+          if(x===65)sum+=1;
+          if(!(x>=0&&x<=4294967295))return sum;
+          const word=x>>>0;
+          sum+=word;
+        }return sum;
+      }
       export function guardedLoop(xs: Float64Array): number {
         let sum=0;
         for(let i=0;i<xs.length;i++){const x=xs[i]!;
@@ -69,6 +78,10 @@ test("only an ordered guard elides the general ToUint32 fallback", async () => {
     expect(body("guardedLoop", true)).not.toContain("integer view x");
     expect(body("mixed", true)).toContain("uint32.coerce.slow");
     expect(body("mixed", true)).toContain("integer view x");
+    const codeUnit = body("codeUnit", true);
+    expect(codeUnit).toContain("integer view x");
+    expect(codeUnit).toContain("ordered view x");
+    expect(codeUnit).toMatch(/(%\w+) = trunc i64 65 to i32\n\s*%\w+ = icmp eq i32 %\w+, \1\b/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
