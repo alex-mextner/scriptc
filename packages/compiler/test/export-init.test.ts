@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -69,6 +69,7 @@ function _x25_init_user(): number {
     // It is the list of an artifact that holds an initializer, written beside
     // it and only once it is: every other request is refused, and writes none.
     const refused = join(dir, "refused.json");
+    await symlink(dir, join(dir, "alias"));
     const kept = { keepExports: true, exportInit: "main_init", initBodiesPath: refused } as const;
     for (const options of [
       { outPath: llPath, outputKind: "llvm", keepExports: true, initBodiesPath: refused },
@@ -76,6 +77,8 @@ function _x25_init_user(): number {
       { outPath: join(dir, "main"), outputKind: "exe", ...kept },
       { outPath: join(dir, "main"), ...kept },
       { outPath: refused, outputKind: "llvm", ...kept },
+      // The same file through a symbolic link to its directory.
+      { outPath: join(dir, "alias", "refused.json"), outputKind: "llvm", ...kept },
     ] as const) {
       const res = await compile(entry, { outDir: dir, ...options });
       expect(res.ok).toBe(false);
@@ -92,7 +95,22 @@ function _x25_init_user(): number {
       ...kept,
     });
     expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.diagnostics.map((d) => d.code)).toEqual(["SC3002"]);
     expect(existsSync(refused)).toBe(false);
+    // The list's scratch file is no path the build could have been given:
+    // only the artifact and the list are left in a directory of their own.
+    const own = join(dir, "own");
+    const ownList = join(own, "bodies.json");
+    const published = await compile(entry, {
+      outDir: dir,
+      outPath: join(own, "main.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+      exportInit: "main_init",
+      initBodiesPath: ownList,
+    });
+    expect(published.ok).toBe(true);
+    expect((await readdir(own)).sort()).toEqual(["bodies.json", "main.ll"]);
     expect(bare).not.toContain("scriptc.init_bodies");
     // The entry evaluates the module and names nothing else: an object whose
     // module values need no runtime links without one.

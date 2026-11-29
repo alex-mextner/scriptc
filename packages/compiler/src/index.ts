@@ -95,7 +95,7 @@ import { frontendProcessExecArgv } from "./frontend-process-args.js";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1418,10 +1418,17 @@ async function prepareExecutableInput(
     // Published once the artifact is: a build that is refused leaves no list.
     const publishInitBodies = async (): Promise<void> => {
       if (opts.initBodiesPath === undefined || opts.exportInit === undefined) return;
-      const pending = `${opts.initBodiesPath}.${process.pid}.tmp`;
+      // Written in a directory this call creates, so no other path of the
+      // build names the scratch file, then renamed into place.
       await mkdir(dirname(opts.initBodiesPath), { recursive: true });
-      await writeFile(pending, `${JSON.stringify(initBodySymbols(mod, opts.exportInit))}\n`);
-      await rename(pending, opts.initBodiesPath);
+      const scratch = await mkdtemp(join(dirname(opts.initBodiesPath), ".init-bodies-"));
+      try {
+        const pending = join(scratch, "list.json");
+        await writeFile(pending, `${JSON.stringify(initBodySymbols(mod, opts.exportInit))}\n`);
+        await rename(pending, opts.initBodiesPath);
+      } finally {
+        await rm(scratch, { recursive: true, force: true });
+      }
     };
     let llvm: string | readonly string[];
     try {
@@ -2117,7 +2124,7 @@ async function compileTracked(
       opts.exportInit === undefined ||
       (outputKind !== "llvm" && outputKind !== "asm" && outputKind !== "obj")
         ? "--init-bodies lists the bodies an exported initializer runs: it requires --export-init and --emit=llvm, asm or obj"
-        : resolve(opts.initBodiesPath) === resolve(opts.outPath)
+        : (await fileIdentity(opts.initBodiesPath)) === (await fileIdentity(opts.outPath))
           ? "--init-bodies and -o name the same file: the list is written beside the artifact"
           : null;
     if (refusal !== null) {
@@ -3393,3 +3400,21 @@ async function compileLibraryTracked(
     ...(sidecarPath !== undefined ? { sidecarPath } : {}),
   };
 }
+
+/** The file `path` names, through any symbolic link in its directory: the
+ * real path of the nearest directory that exists, and the rest below it. */
+async function fileIdentity(path: string): Promise<string> {
+  let dir = dirname(resolve(path));
+  let rest = basename(path);
+  for (;;) {
+    try {
+      return join(await realpath(dir), rest);
+    } catch {
+      const parent = dirname(dir);
+      if (parent === dir) return join(dir, rest);
+      rest = join(basename(dir), rest);
+      dir = parent;
+    }
+  }
+}
+
