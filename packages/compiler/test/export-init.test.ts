@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -122,3 +123,85 @@ define double @host() {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+const runtimePack = join(import.meta.dirname, "../../runtime-darwin-arm64");
+
+/** The release runtime's objects, as an archive a host links what it needs from. */
+async function runtimeArchive(dir: string): Promise<string> {
+  const pack = JSON.parse(await readFile(join(runtimePack, "runtime-pack.json"), "utf8")) as {
+    flavors: Record<
+      string,
+      { runtime_units: { variants: { when?: Record<string, boolean>; path: string }[] }[] }
+    >;
+  };
+  const objects = pack.flavors["release"]!.runtime_units.flatMap((unit) =>
+    unit.variants
+      .filter((v) => v.when !== undefined && Object.keys(v.when).length === 1 && v.when["workers"] === false)
+      .map((v) => join(runtimePack, v.path)),
+  );
+  const archive = join(dir, "libruntime.a");
+  execFileSync("ar", ["rcs", archive, ...objects]);
+  return archive;
+}
+
+test.skipIf(process.platform !== "darwin" || process.arch !== "arm64" || !existsSync(join(runtimePack, "artifacts")))(
+  "a linked host reads 0 from an initializer that succeeds, and 1 with a pending exception from one that throws",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-export-init-host-"));
+    try {
+      const modules = {
+        fine: `const TABLE = new Int32Array([3, 5, 8]);
+export function total(): number {
+  return TABLE[0]! + TABLE[1]! + TABLE[2]!;
+}
+`,
+        failing: `if (Date.now() > 0) throw new RangeError("no clock");
+export function unused(): number {
+  return 1;
+}
+`,
+      };
+      const objects: string[] = [];
+      for (const [name, source] of Object.entries(modules)) {
+        const entry = join(dir, `${name}.ts`);
+        await writeFile(entry, source);
+        const res = await compile(entry, {
+          outDir: dir,
+          outPath: join(dir, `${name}.o`),
+          outputKind: "obj",
+          keepExports: true,
+          exportInit: `${name}_init`,
+        });
+        if (!res.ok) throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+        objects.push(join(dir, `${name}.o`));
+      }
+      const host = join(dir, "host.c");
+      await writeFile(
+        host,
+        `#include <stdbool.h>
+#include <stdio.h>
+int fine_init(void);
+int failing_init(void);
+double total(void);
+bool scr_exc_pending(void);
+int main(void) {
+  int fine = fine_init();
+  bool after_fine = scr_exc_pending();
+  double sum = total();
+  int again = fine_init();
+  int failing = failing_init();
+  printf("%d %d %g %d %d %d\\n", fine, after_fine, sum, again, failing, scr_exc_pending());
+  return 0;
+}
+`,
+      );
+      const binary = join(dir, "host");
+      execFileSync("clang", [host, ...objects, await runtimeArchive(dir), "-o", binary]);
+      // fine: 0, nothing pending, the table is made, a second call is a no-op.
+      // failing: 1, and the exception is the host's to read.
+      expect(execFileSync(binary, { encoding: "utf8" })).toBe("0 0 16 0 1 1\n");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
