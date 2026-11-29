@@ -1965,7 +1965,11 @@ export function runtimeOptionalGuardIds(
       ts.isBinaryExpression(expr) &&
       expr.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken &&
       expr.operatorToken.kind !== ts.SyntaxKind.BarBarToken &&
-      expr.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken
+      expr.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken &&
+      // `a ||= b`, `a &&= b` and `a ??= b` evaluate `b` only when `a` decides, so `b` proves nothing.
+      expr.operatorToken.kind !== ts.SyntaxKind.BarBarEqualsToken &&
+      expr.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandEqualsToken &&
+      expr.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionEqualsToken
     ) {
       // Both operands of a comparison/arithmetic operator are evaluated.
       // Only member reads prove presence; bare identifiers need truth.
@@ -2006,6 +2010,13 @@ export function runtimeOptionalGuardIds(
   };
   collect(node, truthy);
   if (candidates.length === 0) return candidates;
+  const written = assignedRuntimeOptionalRoots(lowerer, node);
+  return candidates.filter((local) => !written.has(lowerer.runtimeOptionalRootOf(local)));
+}
+
+/** The runtime-optional roots `node` writes: an assignment target (a destructuring one included)
+ * or a `++`/`--` operand, outside nested functions. */
+export function assignedRuntimeOptionalRoots(lowerer: Lowerer, node: ts.Node): Set<IrLocal> {
   const assigned = new Set<IrLocal>();
   const visit = (part: ts.Node): void => {
     if (ts.isFunctionLike(part)) return;
@@ -2036,7 +2047,21 @@ export function runtimeOptionalGuardIds(
     ts.forEachChild(part, visit);
   };
   visit(node);
-  return candidates.filter((local) => !assigned.has(lowerer.runtimeOptionalRootOf(local)));
+  return assigned;
+}
+
+/** The bindings `guard` proves present under `outcome` while `body` runs, less any binding `body`
+ * writes: a write inside `body` ends what the guard proved for the reads after it. */
+export function runtimeOptionalGuardIdsFor(
+  lowerer: Lowerer,
+  guard: ts.Expression,
+  outcome: boolean,
+  body: ts.Node,
+): IrLocal[] {
+  const ids = runtimeOptionalGuardIds(lowerer, guard, outcome);
+  if (ids.length === 0) return ids;
+  const written = assignedRuntimeOptionalRoots(lowerer, body);
+  return ids.filter((local) => !written.has(lowerer.runtimeOptionalRootOf(local)));
 }
 
 export function withRuntimeOptionalNarrowed<T>(

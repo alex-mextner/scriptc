@@ -30,6 +30,7 @@ import {
   F64,
   NULL_T,
   type IrExpr,
+  type IrLocal,
   type IrStmt,
   type IrType,
   REF_TRUTHY_KINDS,
@@ -66,7 +67,13 @@ import {
 } from "../lower-exprs.js";
 import { COMPOUND_ASSIGN_OPS, type CompoundOp, NARROW_FIRST } from "../surfaces.js";
 import { lowerElementCompoundParts } from "./element-access.js";
-import { isRuntimeOptionalHttp2StreamRead } from "./narrowing.js";
+import {
+  assignedRuntimeOptionalRoots,
+  isRuntimeOptionalHttp2StreamRead,
+  runtimeOptionalGuardIds,
+  runtimeOptionalGuardIdsFor,
+  withRuntimeOptionalNarrowed,
+} from "./narrowing.js";
 import { InternalCompilerError } from "../../../errors.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { findStaticOn, storedClassValueType } from "../lower-classes.js";
@@ -3800,9 +3807,25 @@ function lowerLogicalPair(lowerer: Lowerer, expr: ts.BinaryExpression, left: IrE
   }
   if (left.kind === "unitLit" && op === ts.SyntaxKind.AmpersandAmpersandToken) return left;
   if (op === ts.SyntaxKind.BarBarToken && REF_TRUTHY_KINDS.has(left.type.kind)) return left;
-  let right =
-    (left.type.kind === "dyn" ? dynamicArrayOperand(lowerer, expr.right, expr) : null) ??
-    lowerer.lowerExpr(expr.right);
+  // The right operand runs only when the left decides for it: true for `&&`, false for `||`.
+  // A presence test in the left (`p !== undefined`, `p === undefined`) holds there, so a
+  // runtime-optional binding reads as present, as TypeScript's flow narrowing types it. The
+  // conditional expression and the if statement narrow the same way.
+  const rightOutcome =
+    op === ts.SyntaxKind.AmpersandAmpersandToken
+      ? true
+      : op === ts.SyntaxKind.BarBarToken
+        ? false
+        : null;
+  let right = withRuntimeOptionalNarrowed(
+    lowerer,
+    rightOutcome === null
+      ? []
+      : runtimeOptionalGuardIdsFor(lowerer, expr.left, rightOutcome, expr.right),
+    () =>
+      (left.type.kind === "dyn" ? dynamicArrayOperand(lowerer, expr.right, expr) : null) ??
+      lowerer.lowerExpr(expr.right),
+  );
   // `logger || console` over an optional record: console flows into the
   // record the left operand holds (console-records.ts), so the pair stays
   // typed, as the checker's own result type is.
@@ -4496,7 +4519,22 @@ function lowerAbsenceAwareOrChain(lowerer: Lowerer, expr: ts.BinaryExpression): 
     }
   }
   if (nodes.length < 3) return null;
-  const lowered = nodes.map((node) => lowerAbsenceProbe(lowerer, node) ?? lowerer.lowerExpr(node));
+  // Each operand runs only when every earlier one was falsy, where their presence tests hold,
+  // unless an operand in between writes the binding: a write ends what the earlier tests proved.
+  const lowered: IrExpr[] = [];
+  let present: IrLocal[] = [];
+  for (const node of nodes) {
+    const written = assignedRuntimeOptionalRoots(lowerer, node);
+    present = present.filter((local) => !written.has(lowerer.runtimeOptionalRootOf(local)));
+    lowered.push(
+      withRuntimeOptionalNarrowed(
+        lowerer,
+        present,
+        () => lowerAbsenceProbe(lowerer, node) ?? lowerer.lowerExpr(node),
+      ),
+    );
+    present = [...present, ...runtimeOptionalGuardIds(lowerer, node, false)];
+  }
   if (
     !lowered.some(
       (value) =>

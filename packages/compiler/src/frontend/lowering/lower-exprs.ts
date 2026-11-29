@@ -135,7 +135,9 @@ import { lowerFieldCompoundValue, lowerIncDec } from "./expressions/updates.js";
 import {
   lowerTernary,
   noteStrandedInstanceRead,
+  runtimeOptionalGuardIdsFor,
   staleReadMessage,
+  withRuntimeOptionalNarrowed,
 } from "./expressions/narrowing.js";
 import { checkedArmExtraction } from "./coercions/unions.js";
 import {
@@ -168,6 +170,7 @@ export {
   lowerTernary,
   maybeNarrow,
   runtimeOptionalGuardIds,
+  runtimeOptionalGuardIdsFor,
   runtimeOptionalTrueIds,
   v8CalleeText,
   withRuntimeOptionalNarrowed,
@@ -2233,19 +2236,17 @@ export function lowerCondition(lowerer: Lowerer, expr: ts.Expression): IrExpr {
       const left = lowerer.lowerCondition(e.left);
       if (left.kind === "boolLit" && left.value !== isAnd) return left;
       // The right operand evaluates only when the left already answered
-      // (true for &&, false for ||) — aliased-typeof narrows the left
-      // PROVES under that polarity hold while it lowers (`type ===
-      // 'string' && val.length > 0`, the ms entry shape).
-      const runtimeOptionalLocal = isAnd ? runtimeOptionalLocalOf(lowerer, e.left) : null;
-      const right = lowerer.narrowingAliases(aliasTypeofNarrows(lowerer, e.left, isAnd), () => {
-        if (runtimeOptionalLocal === null) return lowerer.lowerCondition(e.right);
-        lowerer.runtimeOptionalLocals.delete(lowerer.runtimeOptionalRootOf(runtimeOptionalLocal));
-        try {
-          return lowerer.lowerCondition(e.right);
-        } finally {
-          lowerer.runtimeOptionalLocals.add(lowerer.runtimeOptionalRootOf(runtimeOptionalLocal));
-        }
-      });
+      // (true for &&, false for ||) — aliased-typeof narrows and presence tests
+      // (`p`, `p !== undefined`, `p === undefined`) the left PROVES under that
+      // polarity hold while it lowers (`type === 'string' && val.length > 0`,
+      // the ms entry shape).
+      const right = lowerer.narrowingAliases(aliasTypeofNarrows(lowerer, e.left, isAnd), () =>
+        withRuntimeOptionalNarrowed(
+          lowerer,
+          runtimeOptionalGuardIdsFor(lowerer, e.left, isAnd, e.right),
+          () => lowerer.lowerCondition(e.right),
+        ),
+      );
       if (left.kind === "boolLit") return right;
       return {
         kind: "logical",

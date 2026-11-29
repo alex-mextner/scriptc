@@ -386,6 +386,7 @@ import {
   lowerGroupsProjection,
   matchResultNamedGroupsOf,
   runtimeOptionalGuardIds,
+  runtimeOptionalGuardIdsFor,
   runtimeOptionalTrueIds,
   symbolFieldInfo,
   withRuntimeOptionalNarrowed,
@@ -13223,11 +13224,11 @@ function lowerLogicalBranch(lowerer: Lowerer, expr: ts.BinaryExpression): IrStmt
   }
   const right = (): IrStmt[] =>
     lowerer.narrowingAliases(aliasTypeofNarrows(lowerer, expr.left, and), () =>
-      and
-        ? withRuntimeOptionalNarrowed(lowerer, runtimeOptionalTrueIds(lowerer, expr.left), () => [
-            lowerExprStatement(lowerer, expr.right),
-          ])
-        : [lowerExprStatement(lowerer, expr.right)],
+      withRuntimeOptionalNarrowed(
+        lowerer,
+        runtimeOptionalGuardIdsFor(lowerer, expr.left, and, expr.right),
+        () => [lowerExprStatement(lowerer, expr.right)],
+      ),
     );
   return and
     ? { kind: "if", cond, then: right(), else_: [], loc: locOf(expr) }
