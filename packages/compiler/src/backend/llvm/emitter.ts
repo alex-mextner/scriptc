@@ -13,7 +13,7 @@ import { type ArraySearchKind } from "./array-search.js";
 import { emitStringInputs } from "./string-lifetimes.js";
 import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
-import { emitUInt64 } from "./uint64-values.js";
+import { emitUInt64, findUInt64Globals } from "./uint64-values.js";
 import { parseProbePrototype, probeWireCType } from "../../ir/probe-prototype.js";
 import { blake3Hex, ProofCertIndex, type LoadedProofCert } from "../../contracts/proof-cert.js";
 import { dirname, relative, sep } from "node:path";
@@ -2305,6 +2305,9 @@ export class LlEmitter {
   /** Immutable module constants (contract types) whose graphs become
    * immortal once initialized: their reads need no reference counting. */
   readonly immortalGlobals: ReadonlySet<string>;
+  /** Module bindings declared UInt64 (contract types) that hold a UInt64
+   * whenever they hold a value (uint64-values.ts findUInt64Globals). */
+  readonly uint64Globals: ReadonlySet<string>;
   /** ProgramLifetime hierarchy roots (contract types): their instances are
    * immortal from construction (classes.ts programLifetimeClass). */
   readonly programLifetime: ReadonlySet<string>;
@@ -2717,6 +2720,8 @@ export class LlEmitter {
       this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map<string, Int32Abi>();
     this.int32Abis = int32AbisMap;
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
+    this.uint64Globals =
+      this.debug === null ? findUInt64Globals(mod, this.nodeIndex) : new Set<string>();
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
     this.finalFields = analyzeFinalFields(mod, false, dynamicStores, this.nodeIndex);
     this.sizeType = options.pointerBits === 32 ? "i32" : "i64";

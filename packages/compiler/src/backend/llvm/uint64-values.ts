@@ -14,7 +14,13 @@ import {
   type IrModule,
   type IrType,
 } from "../../ir/ir.js";
-import { bigintLiteralValue, uint64Mode, type UInt64Mode } from "../../ir/uint64-trees.js";
+import {
+  bigintLiteralValue,
+  isUInt64Value,
+  uint64Mode,
+  type UInt64Mode,
+} from "../../ir/uint64-trees.js";
+import { eachNodeOfKinds, type IrNodeIndex, LOCAL_BINDING_KINDS } from "../../ir/node-index.js";
 import { emitCallExpr } from "./expr-calls.js";
 import { noteBytesReceiver } from "./expr-bytes.js";
 import { bytesElementAlias, bytesHeaderAlias } from "./bytes-alias.js";
@@ -142,6 +148,50 @@ function findSingleConstLocalInit(host: LlvmEmitterContext, localId: string): Ir
 /** Signed LLVM i64 literal spelling of an unsigned 64-bit value. */
 export function u64Const(value: bigint): string {
   return BigInt.asIntN(64, value).toString();
+}
+
+/** Module bindings declared UInt64 that hold a UInt64 whenever they hold a
+ * value. Such a binding is stored as a BigInt and no store into it narrows,
+ * so the declaration alone proves nothing: it must be immutable, and its one
+ * write in the program must store a UInt64 (a literal in range, or a
+ * narrowing). Reads that can run before that write carry the frontend's
+ * initialization flag or TDZ sentinel, and those bindings are left out. */
+export function findUInt64Globals(mod: IrModule, nodes: IrNodeIndex): Set<string> {
+  const declared = new Set<string>();
+  // The contract records a module binding as `\0<global id>`.
+  for (const key of mod.contracts?.uint64Locals ?? [])
+    if (key.startsWith("\0")) declared.add(key.slice(1));
+  const candidates = new Set<string>();
+  for (const g of mod.globals ?? [])
+    if (
+      declared.has(g.id) &&
+      !g.mutable &&
+      g.tdz !== true &&
+      g.initFlag === undefined &&
+      g.type.kind === "bigint"
+    )
+      candidates.add(g.id);
+  if (candidates.size === 0) return candidates;
+  const writes = new Map<string, number>();
+  const held = new Set<string>();
+  const write = (id: string, value: IrExpr | null): void => {
+    if (!candidates.has(id)) return;
+    writes.set(id, (writes.get(id) ?? 0) + 1);
+    if (value !== null && isUInt64Value(value, () => null)) held.add(id);
+    else held.delete(id);
+  };
+  const scan = nodes.scan(LOCAL_BINDING_KINDS);
+  for (const fn of mod.functions) {
+    // Every node other than a read that names the binding is a write.
+    eachNodeOfKinds(fn, scan, (node) => {
+      if (node.kind === "assign") write(node.localId, node.value);
+      else if (node.kind === "varDecl") write(node.localId, node.init);
+      else if (node.kind !== "varRef" && "localId" in node && typeof node.localId === "string")
+        write(node.localId, null);
+    });
+  }
+  for (const id of candidates) if (writes.get(id) !== 1 || !held.has(id)) candidates.delete(id);
+  return candidates;
 }
 
 /** Local bindings of `fn` stored as unboxed `i64` slots. */
@@ -532,11 +582,19 @@ function emitUInt64Arm(host: LlvmEmitterContext, expr: IrExpr): string {
  * classifier gives a mode (ir/uint64-trees.ts) is evaluated in an `i64`:
  * exactly, or mod 2^64, which the place makes the value. Any other is
  * evaluated as a BigInt and narrowed: `(u + 1n) / 2n` divides the exact
- * sum, and `x / y` of plain bigints divides them whole. */
+ * sum, and `x / y` of plain bigints divides them whole.
+ *
+ * A module binding that always holds a UInt64 (findUInt64Globals) is a leaf
+ * here too. It is stored as a BigInt, so it is no UInt64 expression
+ * elsewhere (isUInt64Expr), but its low 64 bits are its value: a tree over
+ * it is evaluated in 64 bits and allocates nothing. */
 export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
   const B = host.B;
-  if (uint64Mode(e, (leaf) => uint64Leaf(host, leaf)) === null)
-    return unboxUInt64(host, host.emitExpr(e).name);
+  const leaf = (node: IrExpr): UInt64Mode | null =>
+    node.kind === "varRef" && host.uint64Globals.has(node.localId)
+      ? "exact"
+      : uint64Leaf(host, node);
+  if (uint64Mode(e, leaf) === null) return unboxUInt64(host, host.emitExpr(e).name);
   switch (e.kind) {
     case "recordGet": {
       if (isUnboxedUInt64Get(host, e)) return emitUnboxedUInt64Get(host, e);

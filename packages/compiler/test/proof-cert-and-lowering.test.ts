@@ -666,6 +666,40 @@ export function argument(a: boolean): UInt64 { return keep(a ? tag | 1n : tag); 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a module binding declared UInt64 divides in 64 bits only when its one store is a UInt64", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-u64-global-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    await writeFile(
+      join(dir, "tag.ts"),
+      `import type { UInt64 } from "@scriptc/types";
+export const tag: UInt64 = 0x7ff1000000000000n;
+export let moving: UInt64 = 1n;
+export function lower(): void { moving = moving - 2n; }`,
+    );
+    await writeFile(
+      entry,
+      `import type { UInt64 } from "@scriptc/types";
+import { lower, moving, tag } from "./tag.js";
+export function half(): UInt64 { return tag / 2n; }
+export function halfMoving(): UInt64 { return moving / 2n; }
+export function drop(): void { lower(); }`,
+    );
+    const outPath = join(dir, "main.ll");
+    const ir = await compile(entry, { outDir: dir, keepExports: true, outputKind: "llvm", outPath });
+    if (!ir.ok) throw new Error(ir.diagnostics.map((d) => d.message).join("\n"));
+    const ll = await readFile(outPath, "utf8");
+    // The constant holds a UInt64: its low 64 bits are its value.
+    expect(extractFn(ll, "half")).toContain("udiv i64");
+    // A binding that is assigned again may hold -1n, whose half is 0n and
+    // not half of 2^64 - 1: the division stays a BigInt's.
+    expect(extractFn(ll, "halfMoving")).not.toContain("udiv i64");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 test("BigInt(Int32) + u64 / 1_000_000n pass NoThrow; bounded Number(u64) folds to trunc i64->i32 while unbounded preserves IEEE-754 rounding (2^53+1)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-u64-lowering-"));
   try {
