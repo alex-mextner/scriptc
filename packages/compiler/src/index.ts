@@ -100,8 +100,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
-  readlink,
-  realpath,
+  stat,
   rename,
   rm,
   writeFile,
@@ -1426,10 +1425,23 @@ async function prepareExecutableInput(
       };
     }
     // Published once the artifact is: a build that is refused leaves no list.
-    const publishInitBodies = async (): Promise<void> => {
-      if (opts.initBodiesPath === undefined || opts.exportInit === undefined) return;
+    // The list never takes the artifact's file. Whether the two paths reach
+    // one file is the file system's to answer, once the artifact is there:
+    // links at either name or in any directory are followed as a write
+    // follows them. The rename then replaces a link at the list's name.
+    const publishInitBodies = async (): Promise<ScrDiagnostic | null> => {
+      if (opts.initBodiesPath === undefined || opts.exportInit === undefined) return null;
+      const artifact = await stat(opts.outPath);
+      const taken = await stat(opts.initBodiesPath).catch(() => null);
+      if (taken !== null && taken.dev === artifact.dev && taken.ino === artifact.ino) {
+        return nativeCodegenDiag(
+          "SC3002",
+          "--init-bodies and -o name the same file: the list is written beside the artifact",
+          entryPath,
+        );
+      }
       // Written in a directory this call creates, so no other path of the
-      // build names the scratch file, then renamed into place.
+      // build names the scratch file.
       await mkdir(dirname(opts.initBodiesPath), { recursive: true });
       const scratch = await mkdtemp(join(dirname(opts.initBodiesPath), ".init-bodies-"));
       try {
@@ -1439,6 +1451,7 @@ async function prepareExecutableInput(
       } finally {
         await rm(scratch, { recursive: true, force: true });
       }
+      return null;
     };
     let llvm: string | readonly string[];
     try {
@@ -1484,7 +1497,8 @@ async function prepareExecutableInput(
       await mkdir(dirname(opts.outPath), { recursive: true });
       await writeTextParts(opts.outPath, llvm);
       timing("llvm-write");
-      await publishInitBodies();
+      const sameFile = await publishInitBodies();
+      if (sameFile !== null) return { ok: false, diagnostics: [sameFile], sourceTexts };
       return {
         ok: true,
         artifact: {
@@ -1517,7 +1531,8 @@ async function prepareExecutableInput(
           sourceTexts,
         };
       }
-      await publishInitBodies();
+      const sameFile = await publishInitBodies();
+      if (sameFile !== null) return { ok: false, diagnostics: [sameFile], sourceTexts };
     }
     if (outputKind === "obj" && opts.nativeLinkInfo === true) {
       const target = nativeCodegenTarget();
@@ -2129,14 +2144,12 @@ async function compileTracked(
   }
   if (opts.initBodiesPath !== undefined) {
     // The list belongs to an artifact that holds an initializer, and is
-    // written only beside one: no other output may take its path.
+    // written only beside one.
     const refusal =
       opts.exportInit === undefined ||
       (outputKind !== "llvm" && outputKind !== "asm" && outputKind !== "obj")
         ? "--init-bodies lists the bodies an exported initializer runs: it requires --export-init and --emit=llvm, asm or obj"
-        : (await fileIdentity(opts.initBodiesPath)) === (await fileIdentity(opts.outPath))
-          ? "--init-bodies and -o name the same file: the list is written beside the artifact"
-          : null;
+        : null;
     if (refusal !== null) {
       return {
         ok: false,
@@ -3409,38 +3422,5 @@ async function compileLibraryTracked(
     ...(irPath !== undefined ? { irPath } : {}),
     ...(sidecarPath !== undefined ? { sidecarPath } : {}),
   };
-}
-
-/** The file a write to `path` reaches: through any symbolic link in its
- * directories, and through one at the name itself, dangling or not. */
-async function fileIdentity(path: string): Promise<string> {
-  let at = resolve(path);
-  for (let hops = 0; hops < 40; hops++) {
-    let dir = dirname(at);
-    let rest = basename(at);
-    // The real path of the nearest directory that exists, and the rest below it.
-    for (;;) {
-      try {
-        at = join(await realpath(dir), rest);
-        break;
-      } catch {
-        const parent = dirname(dir);
-        if (parent === dir) {
-          at = join(dir, rest);
-          break;
-        }
-        rest = join(basename(dir), rest);
-        dir = parent;
-      }
-    }
-    let target: string;
-    try {
-      target = await readlink(at);
-    } catch {
-      return at; // not a link, or not there yet
-    }
-    at = resolve(dirname(at), target);
-  }
-  return at;
 }
 

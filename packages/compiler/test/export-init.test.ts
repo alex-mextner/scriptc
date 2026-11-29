@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -69,31 +69,67 @@ function _x25_init_user(): number {
     // It is the list of an artifact that holds an initializer, written beside
     // it and only once it is: every other request is refused, and writes none.
     const refused = join(dir, "refused.json");
-    await symlink(dir, join(dir, "alias"));
-    await symlink("refused.json", join(dir, "linked.ll"));
-    await symlink(refused, join(dir, "linked.o"));
-    await symlink(join("alias", "linked.ll"), join(dir, "twice.ll"));
     const kept = { keepExports: true, exportInit: "main_init", initBodiesPath: refused } as const;
     for (const options of [
       { outPath: llPath, outputKind: "llvm", keepExports: true, initBodiesPath: refused },
       { outPath: join(dir, "main.ir.json"), outputKind: "ir", ...kept },
       { outPath: join(dir, "main"), outputKind: "exe", ...kept },
       { outPath: join(dir, "main"), ...kept },
-      { outPath: refused, outputKind: "llvm", ...kept },
-      // The same file through a symbolic link to its directory.
-      { outPath: join(dir, "alias", "refused.json"), outputKind: "llvm", ...kept },
-      // The same file through a link at the artifact's own name, which a
-      // write follows: to the list that is not there yet, and through a
-      // second link.
-      { outPath: join(dir, "linked.ll"), outputKind: "llvm", ...kept },
-      { outPath: join(dir, "linked.o"), outputKind: "obj", ...kept },
-      { outPath: join(dir, "twice.ll"), outputKind: "llvm", ...kept },
     ] as const) {
       const res = await compile(entry, { outDir: dir, ...options });
       expect(res.ok).toBe(false);
       if (!res.ok) expect(res.diagnostics.map((d) => d.code)).toEqual(["SC3002"]);
       expect(existsSync(refused)).toBe(false);
     }
+    // The list never takes the artifact's file, by whatever names the two
+    // reach it: the artifact stays as written and no list is published.
+    const links = join(dir, "links");
+    await mkdir(links);
+    const shared = join(links, "bodies.json");
+    await symlink(links, join(dir, "alias"));
+    await symlink("bodies.json", join(links, "linked.ll"));
+    await symlink(shared, join(links, "linked.o"));
+    await symlink(join("..", "alias", "linked.ll"), join(links, "twice.ll"));
+    // The kernel follows `bridge` before it applies `..`.
+    await mkdir(join(links, "other", "sub"), { recursive: true });
+    await symlink(join("other", "sub"), join(links, "bridge"));
+    await symlink("bridge/../bodies.json", join(links, "bridged.ll"));
+    for (const [outPath, outputKind, list] of [
+      [shared, "llvm", shared],
+      [join(dir, "alias", "bodies.json"), "llvm", shared],
+      [join(links, "linked.ll"), "llvm", shared],
+      [join(links, "twice.ll"), "llvm", shared],
+      [join(links, "bridged.ll"), "llvm", join(links, "other", "bodies.json")],
+    ] as const) {
+      await rm(shared, { force: true });
+      await rm(join(links, "other", "bodies.json"), { force: true });
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath,
+        outputKind,
+        keepExports: true,
+        exportInit: "main_init",
+        initBodiesPath: list,
+      });
+      expect([outPath, res.ok]).toEqual([outPath, false]);
+      if (!res.ok) expect(res.diagnostics.map((d) => d.code)).toEqual(["SC3002"]);
+      // What the path holds is the artifact, never the list.
+      expect((await readFile(list)).subarray(0, 2).toString()).not.toBe('["');
+    }
+    // The object writer replaces a link at -o instead of writing through it,
+    // so there the two stay apart and both are published.
+    await rm(shared, { force: true });
+    const apart = await compile(entry, {
+      outDir: dir,
+      outPath: join(links, "linked.o"),
+      outputKind: "obj",
+      keepExports: true,
+      exportInit: "main_init",
+      initBodiesPath: shared,
+    });
+    expect(apart.ok).toBe(true);
+    expect(JSON.parse(await readFile(shared, "utf8"))).toContain("main_init");
+    expect((await lstat(join(links, "linked.o"))).isSymbolicLink()).toBe(false);
     // A build the backend refuses publishes no list either.
     const awaiting = join(dir, "awaiting.ts");
     await writeFile(awaiting, `await null;\nexport function one(): number {\n  return 1;\n}\n`);
