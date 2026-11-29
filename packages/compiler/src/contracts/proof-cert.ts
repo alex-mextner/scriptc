@@ -706,13 +706,13 @@ export class ProofCertIndex {
       }
     }
     const mismatches: StaleProofMismatch[] = [];
-    for (const [file, text] of positions.files()) {
+    positions.forEachFile((file, text) => {
       const actual = blake3Hex(text);
       this.fileHashes.set(file, actual);
       const exactByHash = loaded.modulesByBlake3.get(actual);
       if (exactByHash !== undefined) {
         this.matchedModules.set(file, exactByHash);
-        continue;
+        return;
       }
       // Hash did not match any certified module; check if a cert module names this file
       // (indicating the source was modified after proof generation -> stale certificate).
@@ -727,7 +727,7 @@ export class ProofCertIndex {
           break;
         }
       }
-    }
+    });
     this.staleMismatches = mismatches;
   }
 

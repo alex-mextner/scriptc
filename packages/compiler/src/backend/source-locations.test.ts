@@ -61,15 +61,31 @@ test("a span of a rewritten file reads as the span it covers in the file as writ
   const text = "x = a.b;";
   const rewritten = "x = (a.(b as Inner) as Outer);";
   const edits = [4, 4, 1, 6, 6, 1, 7, 7, 10, 7, 7, 10];
-  const locations = new SourceLocations(new Map([["a.ts", rewritten]]), undefined, [
-    { file: "a.ts", text, edits },
-  ]);
+  const locations = new SourceLocations(
+    new Map([
+      ["a.ts", rewritten],
+      ["plain.ts", "plain"],
+    ]),
+    undefined,
+    [
+      { file: "a.ts", text, edits },
+      { file: "written-only.ts", text: "written", edits: [] },
+    ],
+  );
   const at = (part: string) => {
     const start = rewritten.indexOf(part);
     return locations.span({ file: "a.ts", start, end: start + part.length });
   };
   expect(locations.text("a.ts")).toBe(text);
-  expect([...locations.files()]).toEqual([["a.ts", text]]);
+  const files: [string, string][] = [];
+  locations.forEachFile((file, contents) => {
+    files.push([file, contents]);
+  });
+  expect(files).toEqual([
+    ["a.ts", text],
+    ["plain.ts", "plain"],
+    ["written-only.ts", "written"],
+  ]);
   // The inner operand, the whole wrapped expression, and the text after it.
   expect(at("b")).toEqual({ file: "a.ts", start: 6, end: 7 });
   expect(at("(a.(b as Inner) as Outer)")).toEqual({ file: "a.ts", start: 4, end: 7 });

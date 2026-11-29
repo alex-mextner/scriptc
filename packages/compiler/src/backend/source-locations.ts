@@ -58,12 +58,11 @@ export class SourceLocations {
     for (const source of written) this.written.set(source.file, source);
   }
 
-  /** The files the build carries text for, with the text their spans (span)
-   * are offsets of. */
-  *files(): IterableIterator<[string, string]> {
-    for (const [file, text] of this.sources) yield [file, this.written.get(file)?.text ?? text];
+  /** Visit each carried file with the text its spans refer to. */
+  forEachFile(visit: (file: string, text: string) => void): void {
+    for (const [file, text] of this.sources) visit(file, this.written.get(file)?.text ?? text);
     for (const [file, source] of this.written)
-      if (!this.sources.has(file)) yield [file, source.text];
+      if (!this.sources.has(file)) visit(file, source.text);
   }
 
   /** The text `file`'s spans (span) are offsets of. */
