@@ -70,8 +70,9 @@ import { lowerElementCompoundParts } from "./element-access.js";
 import {
   assignedRuntimeOptionalRoots,
   isRuntimeOptionalHttp2StreamRead,
+  receiverRuntimeOptionalRoots,
   runtimeOptionalGuardIds,
-  runtimeOptionalGuardIdsFor,
+  runtimeOptionalReceiverIdsFor,
   withRuntimeOptionalNarrowed,
 } from "./narrowing.js";
 import { InternalCompilerError } from "../../../errors.js";
@@ -3821,7 +3822,7 @@ function lowerLogicalPair(lowerer: Lowerer, expr: ts.BinaryExpression, left: IrE
     lowerer,
     rightOutcome === null
       ? []
-      : runtimeOptionalGuardIdsFor(lowerer, expr.left, rightOutcome, expr.right),
+      : runtimeOptionalReceiverIdsFor(lowerer, expr.left, rightOutcome, expr.right),
     () =>
       (left.type.kind === "dyn" ? dynamicArrayOperand(lowerer, expr.right, expr) : null) ??
       lowerer.lowerExpr(expr.right),
@@ -4526,10 +4527,11 @@ function lowerAbsenceAwareOrChain(lowerer: Lowerer, expr: ts.BinaryExpression): 
   for (const node of nodes) {
     const written = assignedRuntimeOptionalRoots(lowerer, node);
     present = present.filter((local) => !written.has(lowerer.runtimeOptionalRootOf(local)));
+    const received = receiverRuntimeOptionalRoots(lowerer, node);
     lowered.push(
       withRuntimeOptionalNarrowed(
         lowerer,
-        present,
+        present.filter((local) => received.has(lowerer.runtimeOptionalRootOf(local))),
         () => lowerAbsenceProbe(lowerer, node) ?? lowerer.lowerExpr(node),
       ),
     );

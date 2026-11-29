@@ -133,9 +133,10 @@ import { lowerTypeofExpr } from "./expressions/typeof.js";
 import { lowerIdentifierExpr } from "./expressions/identifiers.js";
 import { lowerFieldCompoundValue, lowerIncDec } from "./expressions/updates.js";
 import {
+  assignedRuntimeOptionalRoots,
   lowerTernary,
   noteStrandedInstanceRead,
-  runtimeOptionalGuardIdsFor,
+  runtimeOptionalReceiverIdsFor,
   staleReadMessage,
   withRuntimeOptionalNarrowed,
 } from "./expressions/narrowing.js";
@@ -171,6 +172,7 @@ export {
   maybeNarrow,
   runtimeOptionalGuardIds,
   runtimeOptionalGuardIdsFor,
+  runtimeOptionalReceiverIdsFor,
   runtimeOptionalTrueIds,
   v8CalleeText,
   withRuntimeOptionalNarrowed,
@@ -2236,16 +2238,19 @@ export function lowerCondition(lowerer: Lowerer, expr: ts.Expression): IrExpr {
       const left = lowerer.lowerCondition(e.left);
       if (left.kind === "boolLit" && left.value !== isAnd) return left;
       // The right operand evaluates only when the left already answered
-      // (true for &&, false for ||) — aliased-typeof narrows and presence tests
-      // (`p`, `p !== undefined`, `p === undefined`) the left PROVES under that
-      // polarity hold while it lowers (`type === 'string' && val.length > 0`,
-      // the ms entry shape).
+      // (true for &&, false for ||) — aliased-typeof narrows, a tested local (`p && …`) and the
+      // locals the right operand reads through a member, element or call (`p !== undefined`,
+      // `p === undefined`) the left PROVES under that polarity hold while it lowers
+      // (`type === 'string' && val.length > 0`, the ms entry shape). A binding the right operand
+      // writes is not narrowed; a value use of a tested binding keeps its optional form.
+      const bare = isAnd ? runtimeOptionalLocalOf(lowerer, e.left) : null;
+      const written = assignedRuntimeOptionalRoots(lowerer, e.right);
+      const narrowed = [
+        ...(bare !== null && !written.has(lowerer.runtimeOptionalRootOf(bare)) ? [bare] : []),
+        ...runtimeOptionalReceiverIdsFor(lowerer, e.left, isAnd, e.right),
+      ];
       const right = lowerer.narrowingAliases(aliasTypeofNarrows(lowerer, e.left, isAnd), () =>
-        withRuntimeOptionalNarrowed(
-          lowerer,
-          runtimeOptionalGuardIdsFor(lowerer, e.left, isAnd, e.right),
-          () => lowerer.lowerCondition(e.right),
-        ),
+        withRuntimeOptionalNarrowed(lowerer, narrowed, () => lowerer.lowerCondition(e.right)),
       );
       if (left.kind === "boolLit") return right;
       return {
