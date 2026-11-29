@@ -64,8 +64,14 @@
  *   SC5xxx  native FFI: malformed manifests (SC5001), a configured
  *            binding that is not an ambient function declaration
  *            (SC5002), and a TypeScript signature that does not match its
- *            declared native ABI classes (SC5003), and native toolchain
- *            failures while applying a valid profile (SC5004)
+ *            declared native ABI classes (SC5003), native toolchain
+ *            failures while applying a valid profile (SC5004), and a
+ *            borrowed-bytes view that escapes its owner's lifetime: stored
+ *            in a field (SC5005), a collection (SC5006) or a module binding
+ *            (SC5007), live across an await (SC5008) or a yield (SC5009),
+ *            captured by a closure that is stored or retained (SC5010),
+ *            used after its owner's release (SC5011), or passed where the
+ *            compiler cannot show it is not retained (SC5012)
  *   SC6xxx  divergences: the program compiles, but the native binary can
  *            behave differently from Node at this site — WARNINGS, never
  *            build failures (coverage --fail-on=divergences opts in):
@@ -1172,7 +1178,8 @@ export function ffiSignatureDiag(name: string, detail: string, loc: SrcLoc): Scr
       "(Uint8Array/Buffer); format 2 also accepts call-scoped callback descriptors with explicit context slots; " +
       "format 3 callback parameters additionally accept cstring/string (TypeScript string) and bytes (Uint8Array); " +
       "format 4 adds retained callback descriptors and explicit release references; " +
-      "return classes: f64/u8/u32/i32, bool, and void",
+      "return classes: f64/u8/u32/i32, bool, and void; " +
+      "format 8 adds borrowed-bytes returns, declared as 'Uint8Array | null'",
   };
 }
 
@@ -1188,6 +1195,50 @@ export function ffiNativeBuildDiag(detail: string, profilePath: string): ScrDiag
     hint:
       "check that every native symbol and system library exists, archive/object ordering is correct, " +
       "and each input matches the selected target",
+  };
+}
+
+/** How a borrowed-bytes view leaves its owner's lifetime
+ * (frontend/lowering/borrowed-views.ts). */
+export type BorrowedViewEscape =
+  | "field"
+  | "collection"
+  | "module"
+  | "await"
+  | "yield"
+  | "closure"
+  | "released"
+  | "retained";
+
+const BORROWED_VIEW_CODES = {
+  field: "SC5005",
+  collection: "SC5006",
+  module: "SC5007",
+  await: "SC5008",
+  yield: "SC5009",
+  closure: "SC5010",
+  released: "SC5011",
+  retained: "SC5012",
+} as const satisfies Record<BorrowedViewEscape, DiagnosticCode>;
+
+/** SC5005-SC5012 — a view an FFI borrowed-bytes binding returned is
+ * second-class: it may be read, written through,
+ * passed down and returned, never kept past its owner. `origin` names the
+ * borrowing call; `detail` says how the view escapes. */
+export function borrowedViewDiag(
+  escape: BorrowedViewEscape,
+  origin: string,
+  detail: string,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  return {
+    code: BORROWED_VIEW_CODES[escape],
+    message: `the view borrowed from ${origin} ${detail}`,
+    loc,
+    hint:
+      "a borrowed view is valid only until its owner is released: read it, write through it, " +
+      "pass it down to a function that does not keep it, or return it; to keep the bytes, copy them " +
+      "(new Uint8Array(view)) or the numbers read from them",
   };
 }
 

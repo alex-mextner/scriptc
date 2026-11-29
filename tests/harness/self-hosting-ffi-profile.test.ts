@@ -87,7 +87,19 @@ for (const backend of ["llvm"] as const) {
         return result;
       };
       check("native TypeScript transport", readFileSync(nativeProfile, "utf8"));
-      for (const format of [1, 2, 3, 4, 5, 6, 7]) {
+      check(
+        "borrowed bytes return",
+        JSON.stringify(
+          profile(8, [
+            {
+              ...fn("view", ["i32"]),
+              returns: { "borrowed-bytes": { owner: 0, released_by: "free" } },
+            },
+            fn("free", ["i32"]),
+          ]),
+        ),
+      );
+      for (const format of [1, 2, 3, 4, 5, 6, 7, 8]) {
         check(`empty format ${format}`, JSON.stringify(profile(format, [])));
         check(
           `scalar format ${format}`,
@@ -171,7 +183,17 @@ for (const backend of ["llvm"] as const) {
       const rejects: [string, unknown, string][] = [
         ["root array", [], "must be a JSON object"],
         ["root null", null, "must be a JSON object"],
-        ["unknown format", profile(8, []), "unsupported ffi_format"],
+        ["unknown format", profile(9, []), "unsupported ffi_format"],
+        [
+          "borrowed return without its release",
+          profile(8, [
+            {
+              ...fn("view", ["i32"]),
+              returns: { "borrowed-bytes": { owner: 0, released_by: "free" } },
+            },
+          ]),
+          "not a function of this manifest",
+        ],
         ["unknown key", { ...profile(1, []), typo: true }, "unknown field 'typo'"],
         ["invalid binding", profile(1, [fn("bad-name", [])]), "not a plain TypeScript identifier"],
         ["duplicate binding", profile(1, [fn("same", []), fn("same", [])]), "declared twice"],

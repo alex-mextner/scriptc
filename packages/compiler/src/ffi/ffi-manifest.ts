@@ -67,7 +67,22 @@
  *
  * Format 7 adds bigint-backed i64/u64 and opaque pointer values, including
  * same-thread callbacks. Integer inputs use modulo 2^64; pointer inputs use
- * the low pointer-width bits. Raw pointers carry no ownership information. */
+ * the low pointer-width bits. Raw pointers carry no ownership information.
+ *
+ * Format 8 adds borrowed byte views, a return class written as an object
+ * because it names its borrow:
+ *
+ *   { "name": "lockedView", "symbol": "locked_view", "params": ["i32"],
+ *     "returns": { "borrowed-bytes": { "owner": 0, "released_by": "lockedFree" } } }
+ *
+ * The C function is `uint8_t *locked_view(int32_t, size_t *len)`: the
+ * compiler appends the length out-parameter. The result is a Uint8Array
+ * aliasing the native bytes, or null for a NULL return. `owner` is the
+ * index of the parameter whose value names the memory; `released_by` is
+ * another function of the manifest whose parameter 0 takes that value.
+ * The view is second-class (frontend/lowering/borrowed-views.ts), and a
+ * call of `released_by` detaches every view the runtime made for the value
+ * before the native function runs. */
 import { readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { ffiProfileDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
@@ -105,6 +120,19 @@ export const FFI_RETURN_CLASSES = [
   "pointer",
   "void",
 ] as const;
+/** The parameter classes a borrow's owner may have: a handle is an integer
+ * or a pointer, compared by its native bits. */
+export const FFI_BORROW_OWNER_CLASSES = [
+  "u8",
+  "i8",
+  "u16",
+  "i16",
+  "u32",
+  "i32",
+  "i64",
+  "u64",
+  "pointer",
+] as const;
 export const FFI_CALLBACK_PARAM_CLASSES = [
   "f64",
   "f32",
@@ -137,6 +165,16 @@ function checkClassVersion(value: unknown, path: string, format: number): void {
 export type FfiValueParamClass = (typeof FFI_PARAM_CLASSES)[number];
 export type FfiReturnClass = (typeof FFI_RETURN_CLASSES)[number];
 export type FfiCallbackParamClass = (typeof FFI_CALLBACK_PARAM_CLASSES)[number];
+
+/** Format 8's `{ "borrowed-bytes": { "owner", "released_by" } }` return. */
+export interface FfiBorrowedBytes {
+  borrowedBytes: {
+    /** Index into `params` of the value that names the borrowed memory. */
+    owner: number;
+    /** The binding whose call with that value ends the borrow. */
+    releasedBy: string;
+  };
+}
 
 export interface FfiContextParam {
   /** Manifest-local callback id whose closure pointer occupies this slot. */
@@ -185,11 +223,11 @@ export interface FfiFunction {
   callbackOperation?: "register" | "release";
   callbackTarget?: string;
   params: FfiParamClass[];
-  returns: FfiReturnClass;
+  returns: FfiReturnClass | FfiBorrowedBytes;
 }
 
 export interface FfiProfile {
-  ffiFormat: 1 | 2 | 3 | 4 | 5 | 6 | 7;
+  ffiFormat: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
   functions: FfiFunction[];
   /** Absolute paths, resolved relative to the manifest. */
   libraries: string[];
@@ -254,6 +292,86 @@ function contextParam(value: unknown, path: string): FfiContextParam | null {
   return { context: stringField(rec["context"], `${path}.context`) };
 }
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** A function's `returns`: a class name, or format 8's borrowed-bytes
+ * object. Its owner and `released_by` are checked against the whole
+ * manifest once every function is parsed (checkBorrows). */
+function functionReturn(
+  value: unknown,
+  path: string,
+  format: number,
+): FfiReturnClass | FfiBorrowedBytes {
+  if (format >= 8 && isJsonObject(value)) {
+    rejectUnknownKeys(value, path, ["borrowed-bytes"]);
+    const borrow = value["borrowed-bytes"];
+    const inner = `${path}.borrowed-bytes`;
+    if (!isJsonObject(borrow)) throw new FfiProfileError(`'${inner}' must be an object`);
+    rejectUnknownKeys(borrow, inner, ["owner", "released_by"]);
+    const owner = borrow["owner"];
+    if (typeof owner !== "number" || !Number.isInteger(owner) || owner < 0) {
+      throw new FfiProfileError(`'${inner}.owner' must be a parameter index`);
+    }
+    const releasedBy = stringField(borrow["released_by"], `${inner}.released_by`);
+    if (!TS_IDENT.test(releasedBy)) {
+      throw new FfiProfileError(
+        `'${inner}.released_by' is not a plain identifier: '${releasedBy}'`,
+      );
+    }
+    return { borrowedBytes: { owner, releasedBy } };
+  }
+  const name = stringField(value, path);
+  checkClassVersion(name, path, format);
+  const cls = FFI_RETURN_CLASSES.find((entry) => entry === name);
+  if (cls === undefined) {
+    throw new FfiProfileError(
+      `'${path}' must be one of ${FFI_RETURN_CLASSES.join("/")}` +
+        `${format >= 8 ? " or a borrowed-bytes object" : ""}, got '${name}'`,
+    );
+  }
+  return cls;
+}
+
+/** Format 8: each borrowed-bytes return names an integer or pointer owner
+ * parameter, and a `released_by` function of the same manifest, not the
+ * borrowing one, whose parameter 0 has the owner's class. */
+function checkBorrows(functions: readonly FfiFunction[]): void {
+  const byName = new Map(functions.map((fn) => [fn.name, fn]));
+  for (const [i, fn] of functions.entries()) {
+    if (typeof fn.returns === "string") continue;
+    const { owner, releasedBy } = fn.returns.borrowedBytes;
+    const path = `functions[${i}].returns.borrowed-bytes`;
+    const ownerClass = fn.params[owner];
+    if (ownerClass === undefined) {
+      throw new FfiProfileError(
+        `'${path}.owner' is ${owner}, but '${fn.name}' has ${fn.params.length} parameter(s)`,
+      );
+    }
+    const ownerClasses: readonly unknown[] = FFI_BORROW_OWNER_CLASSES;
+    if (!ownerClasses.includes(ownerClass)) {
+      throw new FfiProfileError(
+        `'${path}.owner' names parameter ${owner}, which must be one of ${FFI_BORROW_OWNER_CLASSES.join("/")}`,
+      );
+    }
+    const release = byName.get(releasedBy);
+    if (release === undefined || release.library !== undefined) {
+      throw new FfiProfileError(
+        `'${path}.released_by' names '${releasedBy}', which is not a function of this manifest`,
+      );
+    }
+    if (release === fn) {
+      throw new FfiProfileError(`'${path}.released_by' names the borrowing function itself`);
+    }
+    if (release.params[0] !== ownerClass) {
+      throw new FfiProfileError(
+        `'${path}.released_by' names '${releasedBy}', whose parameter 0 must have the owner's class '${ownerClass}'`,
+      );
+    }
+  }
+}
+
 interface UnresolvedFfiReleaseParam {
   callback: { release: string };
 }
@@ -267,7 +385,7 @@ type UnresolvedFfiParamClass =
 function callbackParam(
   value: unknown,
   path: string,
-  format: 2 | 3 | 4 | 5 | 6 | 7,
+  format: 2 | 3 | 4 | 5 | 6 | 7 | 8,
 ): FfiCallbackParam | UnresolvedFfiReleaseParam | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const rec = value as Record<string, unknown>;
@@ -403,12 +521,13 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
       format !== 4 &&
       format !== 5 &&
       format !== 6 &&
-      format !== 7
+      format !== 7 &&
+      format !== 8
     ) {
       throw new FfiProfileError(
         typeof format === "number"
-          ? `unsupported ffi_format ${format} (this scriptc reads formats 1, 2, 3, 4, 5, 6, and 7)`
-          : "'ffi_format' must be the number 1, 2, 3, 4, 5, 6, or 7",
+          ? `unsupported ffi_format ${format} (this scriptc reads formats 1, 2, 3, 4, 5, 6, 7, and 8)`
+          : "'ffi_format' must be the number 1, 2, 3, 4, 5, 6, 7, or 8",
       );
     }
     rejectUnknownKeys(root, "", [
@@ -465,7 +584,7 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
             !(FFI_PARAM_CLASSES as readonly string[]).includes(value)
           ) {
             if (format >= 2) {
-              const callback = callbackParam(value, paramPath, format as 2 | 3 | 4 | 5 | 6 | 7);
+              const callback = callbackParam(value, paramPath, format as 2 | 3 | 4 | 5 | 6 | 7 | 8);
               if (callback !== null) return callback;
               const context = contextParam(value, paramPath);
               if (context !== null) return context;
@@ -538,13 +657,7 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
             }
           }
         }
-        const returns = stringField(row["returns"], `${path}.returns`);
-        checkClassVersion(returns, `${path}.returns`, format);
-        if (!(FFI_RETURN_CLASSES as readonly string[]).includes(returns)) {
-          throw new FfiProfileError(
-            `'${path}.returns' must be one of ${FFI_RETURN_CLASSES.join("/")}, got '${returns}'`,
-          );
-        }
+        const returns = functionReturn(row["returns"], `${path}.returns`, format);
         const library =
           row["library"] === undefined ? undefined : stringField(row["library"], `${path}.library`);
         if (library !== undefined) {
@@ -555,7 +668,8 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
             params.some(
               (param) =>
                 typeof param !== "string" || ["string", "bytes", "mutable-bytes"].includes(param),
-            )
+            ) ||
+            typeof returns !== "string"
           ) {
             throw new FfiProfileError(
               `'${path}.library' exposes only scalar and pointer signatures`,
@@ -568,7 +682,7 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
           name,
           symbol,
           params: library === undefined ? params : params.map((p) => (p === "bool" ? "u8" : p)),
-          returns: (library !== undefined && returns === "bool" ? "u8" : returns) as FfiReturnClass,
+          returns: library !== undefined && returns === "bool" ? "u8" : returns,
           ...(library === undefined ? {} : { library }),
         };
       },
@@ -667,6 +781,7 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
         };
       }),
     }));
+    checkBorrows(resolvedFunctions);
 
     const callbacksRaw = root["callbacks"];
     if (callbacksRaw !== undefined) {

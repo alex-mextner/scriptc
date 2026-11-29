@@ -2,9 +2,12 @@ import * as ts from "../ts7/adapter.js";
 import { type Lowerer, PoisonError } from "./lowerer.js";
 import {
   type IrExpr,
+  type IrType,
   type SrcLoc,
+  BYTES_U8,
   ffiClassType,
   ffiSourceParamTypes,
+  isFfiBorrowedReturn,
   isFfiCallbackParam,
   isFfiContextParam,
   isFfiReleaseParam,
@@ -19,6 +22,7 @@ import {
   funcOf,
   type IrLocal,
 } from "../../ir/ir.js";
+import { InternalCompilerError } from "../../errors.js";
 import { locOf } from "../program.js";
 import {
   ffiBindingDiag,
@@ -126,7 +130,7 @@ function ffiCallbackInputDiagnostic(
  * (`(): true` cannot describe a bool callback that is free to return false). */
 function ffiReturnDomainDiagnostic(
   lowerer: Lowerer,
-  nativeClass: IrFfiImport["returns"],
+  nativeClass: IrFfiReturnClass,
   returnType: ts.Type,
 ): string | null {
   const domain = ffiScalarDomain(nativeClass);
@@ -246,20 +250,44 @@ function ffiDeclarationDiagnostic(
     );
   }
   const declaredReturn = lowerer.mapTypeOf(returnType);
-  const expectedReturn = ffiClassType(binding.returns);
+  const returns = binding.returns;
+  if (isFfiBorrowedReturn(returns)) {
+    if (declaredReturn === null || !isBorrowedViewType(lowerer, declaredReturn)) {
+      return signatureDiag(
+        binding.name,
+        `the return maps to '${declaredReturn === null ? lowerer.checker.typeToString(returnType) : lowerer.fmt(declaredReturn)}', ` +
+          "which does not fit manifest class 'borrowed-bytes'; declare it as 'Uint8Array | null'",
+        loc,
+      );
+    }
+    return null;
+  }
+  const expectedReturn = ffiClassType(returns);
   if (declaredReturn === null || !typeEquals(declaredReturn, expectedReturn)) {
     return signatureDiag(
       binding.name,
       `the return maps to '${declaredReturn === null ? lowerer.checker.typeToString(returnType) : lowerer.fmt(declaredReturn)}', ` +
-        `which does not fit manifest class '${binding.returns}'`,
+        `which does not fit manifest class '${returns}'`,
       loc,
     );
   }
-  const returnDomainDiagnostic = ffiReturnDomainDiagnostic(lowerer, binding.returns, returnType);
+  const returnDomainDiagnostic = ffiReturnDomainDiagnostic(lowerer, returns, returnType);
   if (returnDomainDiagnostic !== null) {
     return signatureDiag(binding.name, returnDomainDiagnostic, loc);
   }
   return null;
+}
+
+/** A borrowed-bytes return is `Uint8Array | null`: a view of the native
+ * bytes, or null where the native function returned NULL. */
+function isBorrowedViewType(lowerer: Lowerer, type: IrType): boolean {
+  if (type.kind !== "union") return false;
+  const arms = lowerer.unions.get(type.unionId)?.arms ?? [];
+  return (
+    arms.length === 2 &&
+    arms.some((arm) => typeEquals(arm, BYTES_U8)) &&
+    arms.some((arm) => arm.kind === "nullT")
+  );
 }
 
 export interface FfiValidationResult {
@@ -483,7 +511,13 @@ export function lowerFfiCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr 
       `this call passes ${expr.arguments.nodes.length} argument(s), but the native binding requires exactly ${expectedParams.length}`,
     );
   }
-  const expectedReturn = ffiClassType(binding.returns);
+  // A borrowed-bytes call has the declaration's `Uint8Array | null` union,
+  // which ffiDeclarationDiagnostic checked.
+  const expectedReturn = isFfiBorrowedReturn(binding.returns)
+    ? lowerer.mapTypeOf(lowerer.checker.getTypeAtLocation(expr))
+    : ffiClassType(binding.returns);
+  if (expectedReturn === null)
+    throw new InternalCompilerError(`FFI binding '${binding.name}' lost its checked return type`);
   const sourceParams = ffiSourceParams(binding);
   const args = expr.arguments.nodes.map((arg, i) => {
     const sourceParam = sourceParams[i]!;
@@ -562,6 +596,10 @@ export function lowerFfiMemoryModule(lowerer: Lowerer, loc: SrcLoc): IrExpr {
   const entries = lowerer.ffiImports
     .filter((entry) => entry.library !== undefined)
     .map((entry) => {
+      const returns = entry.returns;
+      // ffi-manifest.ts refuses a borrowed-bytes return on a library entry.
+      if (isFfiBorrowedReturn(returns))
+        throw new InternalCompilerError(`node:ffi entry '${entry.name}' has a borrowed return`);
       const name = lowerer.closureName(loc, "", "%ffi.module");
       const sourceTypes = ffiSourceParamTypes(entry.params);
       const locals: IrLocal[] = sourceTypes.map((_, i) => ({
@@ -585,7 +623,7 @@ export function lowerFfiMemoryModule(lowerer: Lowerer, loc: SrcLoc): IrExpr {
               }
             : varRef(locals[i]!.id, DYN, loc),
       }));
-      const resultType = ffiClassType(entry.returns);
+      const resultType = ffiClassType(returns);
       const call: IrExpr = { kind: "ffiCall", import: entry.name, args, type: resultType, loc };
       lowerer.liftedFns.push({
         name,
@@ -623,7 +661,7 @@ export function lowerFfiMemoryModule(lowerer: Lowerer, loc: SrcLoc): IrExpr {
           type: DYN,
           loc,
         },
-        return: text(callback?.returns ?? entry.returns),
+        return: text(callback?.returns ?? returns),
         call: { kind: "dynFrom", value: closure, type: DYN, loc },
       });
     });

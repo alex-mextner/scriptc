@@ -177,13 +177,57 @@ Each parameter and result in the manifest has an ABI class that names its C type
   </tbody>
 </table>
 
-For ordinary outbound parameters, string and byte pointers are borrowed only for the duration of the call. Native code must not mutate <code>string</code> or <code>bytes</code> spans. Format 6's <code>mutable-bytes</code> permits in-place writes within the supplied length; mutations are visible through the original array and its aliases. Native code must not free or retain any borrowed pointer. Strings may contain embedded NUL bytes, so always use the supplied length; an empty span may have a null pointer. String and byte returns remain unsupported because they need an explicit ownership and allocator contract. Format 7 can return an opaque pointer as a bigint; scriptc does not infer its lifetime, allocation size, or deallocator.
+For ordinary outbound parameters, string and byte pointers are borrowed only for the duration of the call. Native code must not mutate <code>string</code> or <code>bytes</code> spans. Format 6's <code>mutable-bytes</code> permits in-place writes within the supplied length; mutations are visible through the original array and its aliases. Native code must not free or retain any borrowed pointer. Strings may contain embedded NUL bytes, so always use the supplied length; an empty span may have a null pointer. String returns and owned byte returns remain unsupported because they need an explicit ownership and allocator contract; format 8 can return a byte view that native code keeps owning (see [Borrowed byte views](#borrowed-byte-views)). Format 7 can return an opaque pointer as a bigint; scriptc does not infer its lifetime, allocation size, or deallocator.
 
 Set <code>ffi_format</code> to <code>6</code> to use the additional scalar widths or writable spans. The new scalar classes also work in call-scoped, retained, and foreign-thread callback parameters, and in same-thread callback returns. Foreign-thread delivery widens their values before queueing them without losing precision. Formats 1–5 retain their original class sets.
 
 Set <code>ffi_format</code> to <code>7</code> for <code>i64</code>, <code>u64</code>, and <code>pointer</code>. These classes use TypeScript <code>bigint</code> and the C types <code>int64_t</code>, <code>uint64_t</code>, and <code>void *</code>. Integer inputs use the low 64 bits; pointer inputs use the low pointer-width bits. Results preserve every bit without conversion through a JavaScript number. They work in direct calls and same-thread callbacks, including retained callbacks. Foreign-thread callback parameters using these classes remain refused.
 
 For operating-system helpers, wrap the system call in a fixed-signature C function too. For example, Linux's variadic `prctl` needs a wrapper that supplies its operation and trailing arguments. A wrapper returning C `int32_t` uses the manifest's `i32` return class and a TypeScript `number`; check its error result in TypeScript before using the value. Build the object or archive for the same target as the scriptc binary.
+
+### Borrowed byte views
+
+Format 8 lets a native function return a `Uint8Array` over memory that native code owns, such as locked pages that must never be copied into ordinary memory. The return is an object that names the parameter whose value identifies the memory (`owner`) and the function that releases it (`released_by`):
+
+```json:ffi.json
+{
+  "ffi_format": 8,
+  "functions": [
+    { "name": "lockedView", "symbol": "locked_view", "params": ["i32"],
+      "returns": { "borrowed-bytes": { "owner": 0, "released_by": "lockedFree" } } },
+    { "name": "lockedFree", "symbol": "locked_free", "params": ["i32"], "returns": "void" }
+  ]
+}
+```
+
+```c:locked.h
+uint8_t *locked_view(int32_t handle, size_t *len);
+void locked_free(int32_t handle);
+```
+
+```ts:main.ts
+declare function lockedView(handle: number): Uint8Array | null;
+declare function lockedFree(handle: number): void;
+```
+
+scriptc appends one `size_t *` parameter to the C signature, where the native function stores the byte length. A `NULL` return is `null`. The owner must be an integer or `pointer` parameter, and parameter 0 of the `released_by` function must have the same class.
+
+The view aliases the native bytes: reads and writes go straight to them, with no copy. It stays valid until `released_by` is called with the same owner value. That call first detaches every view scriptc made for the value, including subarrays and `DataView`s taken from it, so they read as length 0. Only then does the native function run.
+
+A borrowed view, a view taken from it, and a closure that captures it are valid only while their owner is. You can read and write through the view, pass it to a function that does not keep it, pass it to another native function's `bytes` or `mutable-bytes` parameter, and return it to the caller. The compiler refuses every way a view could outlive its owner:
+
+| Code | The view is |
+| --- | --- |
+| `SC5005` | stored in a field |
+| `SC5006` | stored in an array, `Map`, or `Set` |
+| `SC5007` | stored in a module-level binding |
+| `SC5008` | live across an `await` |
+| `SC5009` | live across a `yield` |
+| `SC5010` | captured by a closure that is stored or kept |
+| `SC5011` | used after a call of its `released_by` function in the same function |
+| `SC5012` | passed where it may be kept: a library function, a function value, an overridable method, a checked-dynamic value, a thrown exception, or an async function's or generator's result |
+
+To keep the bytes, copy them (`new Uint8Array(view)`) or the numbers you read from them. A release whose owner the compiler can't tell apart from a view's owner also ends that view. A program that calls a `released_by` function reloads typed-array lengths after every call, because any call can release a view.
 
 ## Callbacks and context pointers
 
@@ -394,7 +438,7 @@ On Darwin targets, a format 7 manifest may name system frameworks in `frameworks
 
 <dl>
   <dt><code>ffi_format</code></dt>
-  <dd>Required. Format <code>1</code> supports value parameters; format <code>2</code> adds callback and context entries; format <code>3</code> adds copied <code>cstring</code>, string, and byte callback parameters; format <code>4</code> adds retained registrations and release references; format <code>5</code> adds retained callbacks from other threads, delivered on the event loop; format <code>6</code> adds <code>f32</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, and outbound <code>mutable-bytes</code> spans; format <code>7</code> adds <code>i64</code>, <code>u64</code>, and <code>pointer</code>, plus the <code>library</code>, <code>callbacks</code>, and <code>frameworks</code> fields used by <a href="#static-bindings-for-nodeffi"><code>node:ffi</code> bindings</a>. Each format accepts everything earlier formats do.</dd>
+  <dd>Required. Format <code>1</code> supports value parameters; format <code>2</code> adds callback and context entries; format <code>3</code> adds copied <code>cstring</code>, string, and byte callback parameters; format <code>4</code> adds retained registrations and release references; format <code>5</code> adds retained callbacks from other threads, delivered on the event loop; format <code>6</code> adds <code>f32</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, and outbound <code>mutable-bytes</code> spans; format <code>7</code> adds <code>i64</code>, <code>u64</code>, and <code>pointer</code>, plus the <code>library</code>, <code>callbacks</code>, and <code>frameworks</code> fields used by <a href="#static-bindings-for-nodeffi"><code>node:ffi</code> bindings</a>; format <code>8</code> adds <a href="#borrowed-byte-views">borrowed byte views</a>. Each format accepts everything earlier formats do.</dd>
 
   <dt><code>functions</code></dt>
   <dd>Required array. Every entry has <code>name</code>, <code>symbol</code>, <code>params</code>, and <code>returns</code>, and in format 7 an optional <code>library</code>. Binding names and symbols must be unique. Callback ids must be unique within a function and every context must match exactly one callback or release. A release references a retained <code>&lt;binding&gt;:&lt;callback-id&gt;</code> in the same manifest and inherits its callback ABI.</dd>

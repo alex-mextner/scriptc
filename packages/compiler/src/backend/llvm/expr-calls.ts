@@ -6,12 +6,14 @@ import {
   DYN,
   funcHiddenParamCount,
   isDynTypedRefType,
+  isFfiBorrowedReturn,
   isFfiCallbackParam,
   isFfiContextParam,
   isFfiReleaseParam,
   isRefCounted,
   typeKey,
   type IrExpr,
+  type IrFfiImport,
   type IrFunction,
   classValueConstructor,
   type IrType,
@@ -52,6 +54,7 @@ import {
   type LlClassMeta,
 } from "./classes.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
+import { nullableReference } from "./lib-abi.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 import {
   CLOSURE_KIND,
@@ -601,6 +604,9 @@ export function emitCallExpr(
       }
       const nativeArgs: string[] = [];
       const nativeParamTypes: string[] = [];
+      // The native integer of each integer or pointer argument, by ABI
+      // index: a borrow's owner and a release's parameter 0 (format 8).
+      const integerArgs = new Map<number, string>();
       entry.params.forEach((param, i) => {
         if (isFfiCallbackParam(param)) {
           const adapter = host.ffiCallbackAdapter(entry.name, param.callback.id);
@@ -636,6 +642,7 @@ export function emitCallExpr(
             B.line(`${raw} = call ${ty} @scr_bigint_to_${param}(ptr ${arg.name})`);
             nativeParamTypes.push(ty);
             nativeArgs.push(`${ty} ${raw}`);
+            integerArgs.set(i, raw);
             break;
           }
           case "f64":
@@ -676,9 +683,11 @@ export function emitCallExpr(
               const nativeParam = ffiNativeParamLl(param, host.ffiExtendNarrowIntegers);
               nativeParamTypes.push(nativeParam);
               nativeArgs.push(`${nativeParam} ${narrow}`);
+              integerArgs.set(i, narrow);
             } else {
               nativeParamTypes.push("i32");
               nativeArgs.push(`i32 ${asU32}`);
+              integerArgs.set(i, asU32);
             }
             break;
           }
@@ -692,6 +701,7 @@ export function emitCallExpr(
             B.line(`${asI32} = fptosi double ${asDouble} to i32`);
             nativeParamTypes.push("i32");
             nativeArgs.push(`i32 ${asI32}`);
+            integerArgs.set(i, asI32);
             break;
           }
           case "string": {
@@ -726,10 +736,40 @@ export function emitCallExpr(
           }
         }
       });
-      const retTy = ffiNativeTypeLl(entry.returns);
-      const retAbi = ffiNativeReturnLl(entry.returns, host.ffiExtendNarrowIntegers);
-      host.declare(`declare ${retAbi} @${entry.symbol}(${nativeParamTypes.join(", ")})`);
-      const call = `call ${retAbi} @${entry.symbol}(${nativeArgs.join(", ")})`;
+      // A borrow's owner and its release's parameter 0 have one class
+      // (ffi-manifest.ts checkBorrows), so both widen to the same key.
+      const ownerKey = (index: number): string => {
+        const cls = entry.params[index];
+        const value = integerArgs.get(index);
+        if (typeof cls !== "string" || value === undefined)
+          throw new InternalCompilerError(
+            `llvm emitter bug: FFI '${entry.name}' parameter ${index} is not an integer owner`,
+          );
+        if (cls === "i64" || cls === "u64") return value;
+        const wide = B.tmp();
+        if (cls === "pointer") B.line(`${wide} = ptrtoint ptr ${value} to i64`);
+        else
+          B.line(
+            `${wide} = ${cls.startsWith("i") ? "sext" : "zext"} ${ffiNativeTypeLl(cls)} ${value} to i64`,
+          );
+        return wide;
+      };
+      const ffiImports = host.mod.ffiImports ?? [];
+      // A released_by binding detaches every view of its owner value before
+      // the native function frees or unlocks the memory behind them.
+      if (
+        ffiImports.some(
+          (other) =>
+            isFfiBorrowedReturn(other.returns) &&
+            other.returns.borrowedBytes.releasedBy === entry.name,
+        )
+      ) {
+        host.declare(`declare void @scr_ffi_borrow_detach(i32, i64)`);
+        B.line(
+          `call void @scr_ffi_borrow_detach(i32 ${borrowFamily(ffiImports, entry.name)}, i64 ${ownerKey(0)})`,
+        );
+      }
+      const returns = entry.returns;
       const restoreRawContexts = (): void => {
         for (let i = rawContexts.length - 1; i >= 0; i--) {
           const saved = rawContexts[i]!;
@@ -760,6 +800,37 @@ export function emitCallExpr(
         }
       };
       const callbacksMayThrow = callbackArgs.size > 0 || host.ffiHasRetainedCallback;
+      if (isFfiBorrowedReturn(returns)) {
+        // `uint8_t *symbol(params..., size_t *len)`: the view aliases the
+        // native bytes (scr_bytes_from_external) and is registered under its
+        // release's family and owner value; NULL is null.
+        const { owner, releasedBy } = returns.borrowedBytes;
+        const key = ownerKey(owner);
+        const lenSlot = B.tmp();
+        B.entryAllocas.push(`${lenSlot} = alloca ${host.sizeType}`);
+        B.line(`store ${host.sizeType} 0, ptr ${lenSlot}`);
+        host.declare(`declare ptr @${entry.symbol}(${[...nativeParamTypes, "ptr"].join(", ")})`);
+        const data = B.tmp();
+        B.line(
+          `${data} = call ptr @${entry.symbol}(${[...nativeArgs, `ptr ${lenSlot}`].join(", ")})`,
+        );
+        restoreRawContexts();
+        finishRetainedReleases();
+        const len = B.tmp();
+        B.line(`${len} = load ${host.sizeType}, ptr ${lenSlot}`);
+        host.declare(`declare ptr @scr_ffi_borrow_view(ptr, ${host.sizeType}, i32, i64)`);
+        const view = B.tmp();
+        B.line(
+          `${view} = call ptr @scr_ffi_borrow_view(ptr ${data}, ${host.sizeType} ${len}, i32 ${borrowFamily(ffiImports, releasedBy)}, i64 ${key})`,
+        );
+        const result = nullableReference(host, e.type, view, "bytes", "nullT");
+        if (callbacksMayThrow) host.emitPendingCheck();
+        return result;
+      }
+      const retTy = ffiNativeTypeLl(returns);
+      const retAbi = ffiNativeReturnLl(returns, host.ffiExtendNarrowIntegers);
+      host.declare(`declare ${retAbi} @${entry.symbol}(${nativeParamTypes.join(", ")})`);
+      const call = `call ${retAbi} @${entry.symbol}(${nativeArgs.join(", ")})`;
       if (entry.returns === "void") {
         B.line(call);
         restoreRawContexts();
@@ -1612,6 +1683,15 @@ export function emitCallExpr(
       throw new InternalCompilerError("unreachable");
     }
   }
+}
+
+/** The runtime id of a borrow's release (scr_ffi_borrow_view and
+ * scr_ffi_borrow_detach): the release binding's index in the manifest. */
+function borrowFamily(ffiImports: readonly IrFfiImport[], releasedBy: string): number {
+  const index = ffiImports.findIndex((entry) => entry.name === releasedBy);
+  if (index < 0)
+    throw new InternalCompilerError(`llvm emitter bug: unknown FFI release '${releasedBy}'`);
+  return index;
 }
 
 /** The vtable entry symbols of a closed virtual call's implementations

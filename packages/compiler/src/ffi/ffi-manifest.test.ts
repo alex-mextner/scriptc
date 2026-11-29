@@ -197,3 +197,78 @@ test("mutable byte spans require format 6 and cannot be returns or callback argu
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("format 8 borrowed-bytes returns name an integer owner and a release of the same class", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-borrowed-"));
+  const file = join(dir, "ffi.json");
+  const view = (borrow: unknown, params: unknown[] = ["i32"]) => ({
+    name: "lockedView",
+    symbol: "locked_view",
+    params,
+    returns: { "borrowed-bytes": borrow },
+  });
+  const free = { name: "lockedFree", symbol: "locked_free", params: ["i32"], returns: "void" };
+  const load = (format: number, functions: unknown[]) => {
+    writeFileSync(file, JSON.stringify({ ffi_format: format, functions }));
+    return loadFfiProfile(file);
+  };
+  try {
+    const accepted = load(8, [view({ owner: 0, released_by: "lockedFree" }), free]);
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok)
+      expect(accepted.profile.functions[0]?.returns).toEqual({
+        borrowedBytes: { owner: 0, releasedBy: "lockedFree" },
+      });
+
+    const refused: [number, unknown[], string][] = [
+      [
+        7,
+        [view({ owner: 0, released_by: "lockedFree" }), free],
+        "'functions[0].returns' must be a string",
+      ],
+      [8, [view({ owner: 1, released_by: "lockedFree" }), free], "'lockedView' has 1 parameter(s)"],
+      [8, [view({ owner: -1, released_by: "lockedFree" }), free], "must be a parameter index"],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedFree" }, ["f64"]), { ...free, params: ["f64"] }],
+        "which must be one of",
+      ],
+      [8, [view({ owner: 0, released_by: "lockedFree" }, ["bytes"]), free], "which must be one of"],
+      [8, [view({ owner: 0, released_by: "missing" }), free], "not a function of this manifest"],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedView" }), free],
+        "names the borrowing function itself",
+      ],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedFree" }), { ...free, params: ["u32"] }],
+        "parameter 0 must have the owner's class 'i32'",
+      ],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedFree" }), { ...free, params: [] }],
+        "parameter 0 must have the owner's class 'i32'",
+      ],
+      [8, [view({ owner: 0, released_by: "lockedFree", extra: 1 }), free], "unknown field"],
+      [8, [view({ owner: 0 }), free], "released_by' must be a string"],
+      [
+        8,
+        [{ ...view({ owner: 0, released_by: "lockedFree" }), library: "native" }, free],
+        "exposes only scalar and pointer signatures",
+      ],
+      [
+        8,
+        [{ ...free, returns: "borrowed-bytes" }],
+        "or a borrowed-bytes object, got 'borrowed-bytes'",
+      ],
+    ];
+    for (const [format, functions, message] of refused) {
+      const result = load(format, functions);
+      expect(result.ok, message).toBe(false);
+      if (!result.ok) expect(result.diagnostics[0]?.message).toContain(message);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

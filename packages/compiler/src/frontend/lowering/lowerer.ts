@@ -690,6 +690,7 @@ import {
 } from "./function-returns.js";
 import { lowerCall, lowerPromiseMethodCall, lowerFilterNarrowCall } from "./lower-calls.js";
 import { lowerFfiCall, validateFfiImports, type FfiValidationResult } from "./native-ffi.js";
+import { refuseBorrowedViewEscapes } from "./borrowed-views.js";
 import {
   isTopLevelFnSymbol,
   lowerNestedFunctionDecl,
@@ -15546,6 +15547,13 @@ export class Lowerer {
     // another union's arm, where the program can tell the copy from the
     // object is refused while a module can still fail.
     this.timedPass("refuseObservedCopies", () => refuseObservedCopies(this, functions));
+    // A view an FFI borrowed-bytes binding returned is second-class: every
+    // escape of one is refused here, once every
+    // closure is lifted. A program that releases one has view headers a
+    // call can change.
+    const borrowsReleased = this.timedPass("refuseBorrowedViewEscapes", () =>
+      refuseBorrowedViewEscapes(this, functions),
+    );
     this.timedPass("finalizeRecordLinks", () => finalizeRecordLinks(this, functions));
     this.timedPass("finalizeGeneratorArrays", () => finalizeGeneratorArrays(this, functions));
     // The statics lookup installs before value boxing, so the function
@@ -15726,7 +15734,8 @@ export class Lowerer {
               ? { freezableArrays: [...this.freezableArrays].sort() }
               : {}),
             ...(this.untypedIntegrity ? { untypedIntegrity: true as const } : {}),
-            ...(buffersMutable ? { bytesHeadersMutable: true as const } : {}),
+            ...(buffersMutable || borrowsReleased ? { bytesHeadersMutable: true as const } : {}),
+            ...(buffersMutable ? { bytesViewsRegistry: true as const } : {}),
             ...(sloppyDynWrites.length > 0 ? { sloppyDynWrites } : {}),
             ...(isNodeEsmFile(this.entry, this.program) ? {} : { commonJsEntry: true }),
             ...(this.ffiImports.length > 0 ? { ffiImports: [...this.ffiImports] } : {}),

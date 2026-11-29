@@ -35,6 +35,7 @@ import {
   F64,
   ffiClassType,
   ffiSourceParamTypes,
+  isFfiBorrowedReturn,
   funcHiddenParamCount,
   isDirentShape,
   isDynTypedRefType,
@@ -2846,9 +2847,21 @@ function validateFunction(
             expectType(arg, expectedParam, `FFI call ${e.import} arg ${i}`);
           }
         });
-        const expected = ffiClassType(entry.returns);
+        const returns = entry.returns;
+        if (isFfiBorrowedReturn(returns)) {
+          // The declaration's `Uint8Array | null` (frontend native-ffi.ts).
+          const arms = e.type.kind === "union" ? (unions.get(e.type.unionId)?.arms ?? []) : [];
+          if (
+            arms.length !== 2 ||
+            !arms.some((arm) => typeEquals(arm, BYTES_U8)) ||
+            !arms.some((arm) => arm.kind === "nullT")
+          )
+            err(`FFI call ${e.import} type is not Uint8Array | null for borrowed-bytes`, e.loc);
+          break;
+        }
+        const expected = ffiClassType(returns);
         if (!typeEquals(e.type, expected)) {
-          err(`FFI call ${e.import} type ${e.type.kind} != return class ${entry.returns}`, e.loc);
+          err(`FFI call ${e.import} type ${e.type.kind} != return class ${returns}`, e.loc);
         }
         break;
       }

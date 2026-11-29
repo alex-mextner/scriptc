@@ -1276,13 +1276,21 @@ export interface IrModule {
    * collector header (backend/weak-keys.ts). Sorted; absent when the
    * program has no such call. */
   weakKeys?: string[];
-  /** A JavaScript source may resize, grow or detach an ArrayBuffer
-   * (frontend/lowering/buffers.ts `mutableBuffers`): a view's ScrBytes header
-   * is no longer fixed at construction, so bytes header loads keep their
-   * alias tag but lose `!invariant.load`, and typed-array loop versioning
-   * (bytes-loop-versions.ts) is off for this program. Absent in every other
-   * program, whose IR and LLVM are unchanged. */
+  /** A view's ScrBytes header (length, data pointer) may change under a
+   * call after its construction: a JavaScript source may resize, grow or
+   * detach an ArrayBuffer (frontend/lowering/buffers.ts `mutableBuffers`),
+   * or the program calls the `released_by` binding of an FFI borrowed-bytes
+   * return, which detaches that owner's views (ffi-manifest.ts format 8).
+   * Bytes header loads keep their alias tag but lose `!invariant.load`, and
+   * typed-array loop versioning (bytes-loop-versions.ts) is off for this
+   * program. Absent in every other program, whose IR and LLVM are
+   * unchanged. */
   bytesHeadersMutable?: true;
+  /** The JavaScript views registry (scr_js_buffers.c) is armed: the
+   * `mutableBuffers` fact. View operations then report Node's TypeError on
+   * a detached or out-of-bounds view (`byteLength`, `byteOffset`, every
+   * runtime view operation may throw). Implies bytesHeadersMutable. */
+  bytesViewsRegistry?: true;
   /** typeKeys of the array types whose values the program may freeze
    * (frontend frozen-records.ts): their writes test the array's frozen bit
    * (SCR_ARR_FROZEN) and throw Node's TypeError when it is set. */
@@ -1577,12 +1585,26 @@ export function ffiSourceParamTypes(params: readonly IrFfiParam[]): IrType[] {
   });
 }
 
+/** Format 8's borrowed-bytes return: a Uint8Array (or null) aliasing native
+ * memory named by argument `owner`, valid until a call of `releasedBy` with
+ * the same value. */
+export interface IrFfiBorrowedBytes {
+  borrowedBytes: { owner: number; releasedBy: string };
+}
+
+export function isFfiBorrowedReturn(
+  returns: IrFfiReturnClass | IrFfiBorrowedBytes,
+): returns is IrFfiBorrowedBytes {
+  return typeof returns === "object";
+}
+
 /** One outbound native FFI declaration. Format 1 contains only value
  * classes. Format 2 additionally carries exact-position callback/context
  * entries. Format 3 adds callback copy-in cstrings and spans. Format 4 adds
- * retained callbacks and resolved release entries. Outer string/bytes
- * values still expand to pointer+length pairs; callbacks, releases, and
- * contexts are each one native pointer slot. */
+ * retained callbacks and resolved release entries. Format 8 adds the
+ * borrowed-bytes return. Outer string/bytes values still expand to
+ * pointer+length pairs; callbacks, releases, and contexts are each one
+ * native pointer slot. */
 export interface IrFfiImport {
   /** The signature-only ambient TypeScript binding name. */
   name: string;
@@ -1593,7 +1615,7 @@ export interface IrFfiImport {
   callbackOperation?: "register" | "release";
   callbackTarget?: string;
   params: IrFfiParam[];
-  returns: IrFfiReturnClass;
+  returns: IrFfiReturnClass | IrFfiBorrowedBytes;
 }
 
 /** One export-map entry, resolved: the external ccc symbol, the IR

@@ -87,6 +87,11 @@ typedef struct ScrBytes {
    * value that held this view (see scr_dyn_trace_v). In padding, so the
    * offsets compiled code uses hold. */
   bool properties_traced;
+  /* The view aliases memory an FFI borrowed-bytes binding lent, or is a
+   * view of such a view: it is in the per-thread borrow registry until it
+   * is detached or freed (scr_ffi_borrow_view). In padding, so the offsets
+   * compiled code uses hold. */
+  bool borrowed;
 #if SIZE_MAX > UINT32_MAX
   uint16_t held_hi; /* bits 32-47 of the counted storage, in padding */
 #endif
@@ -194,6 +199,15 @@ ScrDyn *scr_worker_new(double root, ScrStr *filename, ScrDyn *options);
 bool scr_shared_array_buffer_is(const ScrDyn *);
 bool scr_buffer_storage_is(const ScrDyn *);
 ScrBytes *scr_bytes_from_external(void *data, size_t length);
+/* FFI format 8 (ffi-manifest.ts): a Uint8Array over native memory `data`
+ * of `len` bytes, lent under `owner` until the call of the binding with
+ * runtime id `family` (its release) with the same owner value. NULL data
+ * is null. Views derived from it (subarray, DataView) join the borrow. +1. */
+ScrBytes *scr_ffi_borrow_view(uint8_t *data, size_t len, uint32_t family, uint64_t owner);
+/* Detach every live view of `owner` under `family` before its release
+ * runs: each reads as length 0 and no longer points into the native
+ * memory. A family and owner without live views is a no-op. */
+void scr_ffi_borrow_detach(uint32_t family, uint64_t owner);
 ScrDyn *scr_ffi_memory_module(ScrDyn *catalog);
 ScrDyn *scr_ffi_argument(ScrDyn *value, ScrStr *type);
 

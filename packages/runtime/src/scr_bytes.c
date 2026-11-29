@@ -383,6 +383,7 @@ scr_bytes_own(uint8_t *data, size_t len, ScrBytesElem elem, size_t held) {
   b->shared = NULL;
   b->properties = NULL;
   b->properties_traced = false;
+  b->borrowed = false;
   scr_bytes_set_held(b, held);
   scr_array_buffers_local += held;
 #ifdef SCR_RC_AUDIT
@@ -426,6 +427,87 @@ ScrBytes *scr_bytes_from_external(void *data, size_t length) {
   b->len = length;
   scr_bytes_set_held(b, 0);
   return b;
+}
+
+/* ── borrowed views (FFI format 8) ─────────────────────────────────────
+ * Each live view over memory an FFI binding lent, and each view derived
+ * from one, with the release family and owner value it was lent under.
+ * Views are created, released and detached on the thread that borrowed
+ * them, so the registry is per thread. */
+typedef struct ScrBorrow {
+  ScrBytes *view;
+  uint64_t owner;
+  uint32_t family;
+} ScrBorrow;
+static SCR_TL ScrBorrow *scr_borrows;
+static SCR_TL size_t scr_borrows_len;
+static SCR_TL size_t scr_borrows_cap;
+/* A detached view's data: never NULL, because a zero offset applied to a
+ * NULL pointer is undefined behavior, and never the lent memory. */
+static uint8_t scr_borrow_detached_byte;
+
+static void scr_borrow_add(ScrBytes *view, uint32_t family, uint64_t owner) {
+  if (scr_borrows_len == scr_borrows_cap) {
+    size_t cap = scr_borrows_cap ? scr_borrows_cap * 2 : 8;
+    ScrBorrow *grown = realloc(scr_borrows, cap * sizeof *grown);
+    if (!grown) scr_bytes_oom();
+    scr_borrows = grown;
+    scr_borrows_cap = cap;
+  }
+  scr_borrows[scr_borrows_len++] = (ScrBorrow){.view = view, .owner = owner, .family = family};
+  view->borrowed = true;
+}
+
+/* The registry's storage goes when its last view does, so a program that
+ * ends with no borrow holds none. */
+static void scr_borrow_drop_empty(void) {
+  if (scr_borrows_len != 0) return;
+  free(scr_borrows);
+  scr_borrows = NULL;
+  scr_borrows_cap = 0;
+}
+
+/* A freed view leaves the registry; a view detached before it was freed
+ * already left it. */
+static void scr_borrow_forget(const ScrBytes *view) {
+  for (size_t i = 0; i < scr_borrows_len; i++) {
+    if (scr_borrows[i].view != view) continue;
+    scr_borrows[i] = scr_borrows[--scr_borrows_len];
+    scr_borrow_drop_empty();
+    return;
+  }
+}
+
+/* A view over a borrowed owner joins the owner's borrow. An owner already
+ * detached is length 0, so the view over it is empty and needs no entry. */
+static void scr_borrow_derive(ScrBytes *view, const ScrBytes *owner) {
+  for (size_t i = 0; i < scr_borrows_len; i++) {
+    if (scr_borrows[i].view != owner) continue;
+    scr_borrow_add(view, scr_borrows[i].family, scr_borrows[i].owner);
+    return;
+  }
+}
+
+ScrBytes *scr_ffi_borrow_view(uint8_t *data, size_t len, uint32_t family, uint64_t owner) {
+  if (!data) return NULL;
+  ScrBytes *view = scr_bytes_from_external(data, len);
+  scr_borrow_add(view, family, owner);
+  return view;
+}
+
+void scr_ffi_borrow_detach(uint32_t family, uint64_t owner) {
+  size_t i = 0;
+  while (i < scr_borrows_len) {
+    ScrBorrow *entry = &scr_borrows[i];
+    if (entry->family != family || entry->owner != owner) {
+      i++;
+      continue;
+    }
+    entry->view->len = 0;
+    entry->view->data = &scr_borrow_detached_byte;
+    *entry = scr_borrows[--scr_borrows_len];
+  }
+  scr_borrow_drop_empty();
 }
 
 ScrBytes *scr_bytes_new(ScrBytesElem elem, double n) {
@@ -501,6 +583,7 @@ void scr_bytes_copy_brand(ScrBytes *dst, const ScrBytes *src) {
 void scr_bytes_release(ScrBytes *b) {
   if (!b || b->rc == SIZE_MAX) return; /* NULL: an uninitialized `let` local */
   if (--b->rc == 0) {
+    if (b->borrowed) scr_borrow_forget(b);
     scr_weak_dispose_inline(b);
     if (b->properties) scr_dyn_release(b->properties);
     if (b->backing) {
@@ -1230,6 +1313,8 @@ ScrBytes *scr_bytes_subarray(ScrBytes *b, double start, double end) {
   v->shared = owner->shared;
   v->properties = NULL;
   v->properties_traced = false;
+  v->borrowed = false;
+  if (owner->borrowed) scr_borrow_derive(v, owner);
   scr_bytes_set_held(v, 0);
 #ifdef SCR_RC_AUDIT
   scr_live_bytes++;
@@ -1647,6 +1732,8 @@ ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double 
   v->shared = owner->shared;
   v->properties = NULL;
   v->properties_traced = false;
+  v->borrowed = false;
+  if (owner->borrowed) scr_borrow_derive(v, owner);
   scr_bytes_set_held(v, 0);
 #ifdef SCR_RC_AUDIT
   scr_live_bytes++;
@@ -3979,6 +4066,7 @@ static ScrBytes *scr_pool_take(size_t len) {
   v->shared = NULL;
   v->properties = NULL;
   v->properties_traced = false;
+  v->borrowed = false;
   scr_bytes_set_held(v, 0);
 #ifdef SCR_RC_AUDIT
   scr_live_bytes++;

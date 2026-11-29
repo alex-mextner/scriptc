@@ -351,3 +351,46 @@ void scr_bytes_test_copy_bytes_from(void) {
   assert(scr_bytes_live_count() == before);
 }
 
+/* FFI format 8: a release detaches every live view of its family and owner
+ * value, including subarrays and DataViews made from them, before the
+ * native memory goes. A detached view reads as length 0 and no longer
+ * points into the lent memory; views of other owners and families keep
+ * reading it; a second release of the same owner changes nothing. */
+void scr_bytes_test_borrowed_views(void) {
+  long before = scr_bytes_live_count();
+  uint8_t locked[16], other[4];
+  for (size_t i = 0; i < sizeof locked; i++) locked[i] = (uint8_t)(i + 1);
+  memset(other, 7, sizeof other);
+  assert(scr_ffi_borrow_view(NULL, 4, 3, 41) == NULL);
+  ScrBytes *view = scr_ffi_borrow_view(locked, sizeof locked, 3, 41);
+  ScrBytes *sub = scr_bytes_subarray(view, 4, 8);
+  ScrBytes *dv = scr_dataview_new(view, 2, true, 6);
+  ScrBytes *kept = scr_ffi_borrow_view(other, sizeof other, 3, 42);
+  ScrBytes *family = scr_ffi_borrow_view(other, sizeof other, 4, 41);
+  assert(view->borrowed && sub->borrowed && dv->borrowed);
+  assert(view->len == 16 && sub->len == 4 && sub->data[0] == 5 && dv->len == 6);
+  sub->data[0] = 99;
+  assert(locked[4] == 99);
+
+  scr_ffi_borrow_detach(3, 41);
+  assert(view->len == 0 && sub->len == 0 && dv->len == 0);
+  assert(view->data != locked && sub->data != locked + 4 && dv->data != locked + 2);
+  assert(scr_bytes_byte_len(view) == 0 && scr_bytes_byte_len(sub) == 0);
+  /* A view taken from a detached one is empty. */
+  ScrBytes *late = scr_bytes_subarray(view, 0, 8);
+  assert(late->len == 0);
+  assert(kept->len == 4 && kept->data[0] == 7 && family->len == 4);
+  scr_ffi_borrow_detach(3, 41);
+  assert(view->len == 0 && kept->len == 4);
+
+  scr_bytes_release(late);
+  scr_bytes_release(dv);
+  scr_bytes_release(sub);
+  scr_bytes_release(view);
+  scr_bytes_release(kept);
+  /* A view freed before its release leaves the registry: the release then
+   * touches nothing. */
+  scr_bytes_release(family);
+  scr_ffi_borrow_detach(4, 41);
+  assert(scr_bytes_live_count() == before);
+}

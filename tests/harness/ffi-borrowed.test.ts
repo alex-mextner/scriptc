@@ -1,0 +1,246 @@
+/* FFI format 8 borrowed-bytes views (ffi-manifest.ts). A borrowed view
+ * aliases native memory until its owner's release: the program reads and
+ * writes through it, its subarrays and the closures that capture it, passes
+ * it down and returns it, and the native result matches Node's, where the
+ * oracle's release detaches the buffer (ArrayBuffer.prototype.transfer) as
+ * the runtime detaches every view of the released owner. Each way a view
+ * can outlive its owner is refused at compile time by its own code. */
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, test } from "vitest";
+import { compile } from "@scriptc/compiler";
+
+const root = join(import.meta.dirname, "../..");
+const fixture = join(root, "tests/ffi");
+const sanitize = process.env["SCRIPTC_SAN"] === "1";
+const cacheRoot = join(
+  root,
+  "node_modules/.cache/scriptc-tests/ffi-borrowed",
+  sanitize ? "san" : "plain",
+);
+
+const functions = [
+  { name: "bvOpen", symbol: "bv_open", params: ["u8"], returns: "i32" },
+  {
+    name: "bvView",
+    symbol: "bv_view",
+    params: ["i32"],
+    returns: { "borrowed-bytes": { owner: 0, released_by: "bvFree" } },
+  },
+  { name: "bvFree", symbol: "bv_free", params: ["i32"], returns: "void" },
+  { name: "bvSum", symbol: "bv_sum", params: ["bytes"], returns: "f64" },
+  { name: "bvFill", symbol: "bv_fill", params: ["mutable-bytes", "u8"], returns: "void" },
+];
+
+const declarations = [
+  "declare function bvOpen(fill: number): number;",
+  "declare function bvView(handle: number): Uint8Array | null;",
+  "declare function bvFree(handle: number): void;",
+  "declare function bvSum(bytes: Uint8Array): number;",
+  "declare function bvFill(bytes: Uint8Array, value: number): void;",
+].join("\n");
+
+function profile(dir: string, libraries: string[]): string {
+  const path = join(dir, "ffi.json");
+  writeFileSync(path, JSON.stringify({ ffi_format: 8, libraries, functions }));
+  return path;
+}
+
+describe("FFI borrowed-bytes views", () => {
+  test("read, write, subarray, pass down, return and capture a view; a release detaches it", async () => {
+    const outDir = join(cacheRoot, "run");
+    mkdirSync(outDir, { recursive: true });
+    const object = join(outDir, "borrowed.o");
+    execFileSync("clang", [
+      "-std=c11",
+      "-O2",
+      ...(sanitize ? ["-fsanitize=address"] : []),
+      "-c",
+      join(fixture, "borrowed.native.c"),
+      "-o",
+      object,
+    ]);
+    const entry = join(fixture, "borrowed.ts");
+    const result = await compile(entry, {
+      sanitize,
+      outDir,
+      outPath: join(outDir, "program"),
+      ffiProfilePath: profile(outDir, [object]),
+    });
+    if (!result.ok)
+      throw new Error(
+        result.diagnostics
+          .map((diagnostic) => `${diagnostic.code}: ${diagnostic.message}`)
+          .join("\n"),
+      );
+    const oracle = spawnSync(
+      process.execPath,
+      ["--import", join(fixture, "borrowed.oracle.mjs"), entry],
+      { encoding: "utf8" },
+    );
+    expect(oracle.status).toBe(0);
+    const native = spawnSync(result.binaryPath, [], { encoding: "utf8", timeout: 10_000 });
+    expect(native.error).toBeUndefined();
+    expect(native.stderr).toBe(oracle.stderr);
+    expect(native.stdout).toBe(oracle.stdout);
+    expect(native.status).toBe(oracle.status);
+  });
+
+  const refusals: [string, string, string][] = [
+    [
+      "stored in a field",
+      "SC5005",
+      [
+        "class Box { data: Uint8Array | null = null; }",
+        "const box = new Box();",
+        "function keep(handle: number): void { box.data = bvView(handle); }",
+        "keep(bvOpen(1));",
+      ].join("\n"),
+    ],
+    [
+      "stored in a collection",
+      "SC5006",
+      [
+        "const views: Uint8Array[] = [];",
+        "function keep(handle: number): void {",
+        "  const view = bvView(handle);",
+        "  if (view !== null) views.push(view);",
+        "}",
+        "keep(bvOpen(1));",
+      ].join("\n"),
+    ],
+    [
+      "stored in a module binding",
+      "SC5007",
+      [
+        "let saved: Uint8Array | null = null;",
+        "function keep(handle: number): void { saved = bvView(handle); }",
+        "keep(bvOpen(1));",
+        "console.log(saved === null);",
+      ].join("\n"),
+    ],
+    [
+      "live across an await",
+      "SC5008",
+      [
+        "async function read(handle: number): Promise<number> {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return 0;",
+        "  await Promise.resolve();",
+        "  return view[0]!;",
+        "}",
+        "read(bvOpen(1)).then((value) => console.log(value));",
+      ].join("\n"),
+    ],
+    [
+      "live across a yield",
+      "SC5009",
+      [
+        "function* bytes(handle: number): Generator<number> {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return;",
+        "  for (let i = 0; i < view.length; i++) yield view[i]!;",
+        "}",
+        "for (const byte of bytes(bvOpen(1))) console.log(byte);",
+      ].join("\n"),
+    ],
+    [
+      "captured by a stored closure",
+      "SC5010",
+      [
+        "let reader: (() => number) | null = null;",
+        "function keep(handle: number): void {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return;",
+        "  reader = () => view[0]!;",
+        "}",
+        "keep(bvOpen(1));",
+      ].join("\n"),
+    ],
+    [
+      "used after its owner's release",
+      "SC5011",
+      [
+        "function read(handle: number): number {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return 0;",
+        "  bvFree(handle);",
+        "  return view[0]!;",
+        "}",
+        "console.log(read(bvOpen(1)));",
+      ].join("\n"),
+    ],
+    [
+      "passed to a function value that may keep it",
+      "SC5012",
+      [
+        "function each(handle: number, visit: (bytes: Uint8Array) => void): void {",
+        "  const view = bvView(handle);",
+        "  if (view !== null) visit(view);",
+        "}",
+        "each(bvOpen(1), (bytes) => console.log(bytes.length));",
+      ].join("\n"),
+    ],
+    [
+      "subarray stored in a collection through a helper that keeps its parameter",
+      "SC5006",
+      [
+        "const kept: Uint8Array[] = [];",
+        "function keep(bytes: Uint8Array): void { kept.push(bytes); }",
+        "function run(handle: number): void {",
+        "  const view = bvView(handle);",
+        "  if (view !== null) keep(view.subarray(2));",
+        "}",
+        "run(bvOpen(1));",
+      ].join("\n"),
+    ],
+    [
+      "returned from an async function",
+      "SC5012",
+      [
+        "async function open(handle: number): Promise<Uint8Array | null> {",
+        "  return bvView(handle);",
+        "}",
+        "open(bvOpen(1)).then((view) => console.log(view === null));",
+      ].join("\n"),
+    ],
+  ];
+
+  test.each(refusals)("a view %s is refused with %s", async (name, code, body) => {
+    const outDir = join(cacheRoot, "refused", name.replaceAll(" ", "-"));
+    mkdirSync(outDir, { recursive: true });
+    const entry = join(outDir, "main.ts");
+    writeFileSync(entry, `${declarations}\n${body}\n`);
+    const result = await compile(entry, {
+      outDir,
+      outPath: join(outDir, "program"),
+      ffiProfilePath: profile(outDir, []),
+    });
+    expect(result.ok, name).toBe(false);
+    if (result.ok) return;
+    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([code]);
+    expect(result.diagnostics[0]!.message).toContain(
+      "the view borrowed from 'bvView(…)' at main.ts:",
+    );
+  });
+
+  test("a borrowed-bytes binding declared without null is refused with SC5003", async () => {
+    const outDir = join(cacheRoot, "declaration");
+    mkdirSync(outDir, { recursive: true });
+    const entry = join(outDir, "main.ts");
+    writeFileSync(
+      entry,
+      `${declarations.replace("Uint8Array | null", "Uint8Array")}\nconsole.log(bvView(0).length);\n`,
+    );
+    const result = await compile(entry, {
+      outDir,
+      outPath: join(outDir, "program"),
+      ffiProfilePath: profile(outDir, []),
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.diagnostics[0]?.code).toBe("SC5003");
+    expect(result.diagnostics[0]?.message).toContain("declare it as 'Uint8Array | null'");
+  });
+});

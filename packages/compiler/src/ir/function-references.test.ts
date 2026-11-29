@@ -207,6 +207,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "ffiImports[].params[].callback.id": "other",
   "ffiImports[].params[].callback.release": "other",
   "ffiImports[].params[].callback.params[].context": "other",
+  "ffiImports[].returns.borrowedBytes.releasedBy": "other",
   "lib.profileName": "other",
   "lib.prefix": "other",
   "lib.initSymbol": "other",

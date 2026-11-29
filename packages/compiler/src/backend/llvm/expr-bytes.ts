@@ -869,11 +869,11 @@ export function emitBytesIntrinsic(
     if (!m) throw new InternalCompilerError(`llvm emitter bug: bad bytesIntrinsic sig ${sig}`);
     host.declare(`declare ${m[1]} @${sym}(${m[2]})`);
     const retTy = m[1] === "zeroext i1" ? "i1" : m[1]!;
-    // A mutable-buffers program (IrModule.bytesHeadersMutable) routes every
-    // view operation through the registry's detached/out-of-bounds guard,
+    // A program with the JavaScript views registry (IrModule.bytesViewsRegistry)
+    // routes every view operation through its detached/out-of-bounds guard,
     // which reports Node's TypeError, so even an otherwise infallible
     // entry may leave an exception pending.
-    const fallible = mayThrow || host.mod.bytesHeadersMutable === true;
+    const fallible = mayThrow || host.mod.bytesViewsRegistry === true;
     if (retTy === "void") {
       B.line(`call void @${sym}(${argText})`);
       if (fallible) host.emitPendingCheck();
@@ -993,12 +993,12 @@ export function emitBytesIntrinsic(
       if (e.receiver.type.kind !== "bytes") {
         throw new InternalCompilerError("llvm emitter bug: bytesIntrinsic byteLength on non-bytes");
       }
-      // A mutable-buffers program (IrModule.bytesHeadersMutable) can detach
-      // or shrink the view's buffer behind this getter, and Node's DataView
-      // getter throws on a detached or out-of-bounds view while a typed
-      // array answers 0; the registry answers both. Every other program
-      // keeps the inline header load.
-      if (host.mod.bytesHeadersMutable === true)
+      // A program with the JavaScript views registry
+      // (IrModule.bytesViewsRegistry) can detach or shrink the view's buffer
+      // behind this getter, and Node's DataView getter throws on a detached
+      // or out-of-bounds view while a typed array answers 0; the registry
+      // answers both. Every other program keeps the inline header load.
+      if (host.mod.bytesViewsRegistry === true)
         return call("scr_js_bytes_byte_length", "double (ptr)", `ptr ${r.name}`, false, true);
       return host.emitBytesLength(e.receiver.type.elem, r.name, true, invariantLength);
     case "get":
@@ -1402,7 +1402,7 @@ export function emitBytesIntrinsic(
       return call("scr_array_buffer_from_bytes", "ptr (ptr)", `ptr ${r.name}`, true, false);
     case "byteOffset":
       // As byteLength: a DataView's getter throws on a detached buffer.
-      if (host.mod.bytesHeadersMutable === true)
+      if (host.mod.bytesViewsRegistry === true)
         return call("scr_js_bytes_byte_offset", "double (ptr)", `ptr ${r.name}`, false, true);
       return call("scr_bytes_byte_offset", "double (ptr)", `ptr ${r.name}`, false, false);
     case "dataViewNew":

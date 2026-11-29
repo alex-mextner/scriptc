@@ -573,6 +573,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: [],
   },
   {
+    name: "borrowed-views-released",
+    file: `${SRC}/frontend/lowering/borrowed-views.ts`,
+    symbol: "releaseCalled",
+    source: "ir",
+    scope: "program",
+    setBy: "one call of the released_by binding of an FFI borrowed-bytes return",
+    gates:
+      "bytes headers lose !invariant.load and typed-array loop versioning is off (IrModule.bytesHeadersMutable): any call can detach a borrowed view",
+    narrower:
+      "the views a released owner can reach, once the release is an effect the call summaries carry",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
     name: "generic-call-array-holes",
     file: `${SRC}/frontend/lowering/runtime-optional-elements.ts`,
     symbol: "scanGenericCall",
