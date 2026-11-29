@@ -83,7 +83,7 @@ import {
 } from "./shapes.js";
 import type { LlValue } from "./expr-context.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
-import { findUnboxedRecordUnionLocals } from "./record-union-abi.js";
+import { findUnboxedRecordUnionLocals, type RecordUnionLayout } from "./record-union-abi.js";
 import { f64Lit } from "./common.js";
 import { RESULT_ENTRY_PREFIX } from "./record-results.js";
 import { emitIntegerClone, emitIntegerDispatcher } from "./integer-clones.js";
@@ -454,7 +454,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           emitter.recordUnionProducers,
           emitter.currentRecordUnionLayout,
         )
-      : { locals: new Map(), written: new Set<string>() };
+      : { locals: new Map<string, RecordUnionLayout>(), written: new Set<string>() };
   emitter.unboxedRecordUnionLocals = unboxedRecordUnions.locals;
   emitter.unboxedRecordUnionWritten = unboxedRecordUnions.written;
   for (const id of emitter.unboxedRecordUnionLocals.keys()) {
