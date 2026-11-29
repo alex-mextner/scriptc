@@ -48,6 +48,11 @@ export interface ProofFunction {
   disjointPairs?: [number, number][];
   accesses?: ProofAccess[];
   nonZeroDivisors?: ProofNonZeroDivisor[];
+  /** Allocation sites (an object literal, a `new`) whose value the prover proved
+   * step-local: it is read and passed down, never
+   * returned past the step, stored in state, or live across a `yield` or an
+   * `await`. Each is the exact span of the allocating expression. */
+  stepLocal?: ProofSpan[];
 }
 
 export interface ProofModule {
@@ -385,6 +390,17 @@ function parseFunction(v: unknown, where: string): ProofFunction | string {
       divs.push({ span: dSpan });
     }
     out.nonZeroDivisors = divs;
+  }
+
+  if (v["stepLocal"] !== undefined) {
+    if (!Array.isArray(v["stepLocal"])) return `${where}.stepLocal: expected array`;
+    const sites: ProofSpan[] = [];
+    for (let i = 0; i < v["stepLocal"].length; i++) {
+      const span = parseSpan(v["stepLocal"][i], `${where}.stepLocal[${i}]`);
+      if (typeof span === "string") return span;
+      sites.push(span);
+    }
+    out.stepLocal = sites;
   }
 
   return out;
@@ -950,6 +966,27 @@ export class ProofCertIndex {
             }
           }
         }
+        return true;
+      },
+      stmt: () => true,
+    });
+    return out;
+  }
+
+  /** The allocations of `fn` attested step-local by `certFn.stepLocal`: an
+   * object literal or a `new` whose source span is exactly an attested one.
+   * Generators and async functions get none: their frames outlive a step. */
+  attestedStepLocal(fn: IrFunction, certFn: ProofFunction): Set<IrExpr> {
+    const out = new Set<IrExpr>();
+    const sites = certFn.stepLocal;
+    if (!sites || sites.length === 0 || fn.async || fn.generator) return out;
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (
+          (e.kind === "recordLit" || e.kind === "new") &&
+          sites.some((span) => this.matchesSpan(e.loc, span))
+        )
+          out.add(e);
         return true;
       },
       stmt: () => true,

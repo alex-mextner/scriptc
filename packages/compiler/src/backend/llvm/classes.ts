@@ -6,6 +6,7 @@ import {
   disposeFieldLines,
   plainRefType,
 } from "./arenas.js";
+import { lentNewLines } from "./lent-region.js";
 import { InternalCompilerError } from "../../errors.js";
 /** Class layouts, reference counting, hierarchy intervals, virtual tables and
  * constructor values. Opaque LLVM pointers allow virtual slots to store method
@@ -1892,6 +1893,22 @@ export function emitClassShapes(
             ),
           );
       }
+    }
+    if (host.lentClasses?.has(cls.name) === true) {
+      // The emitter admits only a counted, untraced, standalone layout
+      // (LlEmitter.lentClass): the immortal count in place of 1.
+      const counted = `  store ${host.sizeType} 1, ptr %o`;
+      if (meta.idInRc || meta.tree || meta.compact || traced || !init.includes(counted))
+        throw new InternalCompilerError(`llvm emitter bug: no step constructor for ${cls.name}`);
+      defs.push(
+        ...lentNewLines(
+          host,
+          mangleClassNew(cls.name),
+          sizeOf,
+          init.map((line) => (line === counted ? `  store ${host.sizeType} -1, ptr %o` : line)),
+          meta.hierarchy ? "%o.vt" : "%o",
+        ),
+      );
     }
 
     if (traced) {

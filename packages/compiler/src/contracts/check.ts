@@ -74,6 +74,7 @@ import {
 import { planInlineArrays } from "../ir/inline-arrays.js";
 import { checkInlineArraySources } from "../ir/inline-array-sources.js";
 import { ProofCertIndex, type LoadedProofCert } from "./proof-cert.js";
+import { stepLocalRefusals } from "./step-local.js";
 
 export interface ProofCheckOptions {
   proofCert?: LoadedProofCert;
@@ -393,6 +394,7 @@ class ContractChecker {
     this.checkInlineArrays();
     this.checkSingleOwner();
     this.checkCheckFree();
+    this.checkStepLocal();
     this.checkAcyclic();
     const elements = new Int32ElementContracts(this);
     elements.analyze();
@@ -890,6 +892,30 @@ class ContractChecker {
       }
     }
     if (names.size > 0) this.record("checkFree", [...names]);
+  }
+
+  /* ── step-local allocations ── */
+
+  /** Refuses each step-local attestation the IR contradicts (step-local.ts).
+   * A stale certificate is reported by checkCheckFree and attests nothing. */
+  private checkStepLocal(): void {
+    const index = this.proofIndex;
+    if (index === null || index.staleMismatches.length > 0) return;
+    for (const fn of this.mod.functions) {
+      const certFn = index.functionFor(fn);
+      if (certFn === null) continue;
+      for (const { site, reason } of stepLocalRefusals(
+        this.mod,
+        fn,
+        index.attestedStepLocal(fn, certFn),
+      ))
+        this.report(
+          "SC7005",
+          site.loc,
+          `the proof certificate attests '${this.text(site.loc)}' step-local, but ${reason}`,
+          "regenerate the proof certificate against the current source; a step-local value is read and passed down, never kept past its step",
+        );
+    }
   }
 }
 

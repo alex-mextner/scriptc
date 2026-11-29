@@ -1399,6 +1399,8 @@ export function emitCallExpr(
       B.line(`${o} = call ptr @${host.allocSym(mangleClassNew(e.className), e)}(${count})`);
       host.heapCensus?.countNew((line) => B.line(line), e.className);
       const out = host.own({ name: o, type: e.type });
+      // A full step region ends the step with a RangeError (lent-region.ts).
+      if (host.lentSite(e)) host.emitPendingCheck();
       emitConstruction(host, e, o, ctor);
       return out;
     }

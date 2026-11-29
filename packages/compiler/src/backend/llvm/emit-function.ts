@@ -364,6 +364,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     certFn !== null && emitter.proofCertIndex !== null
       ? emitter.proofCertIndex.attestedAccesses(numericFn, certFn)
       : null;
+  emitter.lentSites = emitter.lentSitesOf(numericFn);
   emitter.attestedNonZeroDivisors =
     certFn !== null && emitter.proofCertIndex !== null
       ? emitter.proofCertIndex.attestedNonZeroDivisors(numericFn, certFn)

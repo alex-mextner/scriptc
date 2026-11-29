@@ -1,0 +1,138 @@
+/* The host's lent step region (runtime
+ * scr_lent_region.h): where an allocation a verified certificate attests
+ * step-local is placed while the host has a step region bound on the thread.
+ *
+ * The host reserves the region's bytes (8-aligned, committed as touched, so
+ * the base never moves), binds it before a step runs and resets it when the
+ * step ends or yields; a reset is one store of the top. An attested site
+ * calls the step constructor `<new>.s`:
+ * - no region bound: the heap constructor, as without the certificate;
+ * - room: a pointer bump at the top, the object zeroed and given the
+ *   immortal count (its retains and releases change nothing, and nothing
+ *   frees it singly), the interval's peak and the region's high-water mark
+ *   raised;
+ * - no room: the step ends (§4.3 rule 6) with a RangeError pending, which
+ *   the site checks at once, so it reaches the host at the export boundary;
+ *   the object comes from the heap so the frame unwinds over a valid value.
+ * The bind, the reset and the thread's binding are defined here,
+ * weak_odr, by every object that has a step site, so a link holds one
+ * of each. */
+import type { ArenaHost } from "./arenas.js";
+
+/** The step constructor of a heap constructor `newSym`. */
+export function lentNewSym(newSym: string): string {
+  return `${newSym}.s`;
+}
+
+const REGION = "%ScrLentRegion";
+const EXHAUSTED = "step region exhausted";
+
+/** The region's layout, the thread's binding, and bind and reset. */
+function declareRegion(host: ArenaHost): void {
+  host.declare(`${REGION} = type { ptr, i64, i64, i64, i64 } ; base, top, end, peak, hwm`);
+  host.declare(`@scr_lent_region_cur = weak_odr thread_local global ptr null`);
+  host.declare(`declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull)`);
+  host.declare(
+    [
+      `define weak_odr i32 @scr_lent_region_bind(ptr %r) nounwind {`,
+      `entry:`,
+      `  %cur = call ptr @llvm.threadlocal.address.p0(ptr @scr_lent_region_cur)`,
+      `  %bound = load ptr, ptr %cur`,
+      `  %busy = icmp ne ptr %bound, null`,
+      `  br i1 %busy, label %refuse, label %bind`,
+      `refuse:`,
+      `  ret i32 1`,
+      `bind:`,
+      `  store ptr %r, ptr %cur`,
+      `  ret i32 0`,
+      `}`,
+    ].join("\n"),
+  );
+  host.declare(
+    [
+      `define weak_odr i64 @scr_lent_region_reset(ptr %r) nounwind {`,
+      `entry:`,
+      `  %topp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 1`,
+      `  store i64 0, ptr %topp`,
+      `  %peakp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 3`,
+      `  %peak = load i64, ptr %peakp`,
+      `  store i64 0, ptr %peakp`,
+      `  %cur = call ptr @llvm.threadlocal.address.p0(ptr @scr_lent_region_cur)`,
+      `  %bound = load ptr, ptr %cur`,
+      `  %mine = icmp eq ptr %bound, %r`,
+      `  br i1 %mine, label %unbind, label %done`,
+      `unbind:`,
+      `  store ptr null, ptr %cur`,
+      `  br label %done`,
+      `done:`,
+      `  ret i64 %peak`,
+      `}`,
+    ].join("\n"),
+  );
+}
+
+/**
+ * The step constructor `<new>.s` of an object of `size` bytes (a `size_t`
+ * constant expression). `init` stores the header the way the heap
+ * constructor does, with the immortal count, into `%o`; `result` is what
+ * the constructor returns.
+ */
+export function lentNewLines(
+  host: ArenaHost,
+  newSym: string,
+  size: string,
+  init: string[],
+  result: string,
+): string[] {
+  declareRegion(host);
+  const S = host.sizeType;
+  host.declare(`declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)`);
+  host.declare(`declare i64 @llvm.umax.i64(i64, i64)`);
+  host.declare(`declare void @scr_throw_error_msg(i32, ptr, ${S})`);
+  return [
+    `define internal ptr @${lentNewSym(newSym)}() alwaysinline { ; in the bound step region`,
+    `entry:`,
+    `  %cur = call ptr @llvm.threadlocal.address.p0(ptr @scr_lent_region_cur)`,
+    `  %r = load ptr, ptr %cur`,
+    `  %on = icmp ne ptr %r, null`,
+    `  br i1 %on, label %region, label %heap`,
+    `region:`,
+    `  %topp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 1`,
+    `  %top = load i64, ptr %topp`,
+    `  %endp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 2`,
+    `  %end = load i64, ptr %endp`,
+    `  %off0 = add i64 %top, 7`,
+    `  %off = and i64 %off0, -8`,
+    ...(S === "i64"
+      ? [`  %n0 = add i64 ${size}, 7`]
+      : [`  %nw = zext i32 ${size} to i64`, `  %n0 = add i64 %nw, 7`]),
+    `  %n = and i64 %n0, -8`,
+    `  %next = add i64 %off, %n`,
+    `  %fits = icmp ule i64 %next, %end`,
+    `  br i1 %fits, label %carve, label %full`,
+    `carve:`,
+    `  store i64 %next, ptr %topp`,
+    `  %peakp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 3`,
+    `  %peak = load i64, ptr %peakp`,
+    `  %peak1 = call i64 @llvm.umax.i64(i64 %peak, i64 %next)`,
+    `  store i64 %peak1, ptr %peakp`,
+    `  %hwmp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 4`,
+    `  %hwm = load i64, ptr %hwmp`,
+    `  %hwm1 = call i64 @llvm.umax.i64(i64 %hwm, i64 %next)`,
+    `  store i64 %hwm1, ptr %hwmp`,
+    `  %base = load ptr, ptr %r`,
+    `  %o = getelementptr inbounds i8, ptr %base, i64 %off`,
+    // Bytes an earlier step wrote are below the mark: clear them.
+    `  call void @llvm.memset.p0.i64(ptr align 8 %o, i8 0, i64 %n, i1 false)`,
+    ...init,
+    `  ret ptr ${result}`,
+    `full:`,
+    `  call void @scr_throw_error_msg(i32 2, ptr ${host.cstr(EXHAUSTED)}, ${S} ${EXHAUSTED.length})`,
+    `  br label %heap`,
+    `heap:`,
+    `  %h = call ptr @${newSym}()`,
+    `  ret ptr %h`,
+    `}`,
+    ``,
+  ];
+}

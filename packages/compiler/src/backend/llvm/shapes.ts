@@ -66,6 +66,7 @@ import {
   type InlineUnionFields,
 } from "./inline-unions.js";
 import { JS_BITS, JS_TAGS } from "./jsval-encoding.js";
+import { lentNewLines } from "./lent-region.js";
 import {
   ARENA_RC,
   arenaDisposeLines,
@@ -161,6 +162,11 @@ export interface ShapeHost {
   /** Record shapes and classes with an arena-aware constructor
    * (arenas.ts). */
   arenaShapes?: ReadonlySet<string>;
+  /** Record shapes and classes with a step constructor: an allocation of
+   * them a certificate attests step-local takes the host's lent step
+   * region (lent-region.ts). */
+  lentShapes?: ReadonlySet<string>;
+  lentClasses?: ReadonlySet<string>;
   /** Record view targets and their sources (record-views.ts). */
   recordViews?: RecordViews;
   arenaClasses?: ReadonlySet<string>;
@@ -2762,6 +2768,17 @@ export function emitRecordShapes(
             ),
           ),
         );
+    }
+
+    if (host.lentShapes?.has(shape.id) === true && !shape.indexValue) {
+      // The immortal count: the step region frees nothing singly.
+      const init = [`  store ${host.sizeType} -1, ptr %o`];
+      if (shapeNumber !== 0)
+        init.push(
+          `  %shp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${SHAPE_WORD_INDEX}`,
+          `  store i32 ${shapeNumber}, ptr %shp ; shape number`,
+        );
+      defs.push(...lentNewLines(host, mangleRecordNew(shape.id), sizeOf, init, "%o"));
     }
 
     if (host.recordCloneShapes.has(shape.id)) {

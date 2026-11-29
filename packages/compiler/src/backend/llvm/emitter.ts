@@ -437,6 +437,7 @@ import {
   planArenas,
   type ArenaPlan,
 } from "./arenas.js";
+import { lentNewSym } from "./lent-region.js";
 import { children, type Node } from "./region-ir.js";
 import {
   LlDyn,
@@ -3492,6 +3493,7 @@ export class LlEmitter {
         this.shapeHost.arenasClosed = this.arenas.allClosed;
       }
     }
+    this.planLentRegion();
     // Arena shapes are known only now; the plan's target set is shared by
     // every host that copied the shape host, so dropping them here reaches
     // all of them.
@@ -10498,9 +10500,97 @@ export class LlEmitter {
     }
   }
 
+  /** The step-local sites (lent-region.ts) of the function being emitted:
+   * the allocations its certificate attests whose layout has a step
+   * constructor. Set when a function's emission starts. */
+  lentSites: ReadonlySet<IrExpr> = new Set();
+
+  /** Whether site `e` of the function being emitted takes the lent step
+   * region; its constructor may throw, so the site checks at once. */
+  lentSite(e: IrExpr): boolean {
+    return this.lentSites.has(e);
+  }
+
+  /** The step-local sites of `fn` (a function as emitted) that the module's
+   * step constructors cover. */
+  lentSitesOf(fn: IrFunction): ReadonlySet<IrExpr> {
+    const index = this.proofCertIndex;
+    const shapes = this.shapeHost.lentShapes;
+    const classes = this.shapeHost.lentClasses;
+    if (index === null || (shapes === undefined && classes === undefined)) return new Set();
+    const certFn = index.functionFor(fn);
+    if (certFn === null) return new Set();
+    const out = new Set<IrExpr>();
+    for (const e of index.attestedStepLocal(fn, certFn))
+      if (
+        e.type.kind === "record"
+          ? shapes?.has(e.type.shapeId) === true
+          : e.kind === "new" && classes?.has(e.className) === true
+      )
+        out.add(e);
+    return out;
+  }
+
+  /** A layout the step region can hold: counted (a header whose immortal
+   * count makes retains and releases no-ops), untraced, of fixed size, and
+   * built by a plain constructor. Every other attested site keeps the heap. */
+  private lentRecord(shapeId: string): boolean {
+    const shape = this.recordsById.get(shapeId);
+    return (
+      shape !== undefined &&
+      shape.indexValue === undefined &&
+      shape.freezable !== true &&
+      this.publishedTypes?.recordGuarded(shapeId) !== true &&
+      traceAdapter(this.shapeHost, { kind: "record", shapeId }) === null
+    );
+  }
+
+  private lentClass(className: string): boolean {
+    const meta = this.classMeta.get(className);
+    return (
+      meta !== undefined &&
+      !meta.tree &&
+      !meta.compact &&
+      !meta.idInRc &&
+      !meta.threadSlot &&
+      meta.def.arrayElem === undefined &&
+      meta.root.def.runtime !== true &&
+      !this.programLifetime.has(className) &&
+      this.inlineTailOf(className) === undefined &&
+      this.publishedTypes?.classGuarded(className) !== true &&
+      traceAdapter(this.shapeHost, { kind: "object", className }) === null
+    );
+  }
+
+  /** The record shapes and classes that get a step constructor: those of the
+   * module's attested step-local allocations that the region can hold. */
+  private planLentRegion(): void {
+    const index = this.proofCertIndex;
+    if (index === null || this.mod.lifetimeRegions === true) return;
+    const shapes = new Set<string>();
+    const classes = new Set<string>();
+    for (const fn of this.mod.functions) {
+      const certFn = index.functionFor(fn);
+      if (certFn === null) continue;
+      for (const e of index.attestedStepLocal(fn, certFn)) {
+        if (e.type.kind === "record") {
+          if (this.lentRecord(e.type.shapeId)) shapes.add(e.type.shapeId);
+        } else if (e.kind === "new" && this.lentClass(e.className)) classes.add(e.className);
+      }
+    }
+    if (shapes.size === 0 && classes.size === 0) return;
+    this.shapeHost.lentShapes = shapes;
+    this.shapeHost.lentClasses = classes;
+    // A record view has no object to place.
+    const viewTargets = this.recordViewTargets;
+    if (viewTargets !== null) for (const id of shapes) viewTargets.delete(id);
+  }
+
   /** The arena-aware constructor of `newSym` for an allocation of a
-   * record shape or class in the function being emitted, or `newSym`. */
+   * record shape or class in the function being emitted, the step
+   * constructor for a step-local site, or `newSym`. */
   allocSym(newSym: string, e: IrExpr): string {
+    if (this.lentSites.has(e)) return lentNewSym(newSym);
     const arenas = this.arenas;
     if (arenas === null) return newSym;
     const planned =

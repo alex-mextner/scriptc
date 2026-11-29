@@ -243,6 +243,13 @@ export function computeMayThrow(
       certFn !== null && options.proofCert !== undefined
         ? options.proofCert.attestedNonZeroDivisors(fn, certFn)
         : null;
+    // An allocation the certificate attests step-local takes the host's lent
+    // step region, and one that finds it full throws a RangeError
+    // (llvm/lent-region.ts).
+    const stepLocal =
+      certFn !== null && options.proofCert !== undefined
+        ? options.proofCert.attestedStepLocal(fn, certFn)
+        : null;
     let strictBounds: ReadonlySet<IrExpr | IrStmt> | undefined;
     let fnRanges: IntegerRanges | null = null;
     const getFnRanges = (): IntegerRanges => {
@@ -461,10 +468,7 @@ export function computeMayThrow(
         case "libCall":
           // The may-throw seed hook: throwing library calls (fs.*,
           // json.parse) count exactly like a `throw` statement.
-          if (
-            rec.fn === "bigint.parse" &&
-            rec.args[0]?.kind === "strLit"
-          ) {
+          if (rec.fn === "bigint.parse" && rec.args[0]?.kind === "strLit") {
             try {
               BigInt(rec.args[0].value);
               break;
@@ -619,6 +623,10 @@ export function computeMayThrow(
         }
         case "new":
           f.callees.push(`%${rec.className}.constructor`);
+          if (stepLocal?.has(rec) === true) f.throws = true;
+          break;
+        case "recordLit":
+          if (stepLocal?.has(rec) === true) f.throws = true;
           break;
         case "newValue": {
           // Construction through a class VALUE reaches the static class's
