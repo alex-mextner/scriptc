@@ -96,6 +96,38 @@ export function isBitwiseOp(op: string): op is BitwiseOp {
   return op === "&" || op === "|" || op === "^" || op === "<<" || op === ">>" || op === ">>>";
 }
 
+/** k when `value` is exactly 2^k with k in [0, 52], else null.
+ * Math.log2 rounds: 2^52 + 1 gives 52, so the power is compared back. */
+export function exactPowerOfTwo(value: number): number | null {
+  if (!(value >= 1)) return null;
+  const k = Math.round(Math.log2(value));
+  return k >= 0 && k <= 52 && 2 ** k === value ? k : null;
+}
+
+/** `Math.floor(a / 2^k)` with a literal 2^k, k in [0, 52]: the dividend and
+ * k. A negative divisor is no such quotient, since `0 / -8` is -0. */
+export function floorPowerOfTwoQuotient(e: IrExpr): { dividend: IrExpr; shift: number } | null {
+  if (e.kind !== "libCall" || e.fn !== "math.floor" || e.args.length !== 1) return null;
+  const quotient = e.args[0]!;
+  if (quotient.kind !== "bin" || quotient.op !== "/" || quotient.right.kind !== "numLit")
+    return null;
+  const shift = exactPowerOfTwo(quotient.right.value);
+  return shift === null ? null : { dividend: quotient.left, shift };
+}
+
+/** The values of `Math.floor(a / 2^k)` for a dividend in `dividend`. A safe
+ * integer divided by 2^k is exact, so the floor is the floor quotient: an
+ * integer, which floor division keeps monotonic, and never -0 (a dividend in
+ * (-2^k, 0) gives -1, and a range holds no -0). */
+export function floorQuotientRange(
+  dividend: IntegerRange | null,
+  shift: number,
+): IntegerRange | null {
+  if (!dividend) return null;
+  const divisor = 2 ** shift;
+  return { min: Math.floor(dividend.min / divisor), max: Math.floor(dividend.max / divisor) };
+}
+
 /** What an operand of a bitwise operator is known to be: a range of exact
  * integers, or, for a numeric literal that is not one (2^53 + 2, 0.5, NaN,
  * Infinity), its value. Unknown operands are null. */
@@ -528,6 +560,8 @@ export function analyzeIntegerRangeFacts(
               : null;
           }
           case "libCall": {
+            const quotient = floorPowerOfTwoQuotient(e);
+            if (quotient) return floorQuotientRange(value(quotient.dividend), quotient.shift);
             if (e.fn === "math.imul") return SIGNED;
             if (e.fn === "math.clz32") return { min: 0, max: 32 };
             if ((e.fn === "math.min" || e.fn === "math.max") && e.args.length > 0) {
@@ -934,7 +968,10 @@ export function analyzeIntegerRangeFacts(
       }
       case "libCall": {
         const args = e.args.map((a) => expr(a, facts));
-        if (e.fn === "math.imul") range = SIGNED;
+        const quotient = floorPowerOfTwoQuotient(e);
+        if (quotient)
+          range = floorQuotientRange(ranges.get(quotient.dividend) ?? null, quotient.shift);
+        else if (e.fn === "math.imul") range = SIGNED;
         else if (e.fn === "math.clz32") range = { min: 0, max: 32 };
         else if (
           (e.fn === "math.min" || e.fn === "math.max") &&

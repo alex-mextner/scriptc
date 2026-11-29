@@ -493,6 +493,73 @@ test("a bitwise conversion of a constant-divisor quotient divides in integers", 
   expect(body("shift_count_zero")).toMatch(/ = sdiv i64 10, 3$/m);
 });
 
+test("a floor quotient of an exact integer by a power of two is an arithmetic shift", () => {
+  const ref = (): IrExpr => ({ kind: "varRef", localId: "x", type: F64, loc });
+  const num = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
+  const bin = (op: "/" | "|" | ">>>" | "+", left: IrExpr, right: IrExpr): IrExpr => ({
+    kind: "bin",
+    op,
+    left,
+    right,
+    type: F64,
+    loc,
+  });
+  const floor = (dividend: IrExpr, divisor: number): IrExpr => ({
+    kind: "libCall",
+    fn: "math.floor",
+    args: [bin("/", dividend, num(divisor))],
+    type: F64,
+    loc,
+  });
+  const unsigned = bin(">>>", ref(), num(0));
+  const signed = bin("|", ref(), num(0));
+  const returning = (name: string, value: IrExpr) => ({
+    name,
+    params: [{ name: "x", localId: "x", type: F64 }],
+    returnType: F64,
+    locals: [{ id: "x", name: "x", type: F64, mutable: false }],
+    loc,
+    body: [{ kind: "return" as const, loc, value }],
+  });
+  const shifts: [string, IrExpr, number][] = [
+    ["unsigned_by_8", floor(unsigned, 8), 3],
+    // [2^32, 2^33): a 32-bit shift would drop the high bits.
+    ["past_uint32", floor(bin("+", unsigned, num(2 ** 32)), 8), 3],
+    ["signed_by_64", floor(signed, 64), 6],
+    ["by_one", floor(signed, 1), 0],
+    ["by_2_52", floor(unsigned, 2 ** 52), 52],
+  ];
+  const floats: [string, IrExpr][] = [
+    ["unknown_dividend", floor(ref(), 8)],
+    ["fractional_dividend", floor(num(2.5), 2)],
+    ["negative_zero_dividend", floor(num(-0), 8)],
+    // 0 / -8 is -0, which no shift gives.
+    ["negative_divisor", floor(signed, -8)],
+    ["odd_divisor", floor(signed, 3)],
+    ["fractional_divisor", floor(signed, 0.5)],
+    ["divisor_2_53", floor(unsigned, 2 ** 53)],
+  ];
+  const mod = fixture();
+  mod.functions = [
+    { name: "__main", params: [], returnType: VOID, locals: [], body: [], loc },
+    ...shifts.map(([name, value]) => returning(name, value)),
+    ...floats.map(([name, value]) => returning(name, value)),
+  ];
+  const llvm = emitLlvmModule(mod);
+  const body = (name: string): string =>
+    new RegExp(`^define internal [^\\n]*@sc_[bf]+_${name}(?:\\.i32)?\\([^]*?^}`, "m").exec(
+      llvm,
+    )![0];
+  for (const [name, , shift] of shifts) {
+    expect(body(name), name).toMatch(new RegExp(` = ashr i64 .*, ${shift}$`, "m"));
+    expect(body(name), name).not.toMatch(/ = fdiv double |@llvm\.floor\.f64/);
+  }
+  for (const [name] of floats) {
+    expect(body(name), name).toMatch(/ = call double @llvm\.floor\.f64/);
+    expect(body(name), name).not.toMatch(/ = ashr i64 /);
+  }
+});
+
 test("a quotient conversion evaluates a side-effecting dividend once", () => {
   const num = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
   const arr = (): IrExpr => ({

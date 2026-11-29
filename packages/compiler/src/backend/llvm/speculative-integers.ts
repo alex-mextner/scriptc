@@ -4,7 +4,7 @@ import { InternalCompilerError } from "../../errors.js";
 import { f64Lit } from "./common.js";
 import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { exactInteger, widenInteger } from "./integer-values.js";
-import { type IntegerRange, withinInt32 } from "../../ir/integer-ranges.js";
+import { exactPowerOfTwo, type IntegerRange, withinInt32 } from "../../ir/integer-ranges.js";
 
 /** Speculative integer loops.
  *
@@ -177,14 +177,6 @@ function substitute(e: IrExpr, args: ReadonlyMap<string, IrExpr>): IrExpr {
     default:
       return e;
   }
-}
-
-/** k when `value` is exactly 2^k with k in [0, 52], else null.
- * Math.log2 rounds: 2^52 + 1 gives 52, so the power is compared back. */
-function exactPowerOfTwo(value: number): number | null {
-  if (!(value >= 1)) return null;
-  const k = Math.round(Math.log2(value));
-  return k >= 0 && k <= 52 && 2 ** k === value ? k : null;
 }
 
 /** The same speculated operand written twice: a local, a literal, or a

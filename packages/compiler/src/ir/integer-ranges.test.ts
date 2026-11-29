@@ -53,6 +53,48 @@ test("tracks exact additions and bitwise conversions through assignments", () =>
   expect(ranges.get(unsigned)).toEqual({ min: 0, max: 4294967295 });
 });
 
+test("a floor quotient of an exact integer by 2^k is the floor of its bounds", () => {
+  const floor = (dividend: IrExpr, divisor: number): IrExpr => ({
+    loc,
+    kind: "libCall",
+    fn: "math.floor",
+    args: [bin("/", dividend, num(divisor))],
+    type: F64,
+  });
+  const unsigned = bin(">>>", ref(), num(0));
+  const signed = bin("|", ref(), num(0));
+  const proven = {
+    unsigned: floor(unsigned, 8),
+    // [2^32, 2^33): the quotient keeps the high bits a 32-bit shift drops.
+    pastUint32: floor(bin("+", unsigned, num(2 ** 32)), 8),
+    signed: floor(signed, 8),
+    byOne: floor(signed, 1),
+  };
+  const open = {
+    unknownDividend: floor(ref(), 8),
+    fractionalDividend: floor(num(2.5), 2),
+    negativeZeroDividend: floor(num(-0), 8),
+    negativeDivisor: floor(signed, -8),
+    oddDivisor: floor(signed, 3),
+    fractionalDivisor: floor(signed, 0.5),
+    exponentPast52: floor(unsigned, 2 ** 53),
+  };
+  const ranges = analyzeIntegerRanges(
+    fn(
+      [...Object.values(proven), ...Object.values(open)].map((expr): IrStmt => ({
+        loc,
+        kind: "exprStmt",
+        expr,
+      })),
+    ),
+  );
+  expect(ranges.get(proven.unsigned)).toEqual({ min: 0, max: 536870911 });
+  expect(ranges.get(proven.pastUint32)).toEqual({ min: 536870912, max: 1073741823 });
+  expect(ranges.get(proven.signed)).toEqual({ min: -268435456, max: 268435455 });
+  expect(ranges.get(proven.byOne)).toEqual(INT32);
+  for (const [name, e] of Object.entries(open)) expect(ranges.get(e) ?? null, name).toBeNull();
+});
+
 test("element reads of Int32[] arrays that found a value are int32s", () => {
   const arrType = { kind: "array", elem: F64 } as const;
   const read = (localId: string): IrExpr => ({
