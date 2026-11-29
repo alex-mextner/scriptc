@@ -9,6 +9,8 @@
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import { decodeModuleBinary, isIrEncoding } from "./codec.js";
 
+import { InternalCompilerError } from "../errors.js";
+
 // Version 17 adds the dynamic tier's jsval type and js.* builtins (two-tier
 // design stage S3) and serializes each function's execution tier.
 export const IR_VERSION = 17 as const;
@@ -41,6 +43,14 @@ function encodeNumber(_key: string, value: unknown): unknown {
     return { $nonfinite: "-0" };
   }
   return value;
+}
+
+/** Plain compiler IR roots always produce a text value. */
+function encodeIrRoot(value: object, space?: number): string {
+  const encoded = JSON.stringify(value, encodeNumber, space);
+  if (encoded === undefined)
+    throw new InternalCompilerError("IR root produced no serialized value");
+  return encoded;
 }
 
 /** One function in the compact encoding (deserializeFunction reads it). */
@@ -87,7 +97,7 @@ export function serializeModuleParts(
   // function array through one view refreshes every function capsule for
   // each element, making large compiler artifacts quadratic. The sentinel
   // replacer is key-independent, so encode each function as its own root.
-  const header = JSON.stringify({ ...mod, functions: [] }, encodeNumber);
+  const header = encodeIrRoot({ ...mod, functions: [] });
   const slot = '"functions":[]';
   const offset = header.indexOf(slot);
   const parts: string[] = [header.slice(0, offset) + '"functions":['];
@@ -104,7 +114,7 @@ export function serializeModuleParts(
  * readable default. Both return one string, so modules whose encoding
  * exceeds the host's string limit must use `serializeModuleParts`. */
 export function serializeModule(mod: IrModule, compact = false): string {
-  if (!compact) return JSON.stringify(mod, encodeNumber, 2);
+  if (!compact) return encodeIrRoot(mod, 2);
   return serializeModuleParts(mod).join("");
 }
 
@@ -163,11 +173,11 @@ export function deserializeModule(json: string): IrModule {
 /** A node as it reads back from the compact encoding: a fresh object, as
  * is every node inside it. */
 export function reparseExpr(node: IrExpr): IrExpr {
-  return parsePiece(JSON.stringify(node, encodeNumber)) as IrExpr;
+  return parsePiece(encodeIrRoot(node)) as IrExpr;
 }
 
 export function reparseStmt(node: IrStmt): IrStmt {
-  return parsePiece(JSON.stringify(node, encodeNumber)) as IrStmt;
+  return parsePiece(encodeIrRoot(node)) as IrStmt;
 }
 
 const QUOTE = 0x22;

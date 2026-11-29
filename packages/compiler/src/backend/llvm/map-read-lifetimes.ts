@@ -289,9 +289,12 @@ export function findMapReadBorrows(
  * name equal expressions. A match only selects the lookup form; both forms
  * are correct for any operands. */
 function operandKey(expr: IrExpr): string {
-  return JSON.stringify(expr, (name, value: unknown) =>
+  const key = JSON.stringify(expr, (name, value: unknown) =>
     name === "loc" ? undefined : Object.is(value, -0) ? "-0" : value,
   );
+
+  if (key === undefined) throw new InternalCompilerError("map lookup operand produced no key");
+  return key;
 }
 
 /** The receiver|key pair of a typed number-key collection call. */
