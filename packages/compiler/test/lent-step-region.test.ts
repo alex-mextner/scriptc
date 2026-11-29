@@ -318,3 +318,61 @@ int main(void) {
     expect(stdout).toBe("1 0 0\n");
   });
 });
+test("a step that runs out of region inside a callee's handlers runs nothing more in its callers", async () => {
+  await inDir("scriptc-lent-transitive-", async (dir) => {
+    const source = `interface Cell {
+  x: number;
+}
+let committed = 0;
+let cleaned = 0;
+function inner(n: number): number {
+  try {
+    const cells: Cell[] = [{ x: n }];
+    return cells[0]!.x;
+  } catch {
+    return -42;
+  } finally {
+    cleaned++;
+  }
+}
+export function step(n: number): number {
+  const out = inner(n);
+  committed++;
+  return out + 1;
+}
+export function effects(): number {
+  return committed * 1000 + cleaned;
+}
+`;
+    const host = String.raw`#include <stdint.h>
+#include <stdio.h>
+#include "scr_lent_region.h"
+extern double step(double n);
+extern double effects(void);
+extern _Bool scr_exc_pending(void);
+extern void scr_exc_clear(void);
+static uint8_t span[64];
+int main(void) {
+  ScrLentRegion r = { span, 0, 8, 0, 0, 0 };
+  if (scr_lent_region_bind(&r) != 0) return 10;
+  double got = step(5);
+  int pending = scr_exc_pending();
+  int exhausted = r.exhausted > r.end;
+  scr_exc_clear();
+  uint64_t peak = 0;
+  if (scr_lent_region_reset(&r, &peak) != 0) return 11;
+  printf("%d %d %.0f %.0f\n", pending, exhausted, got == -41 ? -41.0 : 0.0, effects());
+  return 0;
+}
+`;
+    const stdout = await hostRun(
+      dir,
+      source,
+      [{ name: "inner", decl: "function inner", stepLocal: ["{ x: n }"] }],
+      host,
+    );
+    // Pending with its reason at the boundary; neither the callee's handlers
+    // nor the caller's statements after the call ran.
+    expect(stdout).toBe("1 1 0 0\n");
+  });
+});

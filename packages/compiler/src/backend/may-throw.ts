@@ -205,8 +205,17 @@ export function computeMayThrow(
       list.push(`%${cls.name}.${m}`);
     }
   }
-  // Termination requests unwind through every handler of a worker program.
-  const handlersCatchAll = mod.workers !== true;
+  // Termination requests unwind through every handler of a worker program,
+  // and so does a step region that runs out, in a module with step-local
+  // allocations (llvm/lent-region.ts).
+  const proofCert = options.proofCert;
+  const stepRegion =
+    proofCert !== undefined &&
+    mod.functions.some((fn) => {
+      const certFn = proofCert.functionFor(fn);
+      return certFn !== null && proofCert.attestedStepLocal(fn, certFn).size > 0;
+    });
+  const handlersCatchAll = mod.workers !== true && !stepRegion;
   const checkFreeSet = new Set(mod.contracts?.checkFree ?? []);
   const int32ParamsSet = new Set(mod.contracts?.int32Params ?? []);
   const int32LocalsSet = new Set(mod.contracts?.int32Locals ?? []);
