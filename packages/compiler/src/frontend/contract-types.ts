@@ -80,6 +80,16 @@ export interface AcyclicNote {
   unit?: string | null;
 }
 
+/** A UInt64 member of an object type (`{ value: UInt64 }`): the record
+ * shape the type lowered to (or null when the program has none) and the
+ * field. */
+export interface RecordFieldNote {
+  note: ContractNote;
+  unit: string | null;
+  field: string;
+  optional: boolean;
+}
+
 /** Maps a TypeScript type to the IR unit the program lowered it to, or
  * null when the program has no such unit. */
 export type ContractUnitResolver = (type: ts.Type) => string | null;
@@ -95,6 +105,8 @@ export interface ContractAnnotations {
   bindings: Map<string, ContractNote>;
   /** Instance fields by `${class key}\0${field name}`. */
   fields: Map<string, ContractNote>;
+  /** UInt64 members of object types. */
+  recordFields: RecordFieldNote[];
   /** Acyclic classes and object types. */
   acyclic: AcyclicNote[];
   /** ProgramLifetime classes (`implements ProgramLifetime`) by class key. */
@@ -496,6 +508,7 @@ export function collectContractAnnotations(
     functions: new Map(),
     bindings: new Map(),
     fields: new Map(),
+    recordFields: [],
     acyclic: [],
     classes: new Map(),
     inlineArrays: new Map(),
@@ -581,7 +594,7 @@ export function collectContractAnnotations(
         else if (marker === "ProgramLifetime" || marker === SINGLE_OWNER_MARKER)
           unsupported(out, node, marker);
         else if (marker === INLINE_ARRAY_MARKER) placeInlineArray(out, node);
-        else place(out, checker, node, marker);
+        else place(out, checker, node, marker, resolveUnit);
       },
       kinds,
     );
@@ -769,6 +782,7 @@ function place(
   checker: ts.TypeChecker,
   ref: ts.TypeReferenceNode,
   marker: ContractMarker,
+  resolveUnit: ContractUnitResolver,
 ): void {
   let node: ts.Node = ref;
   let parent = ref.parent;
@@ -863,6 +877,23 @@ function place(
       );
       return;
     }
+  }
+  const literal = parent.parent;
+  if (
+    marker === "UInt64" &&
+    ts.isPropertySignature(parent) &&
+    parent.type === node &&
+    ts.isIdentifier(parent.name) &&
+    literal !== undefined &&
+    ts.isTypeLiteralNode(literal)
+  ) {
+    out.recordFields.push({
+      note: note(parent.name.text),
+      unit: resolveUnit(checker.getTypeFromTypeNode(literal)),
+      field: parent.name.text,
+      optional: parent.questionToken !== undefined,
+    });
+    return;
   }
   unsupported(out, ref, marker);
 }

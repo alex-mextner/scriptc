@@ -230,6 +230,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "contracts.uint64Params[]": "other",
   "contracts.uint64Returns[]": "fact",
   "contracts.uint64Locals[]": "other",
+  "contracts.uint64Fields[]": "other",
   "contracts.int32Elements[]": "other",
   "int32ArrayCandidates[]": "other",
   "contracts.noThrow[]": "fact",

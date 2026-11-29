@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "1629ad83fadcfc7b";
+export const IR_CODEC_LAYOUT = "946ab4bfc71c2d47";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -28,7 +28,7 @@ const KEYS0: readonly string[] = ["irVersion","sourceFile","functions","classes"
 const KEYS1: readonly string[] = ["name","sourceName","displayName","sourceText","ownsPrototype","params","returnType","locals","captures","classCaptures","body","loc","jsEntry","boxesSource","tier","speculativeDispatch","fastRead","plainLoops","async","generator","asyncCacheGlobal","asyncCycleCacheGlobal"];
 const KEYS2: readonly string[] = ["libnode","nodeVersion","modules"];
 const KEYS3: readonly string[] = ["profileName","prefix","initSymbol","sinkRegisterSymbol","collectSymbol","resultResetSymbol","threadInstances","callbackRegisterSymbol","callbacks","exports","trapOverlays","identity"];
-const KEYS4: readonly string[] = ["int32Fields","int32Params","int32Returns","int32Locals","uint64Params","uint64Returns","uint64Locals","int32Elements","noThrow","checkFree","acyclic","immortalGlobals","programLifetime","inlineArrays","singleOwner"];
+const KEYS4: readonly string[] = ["int32Fields","int32Params","int32Returns","int32Locals","uint64Params","uint64Returns","uint64Locals","uint64Fields","int32Elements","noThrow","checkFree","acyclic","immortalGlobals","programLifetime","inlineArrays","singleOwner"];
 const KEYS5: readonly string[] = ["kind","elem","optionalElements"];
 const KEYS6: readonly string[] = ["kind"];
 const KEYS7: readonly string[] = ["kind"];
@@ -775,6 +775,11 @@ function encIrContracts(w: IrWriter, v: IrContracts): void {
     w.byte(1);
     encT8(w, v.uint64Locals);
   }
+  if (v.uint64Fields === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    encT8(w, v.uint64Fields);
+  }
   if (v.int32Elements === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -824,15 +829,16 @@ function decIrContracts(r: IrReader): IrContracts {
   const f4 = r.tag(2, "IrModule.contracts.uint64Params") === 0 ? undefined : decT8(r);
   const f5 = r.tag(2, "IrModule.contracts.uint64Returns") === 0 ? undefined : decT8(r);
   const f6 = r.tag(2, "IrModule.contracts.uint64Locals") === 0 ? undefined : decT8(r);
-  const f7 = r.tag(2, "IrModule.contracts.int32Elements") === 0 ? undefined : decT8(r);
-  const f8 = r.tag(2, "IrModule.contracts.noThrow") === 0 ? undefined : decT8(r);
-  const f9 = r.tag(2, "IrModule.contracts.checkFree") === 0 ? undefined : decT8(r);
-  const f10 = r.tag(2, "IrModule.contracts.acyclic") === 0 ? undefined : decT8(r);
-  const f11 = r.tag(2, "IrModule.contracts.immortalGlobals") === 0 ? undefined : decT8(r);
-  const f12 = r.tag(2, "IrModule.contracts.programLifetime") === 0 ? undefined : decT8(r);
-  const f13 = r.tag(2, "IrModule.contracts.inlineArrays") === 0 ? undefined : decT8(r);
-  const f14 = r.tag(2, "IrModule.contracts.singleOwner") === 0 ? undefined : decT8(r);
-  const o: IrContracts = { ...(f0 !== undefined ? { int32Fields: f0 } : {}), ...(f1 !== undefined ? { int32Params: f1 } : {}), ...(f2 !== undefined ? { int32Returns: f2 } : {}), ...(f3 !== undefined ? { int32Locals: f3 } : {}), ...(f4 !== undefined ? { uint64Params: f4 } : {}), ...(f5 !== undefined ? { uint64Returns: f5 } : {}), ...(f6 !== undefined ? { uint64Locals: f6 } : {}), ...(f7 !== undefined ? { int32Elements: f7 } : {}), ...(f8 !== undefined ? { noThrow: f8 } : {}), ...(f9 !== undefined ? { checkFree: f9 } : {}), ...(f10 !== undefined ? { acyclic: f10 } : {}), ...(f11 !== undefined ? { immortalGlobals: f11 } : {}), ...(f12 !== undefined ? { programLifetime: f12 } : {}), ...(f13 !== undefined ? { inlineArrays: f13 } : {}), ...(f14 !== undefined ? { singleOwner: f14 } : {}) };
+  const f7 = r.tag(2, "IrModule.contracts.uint64Fields") === 0 ? undefined : decT8(r);
+  const f8 = r.tag(2, "IrModule.contracts.int32Elements") === 0 ? undefined : decT8(r);
+  const f9 = r.tag(2, "IrModule.contracts.noThrow") === 0 ? undefined : decT8(r);
+  const f10 = r.tag(2, "IrModule.contracts.checkFree") === 0 ? undefined : decT8(r);
+  const f11 = r.tag(2, "IrModule.contracts.acyclic") === 0 ? undefined : decT8(r);
+  const f12 = r.tag(2, "IrModule.contracts.immortalGlobals") === 0 ? undefined : decT8(r);
+  const f13 = r.tag(2, "IrModule.contracts.programLifetime") === 0 ? undefined : decT8(r);
+  const f14 = r.tag(2, "IrModule.contracts.inlineArrays") === 0 ? undefined : decT8(r);
+  const f15 = r.tag(2, "IrModule.contracts.singleOwner") === 0 ? undefined : decT8(r);
+  const o: IrContracts = { ...(f0 !== undefined ? { int32Fields: f0 } : {}), ...(f1 !== undefined ? { int32Params: f1 } : {}), ...(f2 !== undefined ? { int32Returns: f2 } : {}), ...(f3 !== undefined ? { int32Locals: f3 } : {}), ...(f4 !== undefined ? { uint64Params: f4 } : {}), ...(f5 !== undefined ? { uint64Returns: f5 } : {}), ...(f6 !== undefined ? { uint64Locals: f6 } : {}), ...(f7 !== undefined ? { uint64Fields: f7 } : {}), ...(f8 !== undefined ? { int32Elements: f8 } : {}), ...(f9 !== undefined ? { noThrow: f9 } : {}), ...(f10 !== undefined ? { checkFree: f10 } : {}), ...(f11 !== undefined ? { acyclic: f11 } : {}), ...(f12 !== undefined ? { immortalGlobals: f12 } : {}), ...(f13 !== undefined ? { programLifetime: f13 } : {}), ...(f14 !== undefined ? { inlineArrays: f14 } : {}), ...(f15 !== undefined ? { singleOwner: f15 } : {}) };
   return o;
 }
 

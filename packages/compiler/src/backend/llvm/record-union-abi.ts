@@ -51,6 +51,7 @@ import type { InlineUnionFields } from "./inline-unions.js";
 import type { Int32Abi } from "./int32-abi.js";
 import { emitNarrowGuard } from "./narrow-guards.js";
 import { completeRecordLiteral } from "./record-results.js";
+import { boxUInt64, emitUInt64 } from "./uint64-values.js";
 
 const MAX_ARMS = 16;
 const MAX_SCALAR64_LANES = 6;
@@ -61,9 +62,11 @@ const MAX_TOTAL_SLOTS = 8;
 export interface RecordUnionFieldLoc {
   readonly name: string;
   readonly type: IrType;
-  readonly kind: "f64" | "bool" | "ptr";
-  /** Struct element index in the LLVM aggregate (for `f64`/`ptr`), or bit index
-   * (0..31) inside the packed `i32` boolean word (for `bool`). */
+  /** `u64`: a bigint field that is a UInt64 (IrContracts.uint64Fields), held
+   * as its 64 bits. */
+  readonly kind: "f64" | "u64" | "bool" | "ptr";
+  /** Struct element index in the LLVM aggregate (for `f64`/`u64`/`ptr`), or bit
+   * index (0..31) inside the packed `i32` boolean word (for `bool`). */
   readonly slot: number;
 }
 
@@ -112,6 +115,9 @@ export function buildRecordUnionLayout(
   publishedTypes: PublishedTypes | null,
   isTreeType: (type: IrType) => boolean,
   recordLinkShapes: ReadonlySet<string>,
+  /** `${shapeId}\0${field}` of the bigint fields proven UInt64
+   * (IrContracts.uint64Fields): each takes an `i64` lane and no count. */
+  uint64Fields: ReadonlySet<string>,
 ): RecordUnionLayout | null {
   if (def.arms.length < 2 || def.arms.length > MAX_ARMS) return null;
   let recordArmCount = 0;
@@ -129,7 +135,7 @@ export function buildRecordUnionLayout(
     tag: number;
     shapeId: string | null;
     unit: "undefined" | "null" | null;
-    orderedFields: readonly { name: string; type: IrType; kind: "f64" | "bool" | "ptr" }[];
+    orderedFields: readonly { name: string; type: IrType; kind: RecordUnionFieldLoc["kind"] }[];
   }
   const specs: ArmSpec[] = [];
 
@@ -159,7 +165,7 @@ export function buildRecordUnionLayout(
     }
     recordArmCount++;
 
-    const ordered: { name: string; type: IrType; kind: "f64" | "bool" | "ptr" }[] = [];
+    const ordered: { name: string; type: IrType; kind: RecordUnionFieldLoc["kind"] }[] = [];
     let bools = 0;
     let scalar64 = 0;
     let ptrs = 0;
@@ -181,6 +187,12 @@ export function buildRecordUnionLayout(
       } else if (field.type.kind === "bool") {
         bools++;
         ordered.push({ name: field.name, type: field.type, kind: "bool" });
+      } else if (
+        field.type.kind === "bigint" &&
+        uint64Fields.has(`${arm.shapeId}\0${field.name}`)
+      ) {
+        scalar64++;
+        ordered.push({ name: field.name, type: field.type, kind: "u64" });
       } else if (
         isRefCounted(field.type) &&
         !inlineUnions.record(field.type) &&
@@ -239,7 +251,7 @@ export function buildRecordUnionLayout(
       const slot =
         f.kind === "bool"
           ? nextBool++
-          : f.kind === "f64"
+          : f.kind === "f64" || f.kind === "u64"
             ? scalar64Base + nextScalar64++
             : ptrBase + nextPtr++;
       const loc: RecordUnionFieldLoc = { name: f.name, type: f.type, kind: f.kind, slot };
@@ -646,6 +658,7 @@ export function attachRecordUnionAbis(
     recordLinkShapes.add(l.from);
     recordLinkShapes.add(l.to);
   }
+  const uint64Fields = new Set(mod.contracts?.uint64Fields ?? []);
   for (const def of unionsById.values()) {
     const layout = buildRecordUnionLayout(
       def,
@@ -654,6 +667,7 @@ export function attachRecordUnionAbis(
       publishedTypes,
       isTreeType,
       recordLinkShapes,
+      uint64Fields,
     );
     if (layout !== null) layouts.set(def.id, layout);
   }
@@ -766,8 +780,11 @@ export function emitUnboxedRecordUnionValue(
       // Evaluate every field in JS source order FIRST so a throwing later
       // field releases earlier refcounted fields through the statement frame.
       const evaluated = new Map<string, LlValue>();
+      const words = new Map<string, string>();
       for (const field of expr.value.fields) {
-        evaluated.set(field.name, host.emitExpr(field.value));
+        if (arm.fieldByName.get(field.name)?.kind === "u64")
+          words.set(field.name, emitUInt64(host, field.value));
+        else evaluated.set(field.name, host.emitExpr(field.value));
       }
       // All fields succeeded: transfer ownership of refcounted fields into the
       // returned register struct.
@@ -815,6 +832,12 @@ export function emitUnboxedRecordUnionValue(
           B.line(`${bits} = bitcast double ${v.name} to i64`);
           const next = B.tmp();
           B.line(`${next} = insertvalue ${layout.llType} ${agg}, i64 ${bits}, ${f.slot}`);
+          agg = next;
+        } else if (f.kind === "u64") {
+          const next = B.tmp();
+          B.line(
+            `${next} = insertvalue ${layout.llType} ${agg}, i64 ${words.get(f.name)!}, ${f.slot}`,
+          );
           agg = next;
         } else if (f.kind === "ptr") {
           const v = evaluated.get(f.name)!;
@@ -1001,6 +1024,15 @@ export function boxRecordUnion(
           const b = B.tmp();
           B.line(`${b} = trunc i32 ${shifted} to i1`);
           host.storeField(ptr, type, b, inline);
+        } else if (f.kind === "u64") {
+          // The heap record holds a BigInt: box the lane once, and the store
+          // takes the new object's count.
+          const word = B.tmp();
+          const big = B.tmp();
+          host.declare(`declare ptr @scr_bigint_from_mag64(i64, i1 zeroext)`);
+          B.line(`${word} = extractvalue ${layout.llType} ${structVal}, ${f.slot}`);
+          B.line(`${big} = call ptr @scr_bigint_from_mag64(i64 ${word}, i1 zeroext false)`);
+          host.storeField(ptr, type, big, inline);
         } else {
           const p = B.tmp();
           B.line(`${p} = extractvalue ${layout.llType} ${structVal}, ${f.slot}`);
@@ -1058,6 +1090,8 @@ function loadFieldFromSlot(
     B.line(`${b} = trunc i32 ${shifted} to i1`);
     return { name: b, type: loc.type };
   }
+  if (loc.kind === "u64")
+    return boxUInt64(host, loadWordFromSlot(host, slot, layout, loc), loc.type);
   const p = B.tmp();
   const ptrVal = B.tmp();
   B.line(`${p} = getelementptr inbounds ${layout.llType}, ptr ${slot}, i32 0, i32 ${loc.slot}`);
@@ -1092,6 +1126,11 @@ function extractFieldFromValue(
     const b = B.tmp();
     B.line(`${b} = trunc i32 ${shifted} to i1`);
     return { name: b, type: loc.type };
+  }
+  if (loc.kind === "u64") {
+    const word = B.tmp();
+    B.line(`${word} = extractvalue ${layout.llType} ${structVal}, ${loc.slot}`);
+    return boxUInt64(host, word, loc.type);
   }
   const ptrVal = B.tmp();
   B.line(`${ptrVal} = extractvalue ${layout.llType} ${structVal}, ${loc.slot}`);
@@ -1270,6 +1309,51 @@ export function emitUnboxedUnionTagSet(
   return out;
 }
 
+interface UnboxedField {
+  narrowed: NarrowedLocalRef;
+  layout: RecordUnionLayout;
+  loc: RecordUnionFieldLoc;
+}
+
+/** The lane `e` reads when its object is an unboxed local narrowed to one
+ * arm, or null. Emits nothing. */
+function matchUnboxedField(host: LlvmEmitterContext, e: ExprOf<"recordGet">): UnboxedField | null {
+  const narrowed = matchNarrowedLocalRef(e.obj);
+  if (narrowed === null) return null;
+  const layout = host.unboxedRecordUnionLocals.get(narrowed.localId);
+  if (!layout || layout.unionId !== narrowed.unionId) return null;
+  const arm = layout.arms[narrowed.tag];
+  if (!arm || arm.shapeId !== e.shapeId) return null;
+  const loc = arm.fieldByName.get(e.field);
+  return loc ? { narrowed, layout, loc } : null;
+}
+
+/** Whether `e` reads a UInt64 lane of an unboxed local: its value is an
+ * `i64` that emitUnboxedUInt64Get yields without boxing. */
+export function isUnboxedUInt64Get(host: LlvmEmitterContext, e: ExprOf<"recordGet">): boolean {
+  return matchUnboxedField(host, e)?.loc.kind === "u64";
+}
+
+/** The `i64` of a UInt64 lane (isUnboxedUInt64Get holds for `e`). */
+export function emitUnboxedUInt64Get(host: LlvmEmitterContext, e: ExprOf<"recordGet">): string {
+  const { narrowed, layout, loc } = matchUnboxedField(host, e)!;
+  return loadWordFromSlot(host, emitUnboxedFieldGuards(host, narrowed, layout), layout, loc);
+}
+
+function loadWordFromSlot(
+  host: LlvmEmitterContext,
+  slot: string,
+  layout: RecordUnionLayout,
+  loc: RecordUnionFieldLoc,
+): string {
+  const B = host.B;
+  const p = B.tmp();
+  const word = B.tmp();
+  B.line(`${p} = getelementptr inbounds ${layout.llType}, ptr ${slot}, i32 0, i32 ${loc.slot}`);
+  B.line(`${word} = load i64, ptr ${p}`);
+  return word;
+}
+
 /** Emit `recordGet(unionNarrow(varRef(L), unionId, tag), shapeId, field)` (and
  * checked narrow ternaries) directly from an unboxed local's stack slot.
  * When `borrow` is `true`, refcounted fields are borrowed without retaining
@@ -1279,18 +1363,28 @@ export function emitUnboxedRecordGet(
   e: ExprOf<"recordGet">,
   borrow: boolean,
 ): LlValue | null {
-  const narrowed = matchNarrowedLocalRef(e.obj);
-  if (narrowed === null) return null;
-  const layout = host.unboxedRecordUnionLocals.get(narrowed.localId);
-  if (!layout || layout.unionId !== narrowed.unionId) return null;
-  const arm = layout.arms[narrowed.tag];
-  if (!arm || arm.shapeId !== e.shapeId) return null;
-  const loc = arm.fieldByName.get(e.field);
-  if (!loc) return null;
+  const field = matchUnboxedField(host, e);
+  if (field === null) return null;
+  const { narrowed, layout, loc } = field;
   if (borrow && loc.kind === "ptr" && host.unboxedRecordUnionWritten.has(narrowed.localId)) {
     return null;
   }
+  return loadFieldFromSlot(
+    host,
+    emitUnboxedFieldGuards(host, narrowed, layout),
+    layout,
+    loc,
+    borrow,
+  );
+}
 
+/** Emits the checks a read of an arm's field makes against the local's
+ * tag, and returns the local's slot. */
+function emitUnboxedFieldGuards(
+  host: LlvmEmitterContext,
+  narrowed: NarrowedLocalRef,
+  layout: RecordUnionLayout,
+): string {
   const B = host.B;
   const slot = `%${mangleLocal(narrowed.localId)}`;
   const tagPtr = B.tmp();
@@ -1322,7 +1416,7 @@ export function emitUnboxedRecordGet(
   }
   emitNarrowGuard(host, guardOk, "union");
 
-  return loadFieldFromSlot(host, slot, layout, loc, borrow);
+  return slot;
 }
 
 /** Emit `toBool` against an unboxed local or direct `recordUnion` call.

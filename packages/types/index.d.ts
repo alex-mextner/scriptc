@@ -29,7 +29,13 @@ export type Int32 = number;
  * 64-bit integer (`i64`) registers and lowers arithmetic, bitwise operations,
  * comparisons and `BigInt(x)` conversions directly to native `i64` instructions
  * without heap allocation or reference counting. Crossing into a plain `bigint`
- * boundary boxes once; `Number(u64)` lowers to `uitofp i64 to double`. */
+ * boundary boxes once; `Number(u64)` lowers to `uitofp i64 to double`.
+ *
+ * A required `UInt64` member of an object type (`{ found: true; value: UInt64 }
+ * | { found: false }`) is checked too: every object of that type must give the
+ * member a `UInt64`. A function that returns such a union from object literals
+ * returns it in registers, with the member as its 64 bits, to a caller that
+ * only reads it; a result that is stored holds a `bigint` as before. */
 export type UInt64 = bigint;
 
 /** Return-type wrapper: the function never throws. scriptc proves that no

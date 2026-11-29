@@ -20,6 +20,7 @@ import { bytesElementAlias, bytesHeaderAlias } from "./bytes-alias.js";
 import type { LibCallExpr, LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { alwaysExactInteger, exactInteger, widenInteger } from "./integer-values.js";
 import { f64Lit } from "./common.js";
+import { emitUnboxedUInt64Get, isUnboxedUInt64Get } from "./record-union-abi.js";
 import { mangleLocal } from "../mangle.js";
 
 const U64_MAX = (1n << 64n) - 1n;
@@ -186,6 +187,8 @@ export function isUInt64Expr(host: LlvmEmitterContext, e: IrExpr): boolean {
       return host.uint64Locals.has(e.localId);
     case "assignExpr":
       return host.uint64Locals.has(e.localId);
+    case "recordGet":
+      return isUnboxedUInt64Get(host, e);
     case "call":
       return host.int32Abis.get(e.callee)?.uint64Result === true;
     case "ternary":
@@ -510,6 +513,10 @@ function emitUInt64Arm(host: LlvmEmitterContext, expr: IrExpr): string {
 export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
   const B = host.B;
   switch (e.kind) {
+    case "recordGet": {
+      if (isUnboxedUInt64Get(host, e)) return emitUnboxedUInt64Get(host, e);
+      break;
+    }
     case "varRef": {
       if (host.uint64Locals.has(e.localId)) {
         const val = B.tmp();

@@ -1390,6 +1390,11 @@ export interface IrContracts {
   uint64Returns?: string[];
   /** UInt64 locals (`${function}\0${localId}`) and module globals (`\0${globalId}`). */
   uint64Locals?: string[];
+  /** UInt64 fields of record shapes (`${shapeId}\0${field}`): every record
+   * literal of the shape gives the field a UInt64, so a record union returned
+   * in registers holds it as an `i64` (llvm/record-union-abi.ts). A heap
+   * record of the shape still holds a BigInt. */
+  uint64Fields?: string[];
   /** Number-array slots whose arrays hold only int32 elements (Int32[]):
    * every element store into any array that can reach them was proven an
    * int32, so a present element read through them is an int32 (holes and

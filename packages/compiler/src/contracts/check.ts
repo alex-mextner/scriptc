@@ -40,7 +40,8 @@ import type {
 } from "../ir/ir.js";
 import { isRefCounted, typeKey } from "../ir/ir.js";
 import { ALWAYS_THROW_LIB_FNS } from "../ir/builtin-effects.js";
-import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
+import { everyExprChild, everyStmtChild, everyStmtList } from "../ir/traverse.js";
+import { bigintLiteralValue } from "../backend/llvm/uint64-values.js";
 import {
   analyzeIntegerRanges,
   INT32_RANGE,
@@ -194,6 +195,7 @@ const EMPTY_ANNOTATIONS: ContractAnnotations = {
   functions: new Map(),
   bindings: new Map(),
   fields: new Map(),
+  recordFields: [],
   acyclic: [],
   classes: new Map(),
   inlineArrays: new Map(),
@@ -1259,6 +1261,21 @@ class Int32Contracts {
 
 /* ─────────────────────────────── UInt64 ────────────────────────────── */
 
+/** The bigint operators the backend evaluates in an `i64` when an operand
+ * is a UInt64 (llvm/uint64-values.ts, isUInt64Expr). */
+const UINT64_OPERATORS: ReadonlySet<string> = new Set([
+  "bigint.add",
+  "bigint.sub",
+  "bigint.mul",
+  "bigint.div",
+  "bigint.mod",
+  "bigint.and",
+  "bigint.or",
+  "bigint.xor",
+  "bigint.shl",
+  "bigint.shr",
+]);
+
 class UInt64Contracts {
   private readonly params = new Map<string, ContractNote>();
   private readonly returns = new Map<string, ContractNote>();
@@ -1319,13 +1336,88 @@ class UInt64Contracts {
       if (note.marker !== "UInt64") continue;
       this.refuse(
         note,
-        "UInt64 is checked on parameters, variables and function results",
-        "use UInt64 on local variables, parameters or function return types",
+        "UInt64 is checked on parameters, variables, function results and members of object types",
+        "return the value in an object type ({ value: UInt64 }) or keep it in a UInt64 variable",
       );
     }
+    const fields = this.recordFields();
     c.record("uint64Params", [...this.params.keys()]);
     c.record("uint64Returns", [...this.returns.keys()]);
     c.record("uint64Locals", [...this.locals.keys()]);
+    c.record("uint64Fields", [...fields.keys()]);
+  }
+
+  /** The UInt64 members of object types, by `${shapeId}\0${field}`. A heap
+   * record keeps a BigInt in the field; the contract lets a record returned
+   * in registers hold the 64 bits instead, so every record literal of the
+   * shape must give the field a UInt64. */
+  private recordFields(): Map<string, ContractNote> {
+    const c = this.c;
+    const fields = new Map<string, ContractNote>();
+    for (const { note, unit, field, optional } of c.notes.recordFields) {
+      // A type the program never builds has no shape and no values.
+      if (unit === null) continue;
+      const shapeId = unit.startsWith("record:") ? unit.slice("record:".length) : null;
+      const def = c.mod.records
+        ?.find((r) => r.id === shapeId)
+        ?.fields.find((f) => f.name === field);
+      if (optional || def === undefined || def.optional === true || def.type.kind !== "bigint") {
+        this.refuse(
+          note,
+          "the member is not a required plain bigint of a record type",
+          "declare it as a required UInt64 member of an object type",
+        );
+        continue;
+      }
+      fields.set(`${shapeId}\0${field}`, note);
+    }
+    if (fields.size === 0) return fields;
+    for (const fn of c.mod.functions)
+      everyStmtList(fn.body, {
+        stmt: () => true,
+        expr: (e) => {
+          if (e.kind !== "recordLit" || e.type.kind !== "record") return true;
+          for (const f of e.fields) {
+            const note = fields.get(`${e.type.shapeId}\0${f.name}`);
+            if (note === undefined || this.isUInt64(fn, f.value, fields)) continue;
+            c.report(
+              "SC7003",
+              e.loc,
+              `the UInt64 contract on '${note.name}' cannot be checked: this object gives it a value that is not a UInt64`,
+              "give it a UInt64 variable, parameter or result, or an unsigned 64-bit literal",
+            );
+          }
+          return true;
+        },
+      });
+    return fields;
+  }
+
+  /** Whether `e`, in `fn`, is a UInt64 by the contracts of this pass: the
+   * expressions the backend evaluates as an `i64` (llvm/uint64-values.ts,
+   * isUInt64Expr), and literals in range. */
+  private isUInt64(fn: IrFunction, e: IrExpr, fields: ReadonlyMap<string, ContractNote>): boolean {
+    switch (e.kind) {
+      case "varRef":
+        return this.locals.has(`${fn.name}\0${e.localId}`);
+      case "call":
+        return this.returns.has(e.callee);
+      case "recordGet":
+        return fields.has(`${e.shapeId}\0${e.field}`);
+      case "ternary":
+        return this.isUInt64(fn, e.then, fields) && this.isUInt64(fn, e.else_, fields);
+      case "libCall": {
+        const literal = bigintLiteralValue(e);
+        if (literal !== null) return literal >= 0n && literal < 1n << 64n;
+        if (e.fn === "bigint.asUintN") {
+          const bits = e.args[0]?.kind === "numLit" ? e.args[0].value : null;
+          return bits !== null && Number.isInteger(bits) && bits >= 1 && bits <= 64;
+        }
+        return UINT64_OPERATORS.has(e.fn) && e.args.some((arg) => this.isUInt64(fn, arg, fields));
+      }
+      default:
+        return false;
+    }
   }
 
   private refuse(note: ContractNote, why: string, hint: string): void {
