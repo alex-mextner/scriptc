@@ -4528,7 +4528,32 @@ function validateFunction(
     // The server listeners() entries answer the event's listener array,
     // whose element signature the event (a literal at the call site)
     // selects; their own check below requires a func array.
+    if (e.fn === "dyn.newCollectionIterator") {
+      const source = e.args[0]?.type;
+      const set = e.args[1];
+      const keys = e.args[2];
+      const lane =
+        source?.kind === "set"
+          ? source.elem.kind
+          : source?.kind === "map" && keys?.kind === "boolLit"
+            ? keys.value
+              ? source.key.kind
+              : source.value.kind
+            : null;
+      if (
+        lane === null ||
+        e.type.kind !== "collectionIterator" ||
+        e.type.elem !== lane ||
+        set?.kind !== "boolLit" ||
+        set.value !== (source?.kind === "set") ||
+        keys?.kind !== "boolLit"
+      )
+        err("collection cursor must be built from an exact typed Map/Set projection", e.loc);
+    }
+    if (e.fn === "dyn.stepCollectionIterator" && e.args[0]?.type.kind !== "collectionIterator")
+      err("collection cursor stepping requires a typed collection iterator", e.loc);
     const variableResult =
+      e.fn === "dyn.newCollectionIterator" ||
       e.fn === "net.serverListeners" ||
       e.fn === "http.serverListeners" ||
       // The typed encodeInto answers the call site's own { read, written }

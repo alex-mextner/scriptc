@@ -233,6 +233,8 @@ export function everyTypeChild(node: IrType, visit: (node: IrType) => boolean): 
     case "secureCtx":
     case "cryptoHash":
     case "cryptoHmac":
+
+    case "collectionIterator":
     case "object":
     case "classval":
     case "moduleNs":

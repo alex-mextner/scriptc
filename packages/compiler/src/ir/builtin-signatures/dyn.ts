@@ -1,4 +1,14 @@
-import { BIGINT_T, arrayOf, BOOL, DYN, F64, STRING, SYMBOL_T, VOID } from "../ir.js";
+import {
+  BIGINT_T,
+  arrayOf,
+  BOOL,
+  COLLECTION_ITERATORS,
+  DYN,
+  F64,
+  STRING,
+  SYMBOL_T,
+  VOID,
+} from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The dyn builtin call slots. */
@@ -111,6 +121,12 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.setGeneratorMembers": { argTypes: [DYN, DYN], result: VOID },
   "dyn.iteratorHelperMethod": { argTypes: [STRING], result: DYN },
   "dyn.collectionIteratorIndex": { argTypes: [DYN], result: F64 },
+
+  "dyn.newCollectionIterator": { argTypes: [null, BOOL, BOOL], result: VOID },
+  "dyn.stepCollectionIterator": { argTypes: [null], result: F64 },
+  "dyn.collectionIteratorNumber": { argTypes: [COLLECTION_ITERATORS.f64, F64], result: F64 },
+  "dyn.collectionIteratorString": { argTypes: [COLLECTION_ITERATORS.string, F64], result: STRING },
+  "dyn.collectionIteratorBoolean": { argTypes: [COLLECTION_ITERATORS.bool, F64], result: BOOL },
   "dyn.mapSeedEntries": { argTypes: [DYN], result: DYN },
   "dyn.mapSeedEntry": { argTypes: [DYN], result: DYN },
   /** The for-of-over-dyn pack accessors — the emitted index loop drives

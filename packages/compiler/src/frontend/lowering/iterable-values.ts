@@ -14,7 +14,6 @@ import { varRef, numLit } from "../../ir/build.js";
 import {
   BOOL,
   F64,
-
   UNDEFINED_T,
   VOID,
   iterableArmsElem,
@@ -33,6 +32,7 @@ import {
   lowerArrayIteratorValue,
   lowerCollectionIteratorValue,
   lowerStringIteratorValue,
+  walkCollectionCursor,
 } from "./iterator-adapters.js";
 import { arrayValueRead, arrayValueType } from "./array-values.js";
 
@@ -242,6 +242,32 @@ function declaresClass(body: ts.Statement): boolean {
   return found;
 }
 
+export function lowerForOfCollectionCursor(
+  lowerer: Lowerer,
+  stmt: ts.ForOfStatement,
+  source: IrExpr,
+  labels?: string[],
+): IrStmt | null {
+  if (source.type.kind !== "collectionIterator") return null;
+  const loc = locOf(stmt);
+  lowerer.scopes.push(new Map());
+  try {
+    const walk = walkCollectionCursor(
+      lowerer,
+      source,
+      loc,
+      (item) => [
+        ...generatorLoopBinding(lowerer, stmt, item, item.type),
+        ...lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels),
+      ],
+      labels,
+    );
+    return walk === null ? null : { kind: "block", body: walk, loc };
+  } finally {
+    lowerer.scopes.pop();
+  }
+}
+
 /** Evaluate the iterable once, then walk its concrete arm directly. Keep the
  * general protocol for loops that suspend, declare a class, or name a label
  * (the concrete Map/Set loops do not yet support labeled jumps). */
@@ -338,6 +364,12 @@ export function lowerForOfIterable(
         case "set":
           direct = lowerForOfSet(lowerer, stmt, narrowed(tag, arm), arm);
           break;
+        case "collectionIterator": {
+          const loop = lowerForOfCollectionCursor(lowerer, stmt, narrowed(tag, arm));
+          if (loop === null) throw new PoisonError();
+          direct = loop;
+          break;
+        }
         case "string":
           direct = stringLoop(narrowed(tag, arm));
           break;

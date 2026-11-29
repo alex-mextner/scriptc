@@ -404,7 +404,10 @@ import {
 } from "./call-arguments.js";
 import { isThisParameter, type ParamShape } from "./call-signatures.js";
 import { dynamicOverloadChoice } from "./overload-choice.js";
-import { lowerStringIteratorValue } from "./iterator-adapters.js";
+import {
+  lowerLibraryCollectionIteratorCall,
+  lowerStringIteratorValue,
+} from "./iterator-adapters.js";
 import { iterableGenerator, iterableUnionOf } from "./iterable-values.js";
 import { checkedArmExtraction } from "./coercions/unions.js";
 import {
@@ -2556,6 +2559,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       // checked value, and the dyn receiver path would read `filter` as
       // Array.prototype's. Before it, so the runtime's helper answers.
       lowerWidenedIteratorHelperCall(lowerer, expr) ??
+      lowerLibraryCollectionIteratorCall(lowerer, expr, expr.expression) ??
       // Dyn receivers (JSON.parse-derived `unknown`/`any` values) —
 
       lowerDynReceiverMethodCall(lowerer, expr, expr.expression) ??

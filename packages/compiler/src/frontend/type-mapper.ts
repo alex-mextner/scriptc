@@ -27,6 +27,7 @@ import {
   CRYPTOHASH_T,
   CRYPTOHMAC_T,
   DATE_T,
+  COLLECTION_ITERATORS,
   DYN,
   FOREIGN,
   F64,
@@ -1637,6 +1638,8 @@ export function formatIrType(
         return append("Writable");
       case "procStream":
         return append("WriteStream");
+      case "collectionIterator":
+        return append("NativeCollectionIterator");
       case "moduleNs":
         append("module namespace '");
         append(t.moduleId);
@@ -6640,6 +6643,19 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     if (!inner) return null;
     return { kind: "promise", inner };
   }
+  if (
+    ctx.libraryCollections === true &&
+    (isStdlibInterface("Iterator") ||
+      isStdlibInterface("IterableIterator") ||
+      isStdlibInterface("MapIterator") ||
+      isStdlibInterface("SetIterator")) &&
+    widened.isTypeReference()
+  ) {
+    const arg = checker.getTypeArguments(widened)[0];
+    const elem = arg ? mapType(arg, ctx) : null;
+    if (elem?.kind === "f64" || elem?.kind === "string" || elem?.kind === "bool")
+      return COLLECTION_ITERATORS[elem.kind];
+  }
   // Native collection iterators use checked runtime iterator objects, and a
   // web stream's async iterator is the runtime's iterator object too.
   if (
@@ -10315,6 +10331,8 @@ export function iterableUnionType(
     )
       arms.push({ kind: "map", key: k.type, value: v.type });
   }
+  if (collectionsOnly && (elem.kind === "f64" || elem.kind === "bool" || elem.kind === "string"))
+    arms.push(COLLECTION_ITERATORS[elem.kind]);
   if (arms.length === 1) return arms[0]!;
   sortArms(arms);
   return { kind: "union", unionId: unions.intern(arms) };

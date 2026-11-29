@@ -65,7 +65,6 @@ test("the synchronous library still refuses a genuine user generator", () => {
   if (!result.ok) expect(result.diagnostics.map((diag) => diag.code)).toContain("SC4005");
 });
 
-
 test("a real generator declared Iterable reaches the same library refusal", () => {
   const result = prepare(
     "function* values(): Iterable<number> { yield 4; } " +
@@ -73,4 +72,28 @@ test("a real generator declared Iterable reaches the same library refusal", () =
   );
   expect(result.ok).toBe(false);
   if (!result.ok) expect(result.diagnostics.map((diag) => diag.code)).toContain("SC4005");
+});
+
+test("primitive collection cursors can be stored and drained without synthesizing a generator", () => {
+  const result = prepare(
+    "function sorted(values: Iterable<string>): string { return [...values].sort().join(','); } " +
+      "export function f(): number { " +
+      "const m = new Map<string, number>([['b', 5], ['a', 1]]); " +
+      "const existing = sorted(m.keys()); " +
+      "const st: { cursor: Iterator<string, undefined, undefined> } = { cursor: m.keys() }; " +
+      "const alias = st.cursor; const one = st.cursor.next(); " +
+      "m.delete('a'); m.set('c', 9); const two = alias.next(); " +
+      "return existing.length + (one.done || two.done ? 0 : one.value.length + two.value.length); }",
+  );
+  if (!result.ok) throw new Error(result.diagnostics.map((diag) => diag.message).join("; "));
+  expect(result.mod.functions.some((fn) => fn.generator !== undefined)).toBe(false);
+});
+
+test("a structural iterator implementation is not admitted as a builtin collection cursor", () => {
+  const result = prepare(
+    "export function f(): number { " +
+      "const cursor: Iterator<number> = { next() { return {value: 1, done: false}; } }; " +
+      "return cursor.next().value; }",
+  );
+  expect(result.ok).toBe(false);
 });

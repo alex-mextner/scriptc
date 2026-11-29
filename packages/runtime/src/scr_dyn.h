@@ -1467,6 +1467,12 @@ bool scr_dyn_iterator_step_done(const ScrDyn *iterator);
  * next live entry index of its collection, or -1 once the collection is
  * exhausted (the iterator then ends its iteration). */
 double scr_dyn_collection_iterator_index(const ScrDyn *iterator);
+
+/* The same live cursor opened directly over a typed collection projection. */
+ScrDyn *scr_dyn_new_collection_iterator(ScrMap *collection, bool set, bool keys);
+double scr_dyn_collection_iterator_number(const ScrDyn *iterator, double live_index);
+ScrStr *scr_dyn_collection_iterator_string(const ScrDyn *iterator, double live_index);
+bool scr_dyn_collection_iterator_boolean(const ScrDyn *iterator, double live_index);
 /* For util.inspect: a native iterator's kind (0 array or typed array,
  * 1 string, 2 Map, 3 Set, 4 a handle's), its selection (0 values, 1 keys,
  * 2 entries), its collection (NULL once exhausted, and for kinds other

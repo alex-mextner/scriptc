@@ -11106,6 +11106,33 @@ double scr_dyn_collection_iterator_index(const ScrDyn *value) {
   return iterator->index++;
 }
 
+
+static const ScrMap *scr_collection_iterator_at(const ScrDyn *value, bool *key) {
+  const ScrNativeIterator *iterator = value->v.handle.ptr;
+  if (iterator->selection == 2 || !iterator->source)
+    scr_trap("scriptc: invalid typed collection cursor read\n");
+  *key = iterator->kind == 3 || iterator->selection == 1;
+  return iterator->source->v.handle.ptr;
+}
+
+double scr_dyn_collection_iterator_number(const ScrDyn *value, double index) {
+  bool key;
+  const ScrMap *map = scr_collection_iterator_at(value, &key);
+  return key ? scr_map_iter_key_f64(map, index) : scr_map_iter_val_f64(map, index);
+}
+
+ScrStr *scr_dyn_collection_iterator_string(const ScrDyn *value, double index) {
+  bool key;
+  const ScrMap *map = scr_collection_iterator_at(value, &key);
+  return key ? scr_map_iter_key_str(map, index) : scr_map_iter_val_ref(map, index);
+}
+
+bool scr_dyn_collection_iterator_boolean(const ScrDyn *value, double index) {
+  bool key;
+  const ScrMap *map = scr_collection_iterator_at(value, &key);
+  return key ? scr_map_iter_key_bool(map, index) : scr_map_iter_val_bool(map, index);
+}
+
 static int scr_ih_method_index(const char *name, size_t len);
 static ScrDyn *scr_iterator_helper_method(ScrDyn *self, int index, ScrDyn *const *args, size_t argc);
 static ScrDyn *scr_ih_method_function(int index);
@@ -11162,6 +11189,15 @@ static ScrDyn *scr_native_iterator_new(ScrDyn *source) {
   if (iterator->kind == 2 || iterator->kind == 3) scr_map_iter_enter(source->v.handle.ptr);
   ScrDyn *result = scr_dyn_new_handle(iterator, SCR_DYNH_ITERATOR);
   scr_native_iterator_release(iterator);
+  return result;
+}
+
+
+ScrDyn *scr_dyn_new_collection_iterator(ScrMap *collection, bool set, bool keys) {
+  ScrDyn *backing = set ? scr_dyn_native_set(collection) : scr_dyn_native_map(collection);
+  ScrDyn *result = scr_native_iterator_new(backing);
+  ((ScrNativeIterator *)result->v.handle.ptr)->selection = keys ? 1 : 0;
+  scr_dyn_release(backing);
   return result;
 }
 

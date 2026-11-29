@@ -25,6 +25,7 @@ import {
   isSupportedArrayElem,
   isUnitType,
   typeEquals,
+  typeKey,
 } from "../../../ir/ir.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { underConstAssertion, unitOnlyUnion } from "../../type-mapper.js";
@@ -35,7 +36,7 @@ import { maybePromiseUnionOf } from "../maybe-promise.js";
 import { lowerTernary } from "./narrowing.js";
 import { lowerCollectionSpread } from "../containers/collection-methods.js";
 import { strCharsCall } from "../containers/array-construction.js";
-import { generatorDrain } from "../iterator-adapters.js";
+import { appendCollectionCursor, generatorDrain } from "../iterator-adapters.js";
 import { isMimeParamsIterable } from "../builtins/mime.js";
 import { isSearchParamsIterable } from "../builtins/url.js";
 import { dynUndefinedExpr, varRef } from "../../../ir/build.js";
@@ -48,6 +49,9 @@ import {
 import { classGeneratorIterable } from "../class-iterables.js";
 import { iteratorCanStep } from "../iterator-consumption.js";
 import { withoutParentheses } from "../../outer-expressions.js";
+
+import { iterableUnionOf } from "../iterable-values.js";
+import { keyedHelperName } from "../stable-names.js";
 
 /** The arm an EMPTY `[]` literal builds as: `arms`' first array arm, or
  * null when the literal is not empty (an element selects the arm) or no
@@ -774,8 +778,16 @@ export function lowerArrayLiteral(
       // each arm's elements as a number[].
       const indexedArms = indexedUnionArms(lowerer, src.type);
       if (indexedArms) src = lowerIndexedUnionToArray(lowerer, src, indexedArms, locOf(el));
-      // `[...obj]` over a class whose [Symbol.iterator] is a generator
-      // method spreads the generator that method returns.
+      const closed = iterableUnionOf(lowerer, src.type);
+      if (
+        (src.type.kind === "collectionIterator" && src.type.elem === type.elem.kind) ||
+        (closed !== null && closed.gen === null && typeEquals(closed.elem, type.elem))
+      ) {
+        needsStateBuild = true;
+        spreads.push(i);
+        return src;
+      }
+      // A class whose iterator is a genuine generator spreads that value.
       src = classGeneratorIterable(lowerer, src) ?? src;
       // `[...it]` over a generator (or an iterator adapted into one):
       // drain it once, in order, into a fresh element array.
@@ -1009,6 +1021,19 @@ export function lowerArrayLiteral(
   for (let i = 0; i < elems.length; i++) {
     const el = elems[i]!;
     if (spreadSet.has(i)) {
+      const cursor =
+        appendCollectionCursor(lowerer, el, outRef, loc) ??
+        appendClosedIterable(lowerer, el, outRef, expr, loc);
+      if (cursor === null && el.type.kind !== "array")
+        lowerer.unsupported(
+          "SC1090",
+          expr.elements.nodes[i]!,
+          "this iterable spread's destination layout",
+        );
+      if (cursor !== null) {
+        body.push({ kind: "exprStmt", expr: cursor, loc });
+        continue;
+      }
       body.push({
         kind: "exprStmt",
         expr: {
@@ -1043,6 +1068,101 @@ export function lowerArrayLiteral(
     type,
     loc,
   };
+}
+
+/** Write into the destination in source order. A collection snapshot is
+ * the same synchronous, builtin-only read as spreading a bare Map or Set. */
+function appendClosedIterable(
+  lowerer: Lowerer,
+  source: IrExpr,
+  destination: IrExpr,
+  node: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  const info = iterableUnionOf(lowerer, source.type);
+  if (
+    info === null ||
+    info.gen !== null ||
+    destination.type.kind !== "array" ||
+    !typeEquals(info.elem, destination.type.elem)
+  )
+    return null;
+  const outType = destination.type;
+  const key = "appendClosedIterable:" + typeKey(info.type) + ":" + typeKey(outType);
+  let name = lowerer.valueHelpers.get(key);
+  if (name === undefined) {
+    name = keyedHelperName(lowerer, "%iterable.appendClosed", key);
+    const src = varRef("src.0", info.type, loc);
+    const out = varRef("dst.0", outType, loc);
+    const body: IrStmt[] = [];
+    for (let tag = 0; tag < info.arms.length; tag++) {
+      const arm = info.arms[tag]!;
+      const item: IrExpr = {
+        kind: "unionNarrow",
+        unionId: info.unionId,
+        tag,
+        value: src,
+        type: arm,
+        loc,
+      };
+      let append: IrExpr;
+      if (arm.kind === "collectionIterator") {
+        const cursor = appendCollectionCursor(lowerer, item, out, loc);
+        if (!cursor) return null;
+        append = cursor;
+      } else {
+        const array =
+          arm.kind === "array"
+            ? item
+            : arm.kind === "string"
+              ? strCharsCall(item, loc)
+              : lowerCollectionSpread(lowerer, item, node);
+        if (array === null || !typeEquals(array.type, outType)) return null;
+        append = {
+          kind: "arrIntrinsic",
+          method: "pushSpread",
+          receiver: out,
+          args: [array],
+          type: F64,
+          loc,
+        };
+      }
+      body.push({
+        kind: "if",
+        cond: {
+          kind: "unionIsTag",
+          unionId: info.unionId,
+          tag,
+          negated: false,
+          value: src,
+          type: BOOL,
+          loc,
+        },
+        then: [
+          { kind: "exprStmt", expr: append, loc },
+          { kind: "return", value: null, loc },
+        ],
+        else_: null,
+        loc,
+      });
+    }
+    lowerer.valueHelpers.set(key, name);
+    lowerer.liftedFns.push({
+      name,
+      params: [
+        { localId: "src.0", name: "src", type: info.type },
+        { localId: "dst.0", name: "dst", type: outType },
+      ],
+      returnType: VOID,
+      locals: [
+        { id: "src.0", name: "src", type: info.type, mutable: false },
+        { id: "dst.0", name: "dst", type: outType, mutable: false },
+      ],
+      body,
+      loc,
+    });
+  }
+  return { kind: "call", callee: name, args: [source, destination], type: VOID, loc };
 }
 
 /** Build a fixed tuple from positional elements and fixed tuple spreads.

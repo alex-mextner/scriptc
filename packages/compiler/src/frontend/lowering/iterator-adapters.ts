@@ -1,6 +1,8 @@
+import * as ts from "../ts7/adapter.js";
+import { locOf } from "../program.js";
 import { appendElement, optionalElementValue, primitiveElement } from "./array-values.js";
 import { keyedHelperName } from "./stable-names.js";
-import { dynUndefinedExpr, varRef } from "../../ir/build.js";
+import { boolLit, dynUndefinedExpr, numLit, varRef } from "../../ir/build.js";
 import {
   BOOL,
   DYN,
@@ -22,6 +24,202 @@ import { extractIteratorValue, genStep, genValue, stepDrivable } from "./lower-g
 import { lowerSafeIndexRead } from "./array-values.js";
 import { requireLiveBytes } from "./buffers.js";
 import { isSafeToRepeat } from "./expressions/evaluation-safety.js";
+
+/** Synchronous libraries represent a statically known Map/Set iterator as
+ * the existing live cursor rather than a synthetic generator around it. */
+export function lowerLibraryCollectionIteratorCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (
+    lowerer.typeCtx.libraryCollections !== true ||
+    call.questionDotToken ||
+    access.questionDotToken
+  )
+    return null;
+  const member = access.name.text;
+  if (member !== "keys" && member !== "values" && member !== "next") return null;
+  if (!lowerer.isStdlibMember(access)) return null;
+  const loc = locOf(call);
+  const receiverType = lowerer.typeOf(access.expression);
+  const mapped = lowerer.mapTypeOf(receiverType);
+  if (member !== "next") {
+    if (mapped?.kind !== "map" && mapped?.kind !== "set") return null;
+    const resultType = lowerer.mapTypeOf(lowerer.typeOf(call));
+    if (resultType?.kind !== "collectionIterator" || call.arguments.nodes.length !== 0) return null;
+    const receiver = lowerer.lowerExpr(access.expression);
+    if (receiver.type.kind !== "map" && receiver.type.kind !== "set") return null;
+    const element =
+      receiver.type.kind === "set"
+        ? receiver.type.elem
+        : member === "keys"
+          ? receiver.type.key
+          : receiver.type.value;
+    if (element.kind !== resultType.elem) return null;
+    return {
+      kind: "libCall",
+      fn: "dyn.newCollectionIterator",
+      args: [receiver, boolLit(receiver.type.kind === "set", loc), boolLit(member === "keys", loc)],
+      type: resultType,
+      loc,
+    };
+  }
+  if (mapped?.kind !== "collectionIterator") return null;
+  if (call.arguments.nodes.some(ts.isSpreadElement)) return null;
+  const result = lowerer.mapTypeOf(lowerer.typeOf(call));
+  const value =
+    result?.kind === "record"
+      ? lowerer.shapes.get(result.shapeId)?.fields.find((field) => field.name === "value")
+      : null;
+  if (result?.kind !== "record" || !value) return null;
+  const receiver = lowerer.lowerExpr(access.expression);
+  if (receiver.type.kind !== "collectionIterator" || receiver.type.elem !== mapped.elem)
+    return null;
+  const cursorLocal = lowerer.declareHiddenLocal("%collectionCursor", receiver.type);
+  const indexLocal = lowerer.declareHiddenLocal("%collectionIndex", F64);
+  const cursor = varRef(cursorLocal.id, receiver.type, loc);
+  const index = varRef(indexLocal.id, F64, loc);
+  const record = (done: boolean, payload: IrExpr): IrExpr => ({
+    kind: "recordLit",
+    fields: [
+      { name: "done", value: boolLit(done, loc) },
+      { name: "value", value: lowerer.coerceToExpected(payload, value.type) },
+    ],
+    type: result,
+    loc,
+  });
+  const end: IrExpr =
+    value.type.kind === "dyn"
+      ? dynUndefinedExpr(loc)
+      : { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: cursorLocal.id, init: receiver, loc },
+      ...call.arguments.nodes.map((arg): IrStmt => ({
+        kind: "exprStmt",
+        expr: lowerer.lowerExpr(arg),
+        loc: locOf(arg),
+      })),
+      { kind: "varDecl", localId: indexLocal.id, init: stepCollectionCursor(cursor, loc), loc },
+    ],
+    result: {
+      kind: "ternary",
+      cond: { kind: "bin", op: "<", left: index, right: numLit(0, loc), type: BOOL, loc },
+      then: record(true, end),
+      else_: record(false, readCollectionCursor(mapped.elem, cursor, index, loc)),
+      type: result,
+      loc,
+    },
+    type: result,
+    loc,
+  };
+}
+
+function stepCollectionCursor(cursor: IrExpr, loc: SrcLoc): IrExpr {
+  return { kind: "libCall", fn: "dyn.stepCollectionIterator", args: [cursor], type: F64, loc };
+}
+
+function readCollectionCursor(
+  elem: "f64" | "string" | "bool",
+  cursor: IrExpr,
+  index: IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  const type = elem === "f64" ? F64 : elem === "string" ? STRING : BOOL;
+  const fn =
+    elem === "f64"
+      ? "dyn.collectionIteratorNumber"
+      : elem === "string"
+        ? "dyn.collectionIteratorString"
+        : "dyn.collectionIteratorBoolean";
+  return { kind: "libCall", fn, args: [cursor, index], type, loc };
+}
+
+/** A Map/Set iterator has no return method. A jump drops only this local
+ * reference; an alias still resumes the same live cursor. */
+export function walkCollectionCursor(
+  lowerer: Lowerer,
+  source: IrExpr,
+  loc: SrcLoc,
+  body: (value: IrExpr) => IrStmt[],
+  labels?: string[],
+): IrStmt[] | null {
+  if (source.type.kind !== "collectionIterator") return null;
+  const local = lowerer.declareHiddenLocal("%collectionCursor", source.type);
+  const counter = lowerer.declareHiddenLocal("%collectionIndex", F64);
+  counter.mutable = true;
+  return [
+    { kind: "varDecl", localId: local.id, init: source, loc },
+    collectionCursorWalk(source.type, local.id, counter.id, loc, body, labels),
+  ];
+}
+
+function collectionCursorWalk(
+  type: IrType & { kind: "collectionIterator" },
+  cursorId: string,
+  indexId: string,
+  loc: SrcLoc,
+  body: (value: IrExpr) => IrStmt[],
+  labels?: string[],
+): IrStmt {
+  const cursor = varRef(cursorId, type, loc);
+  const index = varRef(indexId, F64, loc);
+  return {
+    kind: "for",
+    init: { kind: "varDecl", localId: indexId, init: stepCollectionCursor(cursor, loc), loc },
+    cond: { kind: "bin", op: ">=", left: index, right: numLit(0, loc), type: BOOL, loc },
+    update: { kind: "assign", localId: indexId, value: stepCollectionCursor(cursor, loc), loc },
+    body: body(readCollectionCursor(type.elem, cursor, index, loc)),
+    ...(labels && { labels }),
+    loc,
+  };
+}
+
+/** Spreading a cursor writes into the literal's existing destination. */
+export function appendCollectionCursor(
+  lowerer: Lowerer,
+  source: IrExpr,
+  destination: IrExpr,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (
+    source.type.kind !== "collectionIterator" ||
+    destination.type.kind !== "array" ||
+    source.type.elem !== destination.type.elem.kind
+  )
+    return null;
+  const cursorT = source.type;
+  const arrayT = destination.type;
+  const key = "appendCollectionCursor:" + typeKey(cursorT) + ":" + typeKey(arrayT);
+  let name = lowerer.valueHelpers.get(key);
+  if (name === undefined) {
+    name = keyedHelperName(lowerer, "%coll.appendCursor", key);
+    lowerer.valueHelpers.set(key, name);
+    const out = varRef("dst.0", arrayT, loc);
+    lowerer.liftedFns.push({
+      name,
+      params: [
+        { localId: "cursor.0", name: "cursor", type: cursorT },
+        { localId: "dst.0", name: "dst", type: arrayT },
+      ],
+      returnType: VOID,
+      locals: [
+        { id: "cursor.0", name: "cursor", type: cursorT, mutable: false },
+        { id: "dst.0", name: "dst", type: arrayT, mutable: false },
+        { id: "index.0", name: "index", type: F64, mutable: true },
+      ],
+      body: [
+        collectionCursorWalk(cursorT, "cursor.0", "index.0", loc, (item) =>
+          appendElement(lowerer, out, item, arrayT.elem, "item.0", loc),
+        ),
+      ],
+      loc,
+    });
+  }
+  return { kind: "call", callee: name, args: [source, destination], type: VOID, loc };
+}
 
 /** The conversion into an iterator-typed slot (a generator type): a
  * checked-dynamic iterator or a generator with other channel types steps

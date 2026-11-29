@@ -318,6 +318,7 @@ export type IrType =
    * digest state owns no script values and cannot participate in a cycle. */
   | { kind: "cryptoHash" }
   | { kind: "cryptoHmac" }
+
   /** Heap, refcounted closure. `rest` marks a variadic function value.
    * `restAbi: "typed"` spells one trailing typed array in `params`; static
    * call sites pack their surplus arguments into it before `callValue`.
@@ -445,7 +446,9 @@ export type IrType =
    * Unlike undefinedT it is JSON-representable: JSON `null` matches a
    * nullT arm in dynCheck, and a null-armed union stringifies as `null`. */
   | { kind: "nullT" }
-  | { kind: "void" }; // return position only
+  | { kind: "void" } // return position only
+  /** A native Map/Set cursor: the existing live, counted iterator value, never a fiber. */
+  | { kind: "collectionIterator"; elem: "f64" | "string" | "bool" };
 
 const POINTER_HANDLE_KINDS = [
   "stats",
@@ -467,6 +470,8 @@ const POINTER_HANDLE_KINDS = [
   "secureCtx",
   "cryptoHash",
   "cryptoHmac",
+
+  "collectionIterator",
   "fsWatcher",
   "watchEvents",
   "statWatcher",
@@ -561,6 +566,8 @@ export const RUNTIME_RC_STEMS: Record<IrType["kind"], string> = {
   secureCtx: "scr_secure_ctx",
   cryptoHash: "scr_crypto_hash",
   cryptoHmac: "scr_crypto_hash",
+
+  collectionIterator: "scr_dyn",
   func: "scr_closure",
   object: "",
   classval: "scr_classobj",
@@ -674,6 +681,15 @@ export const HTTPCLIENTREQ_T: IrType = { kind: "httpClientReq" };
 export const SECURECTX_T: IrType = { kind: "secureCtx" };
 export const CRYPTOHASH_T: IrType = { kind: "cryptoHash" };
 export const CRYPTOHMAC_T: IrType = { kind: "cryptoHmac" };
+
+export type CollectionIteratorType = Extract<IrType, { kind: "collectionIterator" }>;
+export const COLLECTION_ITERATORS: Readonly<
+  Record<CollectionIteratorType["elem"], CollectionIteratorType>
+> = {
+  f64: { kind: "collectionIterator", elem: "f64" },
+  string: { kind: "collectionIterator", elem: "string" },
+  bool: { kind: "collectionIterator", elem: "bool" },
+};
 export const FSWATCHER_T: IrType = { kind: "fsWatcher" };
 export const WATCHEVENTS_T: IrType = { kind: "watchEvents" };
 export const STATWATCHER_T: IrType = { kind: "statWatcher" };
@@ -998,6 +1014,7 @@ export function maybePromiseUnionArmsOk(arms: IrType[]): boolean {
  * canonical) shapeId/unionId, so keys stay finite and comparable. Lives in
  * the IR (not the frontend) because both ends need it. */
 export function typeKey(t: IrType): string {
+  if (t.kind === "collectionIterator") return "collectionIterator:" + t.elem;
   if (HANDLE_KINDS.has(t.kind)) return t.kind;
   switch (t.kind) {
     case "f64":
@@ -1159,6 +1176,8 @@ export function typeEquals(a: IrType, b: IrType): boolean {
       return b.kind === "union" && a.unionId === b.unionId;
     case "promise":
       return b.kind === "promise" && typeEquals(a.inner, b.inner);
+    case "collectionIterator":
+      return b.kind === "collectionIterator" && a.elem === b.elem;
     case "generator":
       return (
         b.kind === "generator" &&

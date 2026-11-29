@@ -1522,6 +1522,12 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.setGeneratorMembers": "scr_dyn_set_generator_members",
   "dyn.iteratorHelperMethod": "scr_dyn_iterator_helper_method",
   "dyn.collectionIteratorIndex": "scr_dyn_collection_iterator_index",
+
+  "dyn.newCollectionIterator": "scr_dyn_new_collection_iterator",
+  "dyn.stepCollectionIterator": "scr_dyn_collection_iterator_index",
+  "dyn.collectionIteratorNumber": "scr_dyn_collection_iterator_number",
+  "dyn.collectionIteratorString": "scr_dyn_collection_iterator_string",
+  "dyn.collectionIteratorBoolean": "scr_dyn_collection_iterator_boolean",
   "dyn.mapSeedEntries": "scr_dyn_map_seed_entries",
   "dyn.mapSeedEntry": "scr_dyn_map_seed_entry",
   "dyn.arrLen": "scr_dyn_arr_len",

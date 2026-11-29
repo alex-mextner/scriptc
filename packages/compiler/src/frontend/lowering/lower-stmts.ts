@@ -439,7 +439,11 @@ import { fenceNodeModuleMutation, isNodeModuleHandle } from "./lower-node-module
 import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
-import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
+import {
+  iterableUnionOf,
+  lowerForOfCollectionCursor,
+  lowerForOfIterable,
+} from "./iterable-values.js";
 import { refuseDefinedEnvWrite } from "./builtins/environment.js";
 
 interface UsingRegistration {
@@ -15190,6 +15194,9 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
   }
   iterSrc ??= stmt.expression;
   let iterable = lowerer.lowerExpr(iterSrc);
+
+  const cursor = lowerForOfCollectionCursor(lowerer, stmt, iterable, labels);
+  if (cursor !== null) return cursor;
   {
     const iterableUnion = iterableUnionOf(lowerer, iterable.type);
     if (iterableUnion)
