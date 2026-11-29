@@ -64,11 +64,10 @@ function _x25_init_user(): number {
     expect(bare).not.toContain("scriptc.init_bodies");
     // The entry evaluates the module and names nothing else: an object whose
     // module values need no runtime links without one.
+    // Its result is whether that evaluation threw; this module's cannot.
     expect(init![0].split("\n").slice(2, -1)).toEqual([
       "  call void @sc_f__x25_main() noinline",
-      "  %exc = call zeroext i1 @scr_exc_pending()",
-      "  %threw = zext i1 %exc to i32",
-      "  ret i32 %threw",
+      "  ret i32 0",
     ]);
     // The entry is the only difference.
     expect(
@@ -76,6 +75,34 @@ function _x25_init_user(): number {
         .replace(`${init![0]}\n\n`, "")
         .replace(`${listed![0]}\n${node![0]}\n`, ""),
     ).toBe(bare);
+
+    // A top level that may throw answers through the pending exception.
+    const throwing = join(dir, "throwing.ts");
+    await writeFile(
+      throwing,
+      `if (Date.now() < 0) throw new RangeError("clock");
+export function one(): number {
+  return 1;
+}
+`,
+    );
+    const thrown = await compile(throwing, {
+      outDir: dir,
+      outPath: join(dir, "throwing.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+      exportInit: "throwing_init",
+    });
+    if (!thrown.ok) throw new Error(thrown.diagnostics.map((d) => d.message).join("\n"));
+    const throwingInit = /^define i32 @throwing_init\(\)[^\n]*\{[\s\S]*?^\}/m.exec(
+      await readFile(join(dir, "throwing.ll"), "utf8"),
+    );
+    expect(throwingInit![0].split("\n").slice(2, -1)).toEqual([
+      "  call void @sc_f__x25_main() noinline",
+      "  %exc = call zeroext i1 @scr_exc_pending()",
+      "  %threw = zext i1 %exc to i32",
+      "  ret i32 %threw",
+    ]);
 
     // A host that calls the initializer first links against the artifact.
     const host = join(dir, "host.ll");
@@ -157,6 +184,9 @@ runs++;
 export function total(): number {
   return TABLE[0]! + TABLE[1]! + TABLE[2]! + runs * 100;
 }
+export function bump(): void {
+  TABLE[0] = TABLE[0]! + 10;
+}
 `,
         failing: `if (Date.now() > 0) throw new RangeError("no clock");
 export function unused(): number {
@@ -186,11 +216,13 @@ export function unused(): number {
 int fine_init(void);
 int failing_init(void);
 double total(void);
+void bump(void);
 bool scr_exc_pending(void);
 int main(void) {
   int fine = fine_init();
   bool after_fine = scr_exc_pending();
   double sum = total();
+  bump();
   int again = fine_init();
   double sum_again = total();
   int failing = failing_init();
@@ -202,9 +234,10 @@ int main(void) {
       const binary = join(dir, "host");
       execFileSync("clang", [host, ...objects, await runtimeArchive(dir), "-o", binary]);
       // fine: 0, nothing pending, the table is made and the top level ran
-      // once; a second call answers 0 and runs nothing again.
+      // once. The host then changes the table through an export; a second
+      // call answers 0 and the change is still there, so nothing ran again.
       // failing: 1, and the exception is the host's to read.
-      expect(execFileSync(binary, { encoding: "utf8" })).toBe("0 0 116 0 116 1 1\n");
+      expect(execFileSync(binary, { encoding: "utf8" })).toBe("0 0 116 0 126 1 1\n");
 
       // The optimizer keeps the list of the initializer's bodies.
       const ll = join(dir, "fine.ll");
