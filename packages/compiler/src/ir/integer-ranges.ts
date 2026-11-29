@@ -234,7 +234,7 @@ export interface IntegerSlotFacts {
    * always throws yields no value. Only modules with int32 array candidates
    * (ir/int32-arrays.ts) set it, so no other program's ranges change. */
   narrowedReads?: boolean;
-  /** Span-attested integer ranges from an proof certificate
+  /** Span-attested integer ranges from a proof certificate
    * (`cert.accesses[].indexRange`), keyed by index expression node. */
   exprRanges?: ReadonlyMap<IrExpr, IntegerRange>;
 }
