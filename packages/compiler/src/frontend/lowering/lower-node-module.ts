@@ -303,7 +303,6 @@ function nodeModuleType(lowerer: Lowerer, node: ts.Expression): boolean {
 }
 
 function nodeModuleTypeOf(lowerer: Lowerer, type: ts.Type): boolean {
-  const mapped = lowerer.mapTypeOf(type);
   const symbol = type.getSymbol();
   if (
     symbol &&
@@ -329,9 +328,14 @@ function nodeModuleTypeOf(lowerer: Lowerer, type: ts.Type): boolean {
       return false;
     });
   if (declaredByModule) return true;
-  if (mapped?.kind !== "f64") return false;
+  // Rendering is one memoized checker answer per type; mapping a type the
+  // memo cannot keep (one that does not map, or maps through the binding
+  // context) walks it again at every property access. Every receiver of a
+  // property access asks this, so the rendering decides first.
   const rendered = lowerer.checker.typeToString(type);
-  return rendered === "ScriptcModule" || rendered === "NodeModule" || rendered === "NodeJS.Module";
+  if (rendered !== "ScriptcModule" && rendered !== "NodeModule" && rendered !== "NodeJS.Module")
+    return false;
+  return lowerer.mapTypeOf(type)?.kind === "f64";
 }
 
 /** `module.exports` used only for its truthiness (the UMD test `typeof

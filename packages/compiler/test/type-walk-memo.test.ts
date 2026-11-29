@@ -301,6 +301,31 @@ describe("a mapping that passes the step limit ends the build with SC2016", () =
     expect(result.warnings).toEqual([]);
   });
 
+  // A property read asks whether its receiver is a Node module object
+  // (lower-node-module.ts) without mapping a receiver arm that does not
+  // render as one. The arm the read's own lowering maps meets the limit
+  // there: the record stays refused, not skipped.
+  test("a property read's receiver arm still meets the limit where its lowering maps it", async () => {
+    configureTypeWalk({ steps: 0 });
+    const program = [
+      "interface Part {",
+      "  weight: number;",
+      "  label: string;",
+      "}",
+      "function weigh(part: Part | undefined): number {",
+      "  return part?.weight ?? 0;",
+      "}",
+      'console.log(weigh({ weight: 3, label: "a" }), weigh(undefined));',
+    ].join("\n");
+    const result = await lower(program);
+    expect(result.errors).toEqual([
+      "SC2016: type 'Part | undefined' cannot be compiled: mapping the types it reaches takes more than 0 steps",
+    ]);
+    configureTypeWalk(DEFAULTS);
+    const shipped = await lower(program);
+    expect(shipped.errors).toEqual([]);
+  });
+
   // Members with their own type parameters are mapped under a context of
   // their own, so the memo shares nothing between them: 2^24 steps here.
   test("a graph the memo does not shorten ends within seconds", async () => {
