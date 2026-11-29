@@ -28,6 +28,31 @@ function firstOf(bytes: Uint8Array): number {
   return total(bytes.subarray(0, 1));
 }
 
+// A finally whose own break and continue override the ones that reach it.
+function overridden(bytes: Uint8Array): number {
+  let n = 0;
+  done: {
+    try {
+      n = 1;
+      break done;
+    } finally {
+      n += bytes.length;
+      // oxlint-disable-next-line no-unsafe-finally
+      break done;
+    }
+  }
+  for (let i = 0; i < 2; i++) {
+    try {
+      continue;
+    } finally {
+      n += bytes[i]!;
+      // oxlint-disable-next-line no-unsafe-finally
+      continue;
+    }
+  }
+  return n;
+}
+
 // A release the caller's body cannot see: the runtime detaches the views.
 function release(handle: number): void {
   bvFree(handle);
@@ -54,6 +79,7 @@ function main(): void {
     firstOf(view),
     dv.getUint16(0, true),
   );
+  console.log(overridden(view));
   release(handle);
   console.log(view.length, tail.length, view.byteLength, tail.byteLength);
   console.log(bvView(handle) === null);

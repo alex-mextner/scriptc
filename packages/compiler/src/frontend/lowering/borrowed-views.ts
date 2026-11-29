@@ -149,7 +149,9 @@ interface Target {
 /** A `finally` the walk is inside: the views `return`s hand back before it
  * runs. */
 interface FinallyFrame {
-  returns: { sources: readonly Source[]; loc: SrcLoc }[];
+  /** Each `return` of a view inside the try or the catch, with the state it
+   * leaves with. */
+  returns: { sources: readonly Source[]; loc: SrcLoc; state: Map<string, Dead> }[];
 }
 
 interface Parent {
@@ -900,12 +902,12 @@ class FunctionCheck {
         return joinAll(exit, target.breaks);
       }
       case "return": {
-        if (stmt.value === null) return null;
-        s = this.evalExpr(stmt.value, s);
-        // The value is handed back after every enclosing `finally` runs.
-        const sources = this.sourcesOf(stmt.value);
-        if (sources.length > 0)
-          for (const frame of this.finallies) frame.returns.push({ sources, loc: stmt.loc });
+        if (stmt.value !== null) s = this.evalExpr(stmt.value, s);
+        // Every enclosing `finally` runs on this state before the value is
+        // handed back.
+        const sources = stmt.value === null ? NONE : this.sourcesOf(stmt.value);
+        if (s !== null)
+          this.finallies.at(-1)?.returns.push({ sources, loc: stmt.loc, state: new Map(s) });
         return null;
       }
       case "throw":
@@ -950,10 +952,12 @@ class FunctionCheck {
     for (const handler of this.handlers) handler.push(new Map(state));
   }
 
-  /** `try`/`catch`/`finally` with its exceptional and abrupt edges: the
-   * handler starts from every state a throw can leave the body with, and a
-   * `break`, `continue` or `return` that leaves through `finally` runs it
-   * before it reaches its target. */
+  /** `try`/`catch`/`finally` with its exceptional and abrupt edges. The
+   * handler starts from every state a throw can leave the body with. The
+   * finally runs once on each completion that reaches it: the normal exit,
+   * each exceptional one, and each `break`, `continue` and `return` taken
+   * inside, which go on to their target only when the finally completes
+   * normally (its own abrupt completion overrides theirs). */
   private runTry(stmt: IrStmt & { kind: "tryCatch" }, state: Map<string, Dead>): State {
     const finallyBody = stmt.finallyBody;
     const frame: FinallyFrame = { returns: [] };
@@ -962,41 +966,54 @@ class FunctionCheck {
       target.breaks.length,
       target.continues.length,
     ]);
-    const thrownStates: State[] = [];
-    this.handlers.push(thrownStates);
+    const tryThrows: State[] = [];
+    this.handlers.push(tryThrows);
     const tried = this.runList(stmt.tryBody, new Map(state));
     this.handlers.pop();
     // The body can throw from its entry or after any event in it.
-    const thrown = joinAll(new Map(state), [...thrownStates, tried]);
-    const caught =
-      stmt.catchBody === null || thrown === null
-        ? null
-        : this.runList(stmt.catchBody, new Map(thrown));
-    const after = stmt.catchBody === null ? tried : join(tried, caught);
+    const thrown = joinAll(new Map(state), tryThrows);
+    let after = tried;
+    let escaping: State = thrown;
+    if (stmt.catchBody !== null) {
+      const catchThrows: State[] = [];
+      this.handlers.push(catchThrows);
+      after = join(after, this.runList(stmt.catchBody, thrown === null ? null : new Map(thrown)));
+      this.handlers.pop();
+      escaping = joinAll(null, catchThrows);
+    }
     if (finallyBody === null) return after;
     this.finallies.pop();
-    // Abrupt exits taken inside run the finally on their way out.
-    this.targets.forEach((target, i) => {
+    // Take the abrupt exits out of their targets: each goes on only once
+    // the finally ran on it.
+    const exits = this.targets.map((target, i) => {
       const [breaks, continues] = marks[i]!;
-      for (let k = breaks; k < target.breaks.length; k++) {
-        const exit = target.breaks[k];
-        target.breaks[k] = exit === null ? null : this.runList(finallyBody, new Map(exit));
-      }
-      for (let k = continues; k < target.continues.length; k++) {
-        const exit = target.continues[k];
-        target.continues[k] = exit === null ? null : this.runList(finallyBody, new Map(exit));
-      }
+      return {
+        target,
+        breaks: target.breaks.splice(breaks),
+        continues: target.continues.splice(continues),
+      };
     });
-    // The finally runs on the normal exit and on every exceptional one; a
-    // `return` inside hands its value back only once the finally ran.
-    const mark = this.events.length;
-    const finished = this.runList(
-      finallyBody,
-      join(after === null ? null : new Map(after), thrown),
-    );
-    for (let i = mark; i < this.events.length; i++) {
-      const event = this.events[i]!;
-      for (const returned of frame.returns) {
+    const runFinally = (entry: State): State =>
+      entry === null ? null : this.runList(finallyBody, new Map(entry));
+    for (const exit of exits) {
+      for (const taken of exit.breaks) {
+        const out = runFinally(taken);
+        if (out !== null) exit.target.breaks.push(out);
+      }
+      for (const taken of exit.continues) {
+        const out = runFinally(taken);
+        if (out !== null) exit.target.continues.push(out);
+      }
+    }
+    // An exception leaves through the finally to the enclosing handlers.
+    this.raise(runFinally(escaping));
+    // A return hands its value back only once the finally ran.
+    const outer = this.finallies.at(-1);
+    for (const returned of frame.returns) {
+      const mark = this.events.length;
+      const out = runFinally(returned.state);
+      for (let i = mark; i < this.events.length; i++) {
+        const event = this.events[i]!;
         const ended = endedBy(returned.sources, event.release);
         if (ended.length > 0)
           this.apply(
@@ -1008,8 +1025,9 @@ class FunctionCheck {
             returned.loc,
           );
       }
+      if (out !== null && outer !== undefined) outer.returns.push({ ...returned, state: out });
     }
-    return after === null ? null : finished;
+    return runFinally(after);
   }
 
   /** A break's target: the labeled statement, or the innermost loop or

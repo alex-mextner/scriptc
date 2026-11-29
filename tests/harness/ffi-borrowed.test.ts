@@ -271,6 +271,25 @@ describe("FFI borrowed-bytes views", () => {
       ].join("\n"),
     ],
     [
+      "read in a finally after its catch released it and returned",
+      "SC5011",
+      [
+        "function read(handle: number): number {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return 0;",
+        "  try {",
+        "    throw new Error('stop');",
+        "  } catch {",
+        "    bvFree(handle);",
+        "    return 0;",
+        "  } finally {",
+        "    console.log(view.length);",
+        "  }",
+        "}",
+        "console.log(read(bvOpen(1)));",
+      ].join("\n"),
+    ],
+    [
       "returned from a try whose finally releases it",
       "SC5011",
       [
