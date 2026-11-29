@@ -33,6 +33,8 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     dynInvoke: options.dynInvoke ?? false,
     ...(options.dynBuffer === true ? { dynBuffer: true } : {}),
     ...(options.dynTier === true ? { dynTier: true } : {}),
+    ...(options.declAdopt === true ? { declAdopt: true } : {}),
+    ...(options.classTestPrototype === true ? { classTestPrototype: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
     ...(options.arrJoinStr === true ? { arrJoinStr: true } : {}),
     // A program that resizes, grows or detaches a buffer names the views

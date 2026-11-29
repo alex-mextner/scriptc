@@ -121,6 +121,8 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.zlib ? ["scr_zlib.c"] : []),
     ...(opts.x509 ? ["scr_x509.c"] : []),
     ...(opts.copying ? ["scr_copying.c"] : []),
+    ...(opts.declAdopt === true ? ["scr_decl_adopt.c"] : []),
+    ...(opts.classTestPrototype === true ? ["scr_dyn_class_test.c"] : []),
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
     ...(opts.arrJoinStr === true ? ["scr_arr_join_str.c"] : []),
   ];

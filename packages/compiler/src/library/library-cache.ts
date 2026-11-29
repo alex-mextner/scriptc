@@ -45,21 +45,7 @@ interface EarlyLibraryCacheStamp {
     semanticIr: CachedLibraryFile | null;
     sources: CachedLibraryFile | null;
   };
-  native: {
-    backend: "llvm";
-    regex: boolean;
-    assert: boolean;
-    inspect: boolean;
-    symbol: boolean;
-    bigint: boolean;
-    searchParams: boolean;
-    emitter: boolean;
-    zlib: boolean;
-    x509: boolean;
-    copying: boolean;
-    textDecoderLegacy: boolean;
-    bigintBytes: boolean;
-  };
+  native: EarlyLibraryNativeFeatures;
   integrity: string;
 }
 
@@ -83,6 +69,9 @@ export interface EarlyLibraryNativeFeatures {
   bigintBytes: boolean;
   /** The kept-source read of a record-to-record conversion
    * (scr_record_source_get.c). Absent (false) otherwise. */
+  /** Shared checked conversions and prototype tests need their synchronous runtime units. */
+  declAdopt?: boolean;
+  classTestPrototype?: boolean;
   recordSourceGet?: boolean;
   /** A join of an array of strings (scr_arr_join_str.c). Absent (false)
    * otherwise. */
@@ -166,7 +155,10 @@ function validNativeFeatures(value: unknown): value is EarlyLibraryNativeFeature
   return validSharedNativeFeatures<EarlyLibraryNativeFeatures>(
     value,
     BOOLEAN_NATIVE_KEYS,
-    (native) => native.buildId === undefined || /^[0-9a-f]{16}$/.test(native.buildId),
+    (native) =>
+      (native.buildId === undefined || /^[0-9a-f]{16}$/.test(native.buildId)) &&
+      (native.declAdopt === undefined || typeof native.declAdopt === "boolean") &&
+      (native.classTestPrototype === undefined || typeof native.classTestPrototype === "boolean"),
   );
 }
 

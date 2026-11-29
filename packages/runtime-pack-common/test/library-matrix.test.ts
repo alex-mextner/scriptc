@@ -102,6 +102,20 @@ test("library flavors keep the typed join of an array of strings", () => {
   }
 });
 
+test.each([
+  ["scr_decl_adopt.c", "declAdopt"],
+  ["scr_dyn_class_test.c", "classTestPrototype"],
+])("library flavors carry %s only when the checked program needs it", (source, predicate) => {
+  for (const optimization of ["release", "dev"]) {
+    for (const mode of ["library", "library-thread"]) {
+      const unit = matrix.flavors[`${mode}-${optimization}`].runtime_units.find(
+        (entry) => entry.source === source,
+      );
+      expect(unit?.predicate).toBe(predicate);
+      expect(unit?.variants.map((variant) => variant.id)).toEqual(["default"]);
+    }
+  }
+});
 test("the young-in nursery collector is an executable-only variant of scr_cycle.c", () => {
   const ids = (units: { source: string; variants: { id: string }[] }[]) =>
     units.find((unit) => unit.source === "scr_cycle.c")!.variants.map((variant) => variant.id);
