@@ -821,7 +821,12 @@ export function halfMoving(): UInt64 { return moving / 2n; }
 export function drop(): void { lower(); }`,
     );
     const outPath = join(dir, "main.ll");
-    const ir = await compile(entry, { outDir: dir, keepExports: true, outputKind: "llvm", outPath });
+    const ir = await compile(entry, {
+      outDir: dir,
+      keepExports: true,
+      outputKind: "llvm",
+      outPath,
+    });
     if (!ir.ok) throw new Error(ir.diagnostics.map((d) => d.message).join("\n"));
     const ll = await readFile(outPath, "utf8");
     // The constant holds a UInt64: its low 64 bits are its value.
@@ -1112,13 +1117,22 @@ export function run(a: Uint8Array, b: Uint8Array, n: number): number {
       ),
     ];
     // Class and record slots start as NULL, even when initialized exactly once.
-    for (const fn of ["control", "readFixed", "read", "readRecord", "afterReassign", "afterEarly"]) {
+    for (const fn of [
+      "control",
+      "readFixed",
+      "read",
+      "readRecord",
+      "afterReassign",
+      "afterEarly",
+    ]) {
       const observed = slots(extractFn(ll, fn));
       expect(observed.length).toBeGreaterThan(0);
-      expect.soft(
-        observed.every((s) => !s[3]!.includes("!invariant.load")),
-        fn,
-      ).toBe(true);
+      expect
+        .soft(
+          observed.every((s) => !s[3]!.includes("!invariant.load")),
+          fn,
+        )
+        .toBe(true);
     }
     const callback = extractFn(ll, "throughCallback");
     const indirect = /call void %\w+\(/.exec(callback);

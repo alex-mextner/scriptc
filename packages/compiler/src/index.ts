@@ -95,16 +95,7 @@ import { frontendProcessExecArgv } from "./frontend-process-args.js";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import {
-  copyFile,
-  mkdir,
-  mkdtemp,
-  readFile,
-  stat,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, stat, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2117,7 +2108,10 @@ async function compileTracked(
       sourceTexts: new Map(),
     };
   }
-  if (opts.artifactOrigins && ((outputKind !== "llvm" && outputKind !== "exe") || opts.ltoExports || opts.strip)) {
+  if (
+    opts.artifactOrigins &&
+    ((outputKind !== "llvm" && outputKind !== "exe") || opts.ltoExports || opts.strip)
+  ) {
     return {
       ok: false,
       diagnostics: [
@@ -3424,4 +3418,3 @@ async function compileLibraryTracked(
     ...(sidecarPath !== undefined ? { sidecarPath } : {}),
   };
 }
-

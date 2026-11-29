@@ -1,19 +1,10 @@
 import { expect, test } from "vitest";
-import {
-  blake3Hex,
-  parseProofCert,
-  PROOF_CERT_SCHEMA,
-  type ProofCert,
-} from "./proof-cert.js";
+import { blake3Hex, parseProofCert, PROOF_CERT_SCHEMA, type ProofCert } from "./proof-cert.js";
 
 test("pure-TS BLAKE3-256 matches official BLAKE3 test vectors across single-block, single-chunk, and multi-chunk inputs", () => {
   // Official BLAKE3 vectors for empty string and "abc"
-  expect(blake3Hex("")).toBe(
-    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
-  );
-  expect(blake3Hex("abc")).toBe(
-    "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
-  );
+  expect(blake3Hex("")).toBe("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+  expect(blake3Hex("abc")).toBe("6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
 
   // Official BLAKE3 reference test vectors (input[i] = i % 251)
   const seq = (len: number): Uint8Array => {
@@ -84,7 +75,9 @@ test("parseProofCert accepts valid scriptc-proof-cert/v1 and fails closed on sch
   }
 
   // Bad schema
-  expect(parseProofCert(JSON.stringify({ ...valid, schema: "scriptc-proof-cert/v2" })).ok).toBe(false);
+  expect(parseProofCert(JSON.stringify({ ...valid, schema: "scriptc-proof-cert/v2" })).ok).toBe(
+    false,
+  );
   // Malformed hex (uppercase)
   expect(
     parseProofCert(

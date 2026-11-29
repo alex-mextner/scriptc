@@ -468,10 +468,7 @@ export function computeMayThrow(
         case "libCall":
           // The may-throw seed hook: throwing library calls (fs.*,
           // json.parse) count exactly like a `throw` statement.
-          if (
-            rec.fn === "bigint.parse" &&
-            rec.args[0]?.kind === "strLit"
-          ) {
+          if (rec.fn === "bigint.parse" && rec.args[0]?.kind === "strLit") {
             try {
               BigInt(rec.args[0].value);
               break;
