@@ -261,7 +261,7 @@ import { matchMapRead, pointerMapGet, type MapReadLifetimes } from "./map-read-l
 import { type MapEntryFusion } from "./map-entry-fusion.js";
 import { type RecordEntryFusion } from "./record-entry-fusion.js";
 import { emitBorrowedFieldSequence, guardedValue } from "./borrowed-receivers.js";
-import { emitBorrowedInputs } from "./borrowed-inputs.js";
+import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
 import { findWalkBorrows, type WalkBorrowHost } from "./walk-borrows.js";
 import { eachNodeOfKinds, IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
 import { lastUseRead } from "./local-extents.js";
@@ -9397,7 +9397,9 @@ export class LlEmitter {
       if (wire === "char*") {
         let ptr: string;
         if (argExpr.kind === "strLit") ptr = this.cstr(argExpr.value);
-        else ptr = this.emitBytesData(this.emitExpr(argExpr).name);
+        // The probe reads the bytes and keeps nothing: the variable's own
+        // reference holds them across the site.
+        else ptr = this.emitBytesData(emitBorrowedInput(this, argExpr).name);
         argVals.push({
           llTy: "ptr",
           val: ptr,
