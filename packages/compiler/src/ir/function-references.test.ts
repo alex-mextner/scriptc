@@ -150,12 +150,15 @@ const FUNCTION_FIELDS: Record<StringFields<Omit<IrFunction, "body">>, Role> = {
   asyncCycleCacheGlobal: "other",
   "params[].name": "other",
   "params[].localId": "other",
+  "params[].defaultOf": "other",
   "locals[].name": "other",
   "locals[].id": "other",
   "captures[].name": "other",
   "captures[].localId": "other",
+  "captures[].defaultOf": "other",
   "classCaptures[].name": "other",
   "classCaptures[].localId": "other",
+  "classCaptures[].defaultOf": "other",
   "generator.tag": "other",
 };
 
@@ -177,6 +180,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "classes[].viewAccessors[].helper": "reference",
   "classes[].localCaptures[].name": "other",
   "classes[].localCaptures[].localId": "other",
+  "classes[].localCaptures[].defaultOf": "other",
   "classes[].symbolFields[].field": "other",
   "classes[].symbolFields[].globalId": "other",
   "classes[].symbolFields[].wellKnown": "other",

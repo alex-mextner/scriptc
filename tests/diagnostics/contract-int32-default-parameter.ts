@@ -30,3 +30,11 @@ function halve(by: Int32 = 8): Int32 {
   return by;
 }
 console.log(halve());
+
+// An optional parameter the program rewrites is not a default: the ternary reads like one, but `p` can hold 1.5.
+function rewritten(rewrite: boolean, p?: number): Int32 {
+  if (rewrite) p = 1.5;
+  const x: Int32 = p === undefined ? 0 : p;
+  return x;
+}
+console.log(rewritten(true), rewritten(false, 3));

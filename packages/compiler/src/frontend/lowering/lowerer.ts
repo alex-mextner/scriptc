@@ -23562,7 +23562,8 @@ export class Lowerer {
         if (undefTag < 0) this.unsupported("SC1090", decl, "this parameter form"); // defensive
         const loc = locOf(decl);
         const slot = this.declareHiddenLocal(name, abi);
-        params.push({ localId: slot.id, name, type: abi });
+        const slotParam: IrParam = { localId: slot.id, name, type: abi };
+        params.push(slotParam);
         const inRef = (): IrExpr => ({ kind: "varRef", localId: slot.id, type: abi, loc });
         if (typeEquals(shape.bodyType, abi)) {
           // The default may ITSELF be undefined (`x = process.env.FOO`):
@@ -23634,6 +23635,7 @@ export class Lowerer {
         // local (tsc separately rejects `x = x`).
         const dflt = defaultValue(decl.initializer, shape.bodyType);
         const body = this.declareLocal(decl.name, name, shape.bodyType, true);
+        slotParam.defaultOf = body.id;
         prologue.push({
           kind: "varDecl",
           localId: body.id,

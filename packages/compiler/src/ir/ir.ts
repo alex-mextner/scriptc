@@ -2448,6 +2448,10 @@ export interface IrParam {
    * names a present element. Specialized calls set it (constant-length
    * clones); every other caller leaves it off. */
   constLength?: number;
+  /** The hidden ABI slot of a defaulted parameter `x: T = e` whose body copy is the local with this id: the lowerer
+   * builds the prologue `const x = slot is undefined ? e : narrow(slot)`, and nothing else sets this. A parameter the
+   * program declared (optional, or a union with undefined) never has it, whatever its uses look like. */
+  defaultOf?: string;
 }
 
 export interface IrGlobal {

@@ -907,21 +907,26 @@ function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   else map.set(key, [value]);
 }
 
-/** The hidden ABI slot of the defaulted parameter whose body local is `bodyLocal`: the lowerer declares it as
- * `const x = slot is undefined ? e : narrow(slot)` first in the function body (lowerer.declareParams), or null
- * when `bodyLocal` is not such a local. */
+/** The hidden ABI slot of the defaulted parameter whose body local is `bodyLocal`, or null when `bodyLocal` is not
+ * the body copy of one. The lowerer marks the slot (`IrParam.defaultOf`) where it builds the prologue
+ * `const x = slot is undefined ? e : narrow(slot)` (lowerer.declareParams); a program's own optional parameter and
+ * a ternary it writes the same way are never marked, so they are not taken for it. The prologue is read for `e`. */
 function defaultedSlot(fn: IrFunction, bodyLocal: string): string | null {
+  const slot = fn.params.find((p) => p.defaultOf === bodyLocal);
+  if (slot === undefined) return null;
   for (const s of fn.body) {
     if (s.kind !== "varDecl" || s.localId !== bodyLocal) continue;
     const init = s.init;
     if (init?.kind !== "ternary" || init.cond.kind !== "unionIsTag" || init.cond.negated)
       return null;
-    if (init.else_.kind !== "unionNarrow") return null;
-    const read = init.else_.value;
+    const read = init.else_.kind === "unionNarrow" ? init.else_.value : null;
     const test = init.cond.value;
-    if (read.kind !== "varRef" || test.kind !== "varRef" || read.localId !== test.localId)
-      return null;
-    return fn.params.some((p) => p.localId === read.localId) ? read.localId : null;
+    return read?.kind === "varRef" &&
+      test.kind === "varRef" &&
+      read.localId === slot.localId &&
+      test.localId === slot.localId
+      ? slot.localId
+      : null;
   }
   return null;
 }

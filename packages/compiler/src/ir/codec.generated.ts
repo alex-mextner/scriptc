@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "946ab4bfc71c2d47";
+export const IR_CODEC_LAYOUT = "12b2bbc3415df43b";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -94,9 +94,9 @@ const KEYS66: readonly string[] = ["name","symbol","library","callbackOperation"
 const KEYS67: readonly string[] = ["buildIdSymbol","abiVersionSymbol","buildId","abiVersion"];
 const KEYS68: readonly string[] = ["sha256","bytes"];
 const KEYS69: readonly string[] = ["sha256","size","reason"];
-const KEYS70: readonly string[] = ["localId","name","type","owned","constLength"];
+const KEYS70: readonly string[] = ["localId","name","type","owned","constLength","defaultOf"];
 const KEYS71: readonly string[] = ["id","name","type","mutable","source","boxed","tdz"];
-const KEYS72: readonly string[] = ["localId","name","type","owned","constLength","slot"];
+const KEYS72: readonly string[] = ["localId","name","type","owned","constLength","defaultOf","slot"];
 const KEYS73: readonly string[] = ["kind","arr","index","loc"];
 const KEYS74: readonly string[] = ["kind","arr","index","value","loc"];
 const KEYS75: readonly string[] = ["kind","arr","length","loc","pop","reserve"];
@@ -1956,6 +1956,11 @@ function encIrParam(w: IrWriter, v: IrParam): void {
     w.byte(1);
     w.num(v.constLength);
   }
+  if (v.defaultOf === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    w.str(v.defaultOf);
+  }
 }
 function decIrParam(r: IrReader): IrParam {
   const f0 = r.str();
@@ -1963,7 +1968,8 @@ function decIrParam(r: IrReader): IrParam {
   const f2 = decIrType(r);
   const f3 = r.tag(2, "IrFunction.params[].owned") === 0 ? undefined : (r.bool() as NonNullable<IrParam["owned"]>);
   const f4 = r.tag(2, "IrFunction.params[].constLength") === 0 ? undefined : r.num();
-  const o: IrParam = { localId: f0, name: f1, type: f2, ...(f3 !== undefined ? { owned: f3 } : {}), ...(f4 !== undefined ? { constLength: f4 } : {}) };
+  const f5 = r.tag(2, "IrFunction.params[].defaultOf") === 0 ? undefined : r.str();
+  const o: IrParam = { localId: f0, name: f1, type: f2, ...(f3 !== undefined ? { owned: f3 } : {}), ...(f4 !== undefined ? { constLength: f4 } : {}), ...(f5 !== undefined ? { defaultOf: f5 } : {}) };
   return o;
 }
 
@@ -2029,6 +2035,11 @@ function encT40(w: IrWriter, v: NonNullable<NonNullable<IrFunction["classCapture
     w.byte(1);
     w.num(v.constLength);
   }
+  if (v.defaultOf === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    w.str(v.defaultOf);
+  }
   w.num(v.slot);
 }
 function decT40(r: IrReader): NonNullable<NonNullable<IrFunction["classCaptures"]>[number]> {
@@ -2037,8 +2048,9 @@ function decT40(r: IrReader): NonNullable<NonNullable<IrFunction["classCaptures"
   const f2 = decIrType(r);
   const f3 = r.tag(2, "IrFunction.classCaptures[].owned") === 0 ? undefined : (r.bool() as NonNullable<NonNullable<NonNullable<IrFunction["classCaptures"]>[number]>["owned"]>);
   const f4 = r.tag(2, "IrFunction.classCaptures[].constLength") === 0 ? undefined : r.num();
-  const f5 = r.num();
-  const o: NonNullable<NonNullable<IrFunction["classCaptures"]>[number]> = { localId: f0, name: f1, type: f2, ...(f3 !== undefined ? { owned: f3 } : {}), ...(f4 !== undefined ? { constLength: f4 } : {}), slot: f5 };
+  const f5 = r.tag(2, "IrFunction.classCaptures[].defaultOf") === 0 ? undefined : r.str();
+  const f6 = r.num();
+  const o: NonNullable<NonNullable<IrFunction["classCaptures"]>[number]> = { localId: f0, name: f1, type: f2, ...(f3 !== undefined ? { owned: f3 } : {}), ...(f4 !== undefined ? { constLength: f4 } : {}), ...(f5 !== undefined ? { defaultOf: f5 } : {}), slot: f6 };
   return o;
 }
 

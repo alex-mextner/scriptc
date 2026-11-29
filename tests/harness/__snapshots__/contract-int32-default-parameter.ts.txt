@@ -42,3 +42,12 @@ contract-int32-default-parameter.ts:29:8 - error SC7002: the value stored into '
   30 |   return by;
 
   hint: make the int32 conversion explicit, for example '(by / 2) | 0', so Node computes the same value
+
+contract-int32-default-parameter.ts:37:20 - error SC7002: the value stored into 'x' (Int32) is not provably an int32: 'p === undefined ? 0 : p'
+
+  36 |   if (rewrite) p = 1.5;
+  37 |   const x: Int32 = p === undefined ? 0 : p;
+     |                    ^~~~~~~~~~~~~~~~~~~~~~~
+  38 |   return x;
+
+  hint: make the int32 conversion explicit, for example '(p === undefined ? 0 : p) | 0', so Node computes the same value
