@@ -51,7 +51,7 @@ import type { InlineUnionFields } from "./inline-unions.js";
 import type { Int32Abi } from "./int32-abi.js";
 import { emitNarrowGuard } from "./narrow-guards.js";
 import { completeRecordLiteral } from "./record-results.js";
-import { boxUInt64, emitUInt64 } from "./uint64-values.js";
+import { boxUInt64, emitUInt64, readsOnlyUInt64, unboxUInt64 } from "./uint64-values.js";
 
 const MAX_ARMS = 16;
 const MAX_SCALAR64_LANES = 6;
@@ -782,9 +782,19 @@ export function emitUnboxedRecordUnionValue(
       const evaluated = new Map<string, LlValue>();
       const words = new Map<string, string>();
       for (const field of expr.value.fields) {
-        if (arm.fieldByName.get(field.name)?.kind === "u64")
-          words.set(field.name, emitUInt64(host, field.value));
-        else evaluated.set(field.name, host.emitExpr(field.value));
+        if (arm.fieldByName.get(field.name)?.kind !== "u64") {
+          evaluated.set(field.name, host.emitExpr(field.value));
+          continue;
+        }
+        // The value is a UInt64; its operands need not be (`BigInt.asUintN(64,
+        // x / y)`). Only a tree of UInt64s is evaluated in 64 bits: any other
+        // is a BigInt the frame releases, narrowed here.
+        words.set(
+          field.name,
+          readsOnlyUInt64(host, field.value)
+            ? emitUInt64(host, field.value)
+            : unboxUInt64(host, host.emitExpr(field.value).name),
+        );
       }
       // All fields succeeded: transfer ownership of refcounted fields into the
       // returned register struct.

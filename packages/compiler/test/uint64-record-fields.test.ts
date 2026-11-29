@@ -41,6 +41,15 @@ function keep(view: DataView, rows: number, want: UInt64): void {
   kept.push(lookup(view, rows, want));
 }
 
+// The operands are plain bigints past 64 bits: only the quotient is a UInt64.
+function ratio(x: bigint, y: bigint): Hit {
+  return { found: true, value: BigInt.asUintN(64, x / y) };
+}
+function quotient(x: bigint, y: bigint): string {
+  const hit = ratio(x, y);
+  return hit.found ? hit.value.toString() : "miss";
+}
+
 const values = [0n, 9007199254740993n, 9223372036854775808n, 18446744073709551615n];
 const view = new DataView(new ArrayBuffer(16 * values.length));
 for (let i = 0; i < values.length; i++) {
@@ -50,6 +59,10 @@ for (let i = 0; i < values.length; i++) {
 console.log(total(view, values.length).toString());
 for (let k = 0; k <= values.length; k++) keep(view, values.length, BigInt(k + 1));
 for (const hit of kept) console.log(hit.found ? hit.value.toString() : "miss");
+console.log(
+  quotient(18446744073709551616n, 18446744073709551616n),
+  quotient(55340232221128654848n, 18446744073709551616n),
+);
 `;
 
 const expected = [
@@ -59,6 +72,7 @@ const expected = [
   "9223372036854775808",
   "18446744073709551615",
   "miss",
+  "1 3",
   "",
 ].join("\n");
 

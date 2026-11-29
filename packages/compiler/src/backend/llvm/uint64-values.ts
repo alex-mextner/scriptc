@@ -222,6 +222,23 @@ export function isUInt64Expr(host: LlvmEmitterContext, e: IrExpr): boolean {
   }
 }
 
+/** Whether evaluating `e` in 64 bits reads only UInt64 values: a UInt64
+ * local or result, a literal in range, or an operator over such operands.
+ * isUInt64Expr also answers true for an operator with one plain bigint
+ * operand, whose 64-bit evaluation takes that operand's low 64 bits; a
+ * plain bigint may be wider (`x / y` with both 2n ** 64n is 1n, and in 64
+ * bits it divides by zero), so a caller that must keep the value exact
+ * computes any other expression as a BigInt and narrows the result. */
+export function readsOnlyUInt64(host: LlvmEmitterContext, e: IrExpr): boolean {
+  const literal = bigintLiteralValue(e);
+  if (literal !== null) return literal >= 0n && literal <= U64_MAX;
+  if (e.kind === "ternary")
+    return readsOnlyUInt64(host, e.then) && readsOnlyUInt64(host, e.else_);
+  if (e.kind !== "libCall") return isUInt64Expr(host, e);
+  const operands = e.fn === "bigint.asUintN" ? e.args.slice(1) : e.args;
+  return isUInt64Expr(host, e) && operands.every((arg) => readsOnlyUInt64(host, arg));
+}
+
 /** Box an unboxed unsigned `i64` into a frame-owned `%ScrBigInt*`. */
 export function boxUInt64(host: LlvmEmitterContext, i64Val: string, type: IrType): LlValue {
   host.declare(`declare ptr @scr_bigint_from_mag64(i64, i1 zeroext)`);

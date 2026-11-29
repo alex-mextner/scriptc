@@ -1393,9 +1393,10 @@ class UInt64Contracts {
     return fields;
   }
 
-  /** Whether `e`, in `fn`, is a UInt64 by the contracts of this pass: the
-   * expressions the backend evaluates as an `i64` (llvm/uint64-values.ts,
-   * isUInt64Expr), and literals in range. */
+  /** Whether `e`, in `fn`, is a UInt64 by the contracts of this pass: a
+   * UInt64 variable, result or member, a literal in range, a value narrowed
+   * to at most 64 bits, or an operator over UInt64 operands. An operator with
+   * a plain bigint operand is not one: that operand may be wider. */
   private isUInt64(fn: IrFunction, e: IrExpr, fields: ReadonlyMap<string, ContractNote>): boolean {
     switch (e.kind) {
       case "varRef":
@@ -1413,7 +1414,7 @@ class UInt64Contracts {
           const bits = e.args[0]?.kind === "numLit" ? e.args[0].value : null;
           return bits !== null && Number.isInteger(bits) && bits >= 1 && bits <= 64;
         }
-        return UINT64_OPERATORS.has(e.fn) && e.args.some((arg) => this.isUInt64(fn, arg, fields));
+        return UINT64_OPERATORS.has(e.fn) && e.args.every((arg) => this.isUInt64(fn, arg, fields));
       }
       default:
         return false;
