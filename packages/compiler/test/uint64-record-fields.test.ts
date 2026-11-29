@@ -282,19 +282,29 @@ function above(u: UInt64, x: number): boolean {
 function truthy(x: number): boolean {
   return BigInt.asUintN(64, BigInt(x)) ? true : false;
 }
+// A right shift only loses bits: it stays in 64 bits by any UInt64 count.
+function lowered(u: UInt64, k: UInt64): number {
+  return Number(u >> k);
+}
 
 const huge: UInt64 = 1073741824n;
 const amounts = [3, 1.5, -1, 18446744073709551616];
 console.log(shifted(3n), attempt(() => String(shifted(huge))), attempt(() => String(unshifted(huge))));
 console.log(amounts.map((x) => attempt(() => converted(x))).join(" "));
 console.log(above(0n, -1), above(0n, 1), truthy(18446744073709551616), truthy(-1));
+const all: UInt64 = 18446744073709551615n;
+console.log(lowered(all, 63n), lowered(all, 64n), lowered(all, 65n), lowered(all, all));
 `;
-    const { stdout } = await build(source, true);
+    const { ll, stdout } = await build(source, true);
+    const shift = fnBody(ll, "lowered");
+    expect(shift).toContain("lshr i64");
+    expect(shift).not.toContain("@scr_bigint_");
     expect(stdout).toBe(
       [
         "8 RangeError RangeError",
         "3 RangeError 18446744073709551615 0",
         "true false false true",
+        "1 0 0 0",
         "",
       ].join("\n"),
     );

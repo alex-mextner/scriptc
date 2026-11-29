@@ -1379,7 +1379,7 @@ class UInt64Contracts {
           "SC7003",
           at,
           `the UInt64 contract on '${note.name}' cannot be checked: a value stored into it here is not a UInt64`,
-          "store a UInt64 variable, parameter, result or member, an unsigned 64-bit literal, or narrow the value with BigInt.asUintN(64, value)",
+          "store a UInt64 variable, parameter or result, an unsigned 64-bit literal, or narrow the value with BigInt.asUintN(64, value)",
         );
       };
       everyStmtList(fn.body, {
