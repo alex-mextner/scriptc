@@ -197,7 +197,12 @@ export function step(n: number): number {
 }
 `,
     );
-    const result = await compile(entry, { outDir: dir, outPath: output, outputKind: "ir", keepExports: true });
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: output,
+      outputKind: "ir",
+      keepExports: true,
+    });
     if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
     const ir = emitLlvmModule(deserializeModule(await readFile(output, "utf8")), {
       ...LINUX,
