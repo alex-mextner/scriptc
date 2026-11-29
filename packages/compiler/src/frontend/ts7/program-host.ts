@@ -1,4 +1,5 @@
 import { ProgramAnalysis } from "../program-analysis.js";
+import type { BorrowedModuleResolver } from "../program.js";
 import { isBundledLibraryFile } from "../default-library.js";
 import { InternalCompilerError } from "../../errors.js";
 /* Shared program lifecycle over the native TypeScript server API.
@@ -424,6 +425,8 @@ export class Ts7Host {
  * releases the snapshot (and the host, when this program spawned it). */
 export class Ts7Program {
   readonly analysis = new ProgramAnalysis();
+  /** The resolver a frontend borrowed with this program; its release clears it. */
+  borrowedModuleResolver: BorrowedModuleResolver | undefined = undefined;
   /** See Ts7Host#aliasMembers: the answers this program shares with every
    * other program of the same host load. */
   readonly aliasMembers: Ts7Host["aliasMembers"];

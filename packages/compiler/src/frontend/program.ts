@@ -7093,20 +7093,19 @@ export type BorrowedModuleResolver = (
   resolutionKind: "import" | "require" | "runtime",
 ) => ts.SourceFile | null;
 
-const borrowedModuleResolvers = new WeakMap<ts.Program, BorrowedModuleResolver>();
-
 export function borrowModuleResolution(
   program: ts.Program,
   resolver: BorrowedModuleResolver,
 ): () => void {
-  if (borrowedModuleResolvers.has(program))
+  if (program.borrowedModuleResolver !== undefined) {
     throw new Error("TypeScript program is already borrowed");
-  borrowedModuleResolvers.set(program, resolver);
+  }
+  program.borrowedModuleResolver = resolver;
   let active = true;
   return () => {
     if (!active) return;
     active = false;
-    borrowedModuleResolvers.delete(program);
+    program.borrowedModuleResolver = undefined;
   };
 }
 /** Undefined means ordinary Scriptc resolution; null is the borrower's
@@ -7118,7 +7117,7 @@ export function resolveBorrowedModule(
   specifier: string,
   kind: "import" | "require" | "runtime",
 ): ts.SourceFile | null | undefined {
-  const resolver = borrowedModuleResolvers.get(program);
+  const resolver = program.borrowedModuleResolver;
   return resolver === undefined ? undefined : resolver(from, specifier, kind);
 }
 /** Resolves an import specifier from `from` to a source file of the
