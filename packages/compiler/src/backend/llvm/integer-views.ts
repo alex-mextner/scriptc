@@ -37,7 +37,7 @@ export function findIntegerViews(
     [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
   );
   // Start with the original demand. A guard can remove it only if every
-  // other loop read is a plain numeric comparison. Unknown consumers keep
+  // other read in the function is a plain numeric comparison. Unknown consumers keep
   // the view; this proof does not need a list of lowering intrinsics.
   let guardedOnly: Set<string> | undefined;
   if (finiteU32Inputs?.size) {
@@ -56,14 +56,14 @@ export function findIntegerViews(
     if (!value || !bitwiseValue(value)) nonBitwise.add(localId);
   };
   const expr = (node: IrExpr): boolean => {
-    if (guardedOnly?.size && loopDepth > 0 && node.kind === "varRef" && !finiteU32Inputs?.has(node))
+    if (guardedOnly?.size && node.kind === "varRef" && !finiteU32Inputs?.has(node))
       guardedOnly.delete(node.localId);
     if (node.kind === "assignExpr") stored(node.localId, node.value);
     else if (node.kind === "incDec") nonBitwise.add(node.localId);
-    else if (loopDepth > 0 && node.kind === "bin" && COMPARES.has(node.op)) {
+    else if (node.kind === "bin" && COMPARES.has(node.op)) {
       for (const side of [node.left, node.right]) {
         if (side.kind !== "varRef" || side.type.kind !== "f64") continue;
-        compared.add(side.localId);
+        if (loopDepth > 0) compared.add(side.localId);
         // A direct comparison can spend the eager word too, for example a
         // charCodeAt local compared to a literal. Ask its existing range
         // owner; if demand is unknown, keep the view.
