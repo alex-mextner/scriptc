@@ -1,0 +1,35 @@
+runtime-symbol-brands.ts:7:10 - error SC2022: values of type 'Tagged' cannot be compiled: its brand member '[TAG]' is keyed by a symbol with a run-time value, and no record representation holds a symbol-keyed member
+
+  6 | type Tagged = { readonly [TAG]: true } & { readonly k: string };
+  7 | function tag(k: string): Tagged {
+    |          ^~~
+  8 |   return { [TAG]: true, k };
+
+  hint: declare the brand's key without a value ('declare const TAG: unique symbol') when the brand is a type-level marker, or carry the distinction the brand tests in a class or a discriminant field
+
+runtime-symbol-brands.ts:10:13 - error SC2004: uses of 'tag' inherit the blocker on its declaration
+
+   9 | }
+  10 | console.log(tag("a").k);
+     |             ^~~
+  11 | 
+
+  hint: the declaration of 'tag' did not compile — fix the diagnostic reported there and these sites clear with it
+
+runtime-symbol-brands.ts:13:16 - error SC2022: values of type 'Tagged' cannot be compiled: its brand member '[TAG]' is keyed by a symbol with a run-time value, and no record representation holds a symbol-keyed member
+
+  12 | // The same brand on one arm of a union names that arm.
+  13 | function label(value: Tagged | string): string {
+     |                ^~~~~
+  14 |   return typeof value === "string" ? value : value.k;
+
+  hint: declare the brand's key without a value ('declare const TAG: unique symbol') when the brand is a type-level marker, or carry the distinction the brand tests in a class or a discriminant field
+
+runtime-symbol-brands.ts:16:13 - error SC2004: uses of 'label' inherit the blocker on its declaration
+
+  15 | }
+  16 | console.log(label("b"));
+     |             ^~~~~
+  17 | 
+
+  hint: the declaration of 'label' did not compile — fix the diagnostic reported there and these sites clear with it

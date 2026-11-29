@@ -31,6 +31,7 @@ import {
   type IrRecordShape,
   type IrStmt,
   type IrType,
+  type IrUnionDef,
   RUNTIME_ERROR_CLASSES,
   STRING,
   type SrcLoc,
@@ -69,6 +70,11 @@ import { MUTABLE_BUFFER_MEMBERS } from "../buffers.js";
 import { stringPropertyKey } from "../lower-exprs.js";
 import { isSafeToDiscard, isSafeToRepeat } from "./evaluation-safety.js";
 import { inOperatorTypeError, isPrimitiveValueType, throwAfterEach } from "../primitive-throws.js";
+import {
+  classSymbolKeyOf,
+  symbolFieldDisplayName,
+  wellKnownSymbolOfField,
+} from "../symbol-fields.js";
 import { partialFieldPresence } from "../partial-assertions.js";
 import {
   classDeclaresHasInstanceHook,
@@ -508,34 +514,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     const value = lowerer.lowerExpr(expr.left);
     if (value.type.kind === "union") {
       const union = lowerer.unions.get(value.type.unionId);
-      if (union) {
-        const local = lowerer.declareHiddenLocal("%collectionTest", value.type);
-        const reference = varRef(local.id, value.type, loc);
-        let result: IrExpr = { kind: "boolLit", value: false, type: BOOL, loc };
-        union.arms.forEach((arm, tag) => {
-          if (arm.kind !== collection) return;
-          const test: IrExpr = {
-            kind: "unionIsTag",
-            unionId: union.id,
-            value: reference,
-            tag,
-            negated: false,
-            type: BOOL,
-            loc,
-          };
-          result =
-            result.kind === "boolLit"
-              ? test
-              : { kind: "logical", op: "||", left: result, right: test, type: BOOL, loc };
-        });
-        return {
-          kind: "seqExpr",
-          stmts: [{ kind: "varDecl", localId: local.id, init: value, loc }],
-          result,
-          type: BOOL,
-          loc,
-        };
-      }
+      if (union)
+        return armTagInstanceOf(lowerer, value, union, (arm) => arm.kind === collection, loc);
     }
     if (value.type.kind === "dyn")
       return {
@@ -832,6 +812,19 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         const left = lowerer.lowerExpr(expr.left);
         if (left.type.kind === "dyn") {
           return { kind: "dynTest", test: "bytes", bytesElem: elem, value: left, type: BOOL, loc };
+        }
+        // A union whose every arm is a byte view or a kind that is never one
+        // answers by its runtime tag, reading the active arm in place.
+        if (left.type.kind === "union") {
+          const union = lowerer.unions.get(left.type.unionId);
+          if (union?.arms.every((arm) => arm.kind === "bytes" || NEVER_BYTES_KINDS.has(arm.kind)))
+            return armTagInstanceOf(
+              lowerer,
+              left,
+              union,
+              (arm) => arm.kind === "bytes" && arm.elem === elem,
+              loc,
+            );
         }
         return {
           kind: "dynTest",
@@ -1458,7 +1451,9 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     // Records, arrays and scalar values are no instances of a class that
     // does not extend Array (lowerArrayClassInstanceOf tests the classes
     // that do), and neither is a promise: every compiled promise is the
-    // standard library's own, and no program class extends it. Dynamic/opaque
+    // standard library's own, and no program class extends it. A native
+    // byte view, Map or Set is no instance of a program class either: an
+    // instance of a class extending one is a class arm. Dynamic/opaque
     // runtime objects keep their existing instanceof fences.
     if (
       arms?.every(
@@ -1467,6 +1462,9 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
           arm.kind === "promise" ||
           arm.kind === "record" ||
           arm.kind === "array" ||
+          arm.kind === "bytes" ||
+          arm.kind === "map" ||
+          arm.kind === "set" ||
           arm.kind === "f64" ||
           arm.kind === "string" ||
           arm.kind === "bool" ||
@@ -2897,6 +2895,10 @@ export function lowerInExpression(
         }
       }
     }
+    {
+      const folded = programSymbolInUnion(lowerer, expr, loc);
+      if (folded !== null) return folded;
+    }
     // A runtime key over a CHECKED-DYNAMIC receiver (`name in
     // agent.sockets` — both sides computed; the checker may type the
     // receiver as a Dict while the VALUE lives in the checked-dynamic tree, so the
@@ -4063,3 +4065,149 @@ const NEVER_PROMISE_KINDS: ReadonlySet<IrType["kind"]> = new Set([
   "nullT",
   "undefinedT",
 ]);
+
+/** Arm kinds whose values are never typed-array views: a union of these and
+ * byte arms answers `instanceof <TypedArray>` by its tag alone. A program
+ * class arm is one of them: no class lowers with a typed array as its base
+ * (ClassInfo's builtin roots are the Error, emitter, stream, event, Date and
+ * Array families). */
+const NEVER_BYTES_KINDS: ReadonlySet<IrType["kind"]> = new Set([
+  "object",
+  "record",
+  "array",
+  "string",
+  "f64",
+  "bool",
+  "bigint",
+  "date",
+  "map",
+  "set",
+  "regex",
+  "symbol",
+  "promise",
+  "nullT",
+  "undefinedT",
+]);
+
+/** `u instanceof C` over a union whose arms decide the answer by their kind:
+ * the operand is evaluated once into a hidden local, and the answer is
+ * whether its active tag is one of the arms `isInstance` accepts. No arm is
+ * read or converted, so no value is built. */
+function armTagInstanceOf(
+  lowerer: Lowerer,
+  value: IrExpr,
+  union: IrUnionDef,
+  isInstance: (arm: IrType) => boolean,
+  loc: SrcLoc,
+): IrExpr {
+  const local = lowerer.declareHiddenLocal("%instanceOfTag", value.type);
+  const reference = varRef(local.id, value.type, loc);
+  let result: IrExpr = { kind: "boolLit", value: false, type: BOOL, loc };
+  union.arms.forEach((arm, tag) => {
+    if (!isInstance(arm)) return;
+    const test: IrExpr = {
+      kind: "unionIsTag",
+      unionId: union.id,
+      value: reference,
+      tag,
+      negated: false,
+      type: BOOL,
+      loc,
+    };
+    result =
+      result.kind === "boolLit"
+        ? test
+        : { kind: "logical", op: "||", left: result, right: test, type: BOOL, loc };
+  });
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: local.id, init: value, loc }],
+    result,
+    type: BOOL,
+    loc,
+  };
+}
+
+/** Arm kinds whose values hold no property keyed by a program symbol: a
+ * record shape has no symbol-keyed field (a brand whose key has a run-time
+ * value is refused, SC2022), and the standard prototypes of arrays, byte
+ * views, Maps, Sets, dates and regexes carry only well-known symbols. */
+const NO_PROGRAM_SYMBOL_KINDS: ReadonlySet<IrType["kind"]> = new Set([
+  "record",
+  "array",
+  "bytes",
+  "map",
+  "set",
+  "date",
+  "regex",
+]);
+
+/** `KEY in u` with a module symbol `KEY` (a `Symbol()`/`Symbol.for()`
+ * constant, never a well-known symbol) over a union whose arms are such
+ * objects or primitives: answered by the active tag. An object arm answers
+ * false; a primitive arm throws the `in` operator's TypeError, as Node does.
+ * The key is a constant, so only the receiver is evaluated, once. A
+ * registry key Node names (`Symbol.for("nodejs.…")`) is excluded: Node's
+ * own prototypes carry those (Buffer.prototype holds
+ * `nodejs.util.inspect.custom`). Null when the key or an arm falls outside
+ * these rules. */
+function programSymbolInUnion(
+  lowerer: Lowerer,
+  expr: ts.BinaryExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  const keyNode = withoutParentheses(expr.left);
+  if (!ts.isIdentifier(keyNode) && !ts.isPropertyAccessExpression(keyNode)) return null;
+  if (!(lowerer.typeOf(keyNode).flags & ts.TypeFlags.UniqueESSymbol)) return null;
+  const key = classSymbolKeyOf(lowerer, keyNode);
+  if (key === null || wellKnownSymbolOfField(key.fieldName) !== null) return null;
+  const display = symbolFieldDisplayName(key.fieldName);
+  const description = display.slice("Symbol(".length, -")".length);
+  if (
+    description.startsWith("nodejs.") &&
+    lowerer.registeredClassSymbols.get(description) === key.identity
+  )
+    return null;
+  const receiver = tryLowerExpression(lowerer, expr.right);
+  if (receiver === null || receiver.type.kind !== "union") return null;
+  const union = lowerer.unions.get(receiver.type.unionId);
+  if (
+    !union?.arms.every((arm) => NO_PROGRAM_SYMBOL_KINDS.has(arm.kind) || isPrimitiveValueType(arm))
+  )
+    return null;
+  const local = lowerer.declareHiddenLocal("%inReceiver", receiver.type);
+  const reference = varRef(local.id, receiver.type, loc);
+  let result: IrExpr = { kind: "boolLit", value: false, type: BOOL, loc };
+  union.arms.forEach((arm, tag) => {
+    if (!isPrimitiveValueType(arm)) return;
+    result = {
+      kind: "ternary",
+      cond: {
+        kind: "unionIsTag",
+        unionId: union.id,
+        tag,
+        negated: false,
+        value: reference,
+        type: BOOL,
+        loc,
+      },
+      then: inOperatorTypeError(
+        lowerer,
+        display,
+        { kind: "unionNarrow", unionId: union.id, tag, value: reference, type: arm, loc },
+        BOOL,
+        loc,
+      ),
+      else_: result,
+      type: BOOL,
+      loc,
+    };
+  });
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: local.id, init: receiver, loc }],
+    result,
+    type: BOOL,
+    loc,
+  };
+}

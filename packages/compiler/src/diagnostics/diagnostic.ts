@@ -215,7 +215,8 @@ export type TypeFailureFamily =
   | "thenable"
   | "record-member"
   | "unsupported"
-  | "dyn-field-policy";
+  | "dyn-field-policy"
+  | "runtime-symbol-brand";
 
 /** A type failure's structured payload: what the commit points of the
  * localized-failure design inspect (PoisonError.failure carries the same
@@ -1713,6 +1714,22 @@ export function intersectionTypeDiag(typeText: string, loc: SrcLoc): ScrDiagnost
     loc,
     milestone: "M2",
     hint: "restate the intersection as a single interface or type literal with the combined members; mixin-produced intersections compile where the mixin chain pins one instantiation",
+  };
+}
+
+/** An object type carrying a symbol brand whose key has a run-time value
+ * (`T & { readonly [DYN]: true }` over `const DYN = Symbol.for(...)`). The
+ * brand is a real property of the value, which `DYN in v` reads, and a
+ * record shape holds no symbol-keyed member: erasing it would answer such
+ * tests wrongly, so the type is refused. A brand over a key declared without
+ * a value (`declare const BRAND: unique symbol`) is phantom and erased. */
+export function runtimeSymbolBrandDiag(typeText: string, key: string, loc: SrcLoc): ScrDiagnostic {
+  return {
+    code: "SC2022",
+    message: `values of type '${typeText}' cannot be compiled: its brand member '[${key}]' is keyed by a symbol with a run-time value, and no record representation holds a symbol-keyed member`,
+    loc,
+    milestone: "M2",
+    hint: `declare the brand's key without a value ('declare const ${key}: unique symbol') when the brand is a type-level marker, or carry the distinction the brand tests in a class or a discriminant field`,
   };
 }
 

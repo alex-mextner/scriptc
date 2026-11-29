@@ -393,6 +393,7 @@ import {
   nodeValueDiag,
   indexSignatureTypeDiag,
   intersectionTypeDiag,
+  runtimeSymbolBrandDiag,
   noLoweringDiag,
   nodeIslandNativeUseDiag,
   nodeIslandWorkerInstanceDiag,
@@ -510,6 +511,7 @@ import {
   type TypeMapperCtx,
   UnionRegistry,
   withUndefinedArm as withUndefinedArmCanonical,
+  runtimeSymbolBrandKey,
 } from "../type-mapper.js";
 import {
   type CompoundOp,
@@ -18057,6 +18059,19 @@ export class Lowerer {
         "overloads",
         overloadedSignatureTypeDiag(this.checker.typeToString(type), locOf(node)),
       );
+    }
+    // A run-time SYMBOL BRAND (SC2022), on the type or one of its union arms:
+    // the brand is a property of the value no record holds, never erased
+    // and never degraded to the checked dynamic.
+    for (const part of widened.isUnionType() ? ts.constituentTypes(widened) : [widened]) {
+      const key = runtimeSymbolBrandKey(part, this.checker);
+      if (key !== null)
+        this.typeFail(
+          node,
+          type,
+          "runtime-symbol-brand",
+          runtimeSymbolBrandDiag(this.checker.typeToString(part), key, locOf(node)),
+        );
     }
     // INTERSECTIONS that resolved to no lowering (SC2008). The ones that
     // compile never get here: member intersections intern through the

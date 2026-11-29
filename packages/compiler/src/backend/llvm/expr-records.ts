@@ -66,9 +66,16 @@ export function emitUnionWiden(
  * and no payload is retained. The operand is a whole-value use in every
  * lifetime analysis, so it is never a stack box. Two pointer unions of one
  * encoding share the pointer the same way. A pointer union on only one
- * side, pointer unions whose encodings differ for an arm the value may
- * hold, or a source union whose boxes a checked-dynamic cast has cached (and
- * refreshes in place), rebuild each listed arm instead. */
+ * side, or pointer unions whose encodings differ for an arm the value may
+ * hold, rebuild each listed arm instead. So does a narrowing retype of a
+ * source union whose boxes a checked-dynamic cast has cached: the cast
+ * refreshes a cached box in place, and the refreshed tag may name an arm
+ * the target lacks. A retype that lists every source arm (a widening such
+ * as `T` to `T | undefined`) shares the box even then, since whatever
+ * source tag a refresh writes names the same arm in the target; the
+ * target's boxes may then be refreshed too, so the widening sets the
+ * target's flag whenever the source's is set, and a later narrowing of the
+ * target rebuilds. */
 export function emitUnionRetype(
   host: LlvmEmitterContext,
   e: IrExpr & { kind: "unionRetype" },
@@ -102,6 +109,22 @@ export function emitUnionRetype(
     return host.own({ name: rebuildRetype(host, value.name, e), type: e.type });
   }
   if (from || to) return host.own({ name: rebuildRetype(host, value.name, e), type: e.type });
+  const sourceArms = host.unionsById.get(e.fromId)?.arms.length;
+  if (sourceArms !== undefined && new Set(e.tags).size === sourceArms) {
+    const B = host.B;
+    const flag = B.tmp(),
+      refreshed = B.tmp();
+    B.line(`${flag} = load i8, ptr ${host.retypeGuardRef(e.fromId)}`);
+    B.line(`${refreshed} = icmp ne i8 ${flag}, 0`);
+    const mark = B.newLabel("retype.mark"),
+      shared = B.newLabel("retype.shared");
+    B.condBr(refreshed, mark, shared);
+    B.startBlock(mark);
+    B.line(`store i8 1, ptr ${host.retypeGuardRef(e.unionId)}`);
+    B.br(shared);
+    B.startBlock(shared);
+    return host.own({ name: value.name, type: e.type });
+  }
   const B = host.B;
   const slot = B.slot();
   B.entryAllocas.push(`${slot} = alloca ptr`);

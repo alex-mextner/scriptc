@@ -4262,10 +4262,14 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // values are T's.
   const noInferSource = noInferSourceType(type);
   if (noInferSource !== null) return mapType(noInferSource, ctx);
-  // phantom aspect brands (`T & { readonly __aspects: ... }`, e.g.
-  // `MinByteLength<DataView, 8>`, `NonEmpty<Uint8Array>`, `Pow2Length<Int32Array>`):
-  // the brand object carries only `__*` type-level markers and does not
-  // exist at run time, so the value rides `T`'s native representation.
+  // Phantom aspect brands (`T & { readonly __aspects: ... }`, e.g.
+  // `MinByteLength<DataView, 8>`, `NonEmpty<Uint8Array>`, `Pow2Length<Int32Array>`)
+  // and ambient symbol brands (`T & { readonly [BRAND]: true }` over a `declare
+  // const BRAND: unique symbol`): the brand object does not exist at run time,
+  // so the value rides `T`'s native representation. A symbol brand whose key
+  // has a run-time value exists on the value and no representation holds it:
+  // no mapping (runtimeSymbolBrandDiag names it).
+  if (runtimeSymbolBrandKey(type, checker) !== null) return null;
   const unbrandedAspect = stripPhantomAspectBrand(type, checker);
   if (unbrandedAspect !== null) return mapType(unbrandedAspect, ctx);
   // Inside an erased generic signature or body, every type that mentions
@@ -10746,11 +10750,11 @@ function mapErrorMetadataIntersection(type: ts.Type, ctx: TypeMapperCtx): IrType
  * with a class identity, call/construct/index signature, accessor, or a
  * non-literal value field might describe runtime behavior, so it retains the
  * SC2008 refusal instead of borrowing the primitive representation. */
-/** Whether `part` is a pure phantom brand object type (unique-symbol brand
- * properties `__@...` or double-underscore phantom tag properties `__*` with no
- * call/construct/index signatures, no class identity, and no accessors). Never
- * strips objects with real data fields. */
-function isPhantomBrandObject(part: ts.Type, checker: ts.TypeChecker): boolean {
+/** Whether `part` is shaped like a brand object: every member is a
+ * double-underscore tag property (`__*`) or a symbol-keyed property
+ * (`__@...`), with no call/construct/index signatures, no class identity,
+ * and no accessors. Never matches objects with real data fields. */
+function isBrandObject(part: ts.Type, checker: ts.TypeChecker): boolean {
   if ((part.flags & ts.TypeFlags.Object) === 0) return false;
   const sym = part.getSymbol();
   if (sym !== undefined && (sym.flags & ts.SymbolFlags.Class) !== 0) return false;
@@ -10763,13 +10767,77 @@ function isPhantomBrandObject(part: ts.Type, checker: ts.TypeChecker): boolean {
   }
   const props = checker.getPropertiesOfType(part);
   if (props.length === 0) return false;
-  return props.every((prop) => {
-    if ((prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0) {
-      return false;
+  return props.every(
+    (prop) =>
+      (prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) === 0 &&
+      ts.symbolName(prop).startsWith("__"),
+  );
+}
+
+/** Whether `part` is a pure phantom brand object type: a brand object whose
+ * every symbol-keyed member names its key by a variable without a run-time
+ * value (`declare const BRAND: unique symbol`). A brand member is phantom
+ * exactly when its key has no run-time value, so no value can hold it; a
+ * key with a value (`const DYN: unique symbol = Symbol.for(...)`) names a
+ * property the program writes and tests (`DYN in v`), which an erased
+ * representation would answer wrongly. */
+function isPhantomBrandObject(part: ts.Type, checker: ts.TypeChecker): boolean {
+  return (
+    isBrandObject(part, checker) &&
+    checker
+      .getPropertiesOfType(part)
+      .every(
+        (prop) =>
+          !ts.symbolName(prop).startsWith("__@") ||
+          symbolBrandKey(prop, checker)?.runtime === false,
+      )
+  );
+}
+
+/** The program variable that keys the symbol-keyed property `prop`, and
+ * whether it has a run-time value (an initializer). Null when a declaration
+ * names its key otherwise (a well-known symbol, a computed expression), or
+ * the declarations disagree. */
+function symbolBrandKey(
+  prop: ts.Symbol,
+  checker: ts.TypeChecker,
+): { name: string; runtime: boolean } | null {
+  let found: { name: string; runtime: boolean } | null = null;
+  for (const declaration of prop.declarations) {
+    const name =
+      ts.isPropertySignatureDeclaration(declaration) || ts.isPropertyAssignment(declaration)
+        ? declaration.name
+        : undefined;
+    if (!ts.isComputedPropertyName(name) || !ts.isIdentifier(name.expression)) return null;
+    let key = checker.getSymbolAtLocation(name.expression);
+    if (key !== undefined && key.flags & ts.SymbolFlags.Alias) key = checker.getAliasedSymbol(key);
+    const variable = key?.valueDeclaration;
+    if (variable === undefined || !ts.isVariableDeclaration(variable)) return null;
+    const runtime = variable.initializer !== undefined;
+    if (found !== null && found.runtime !== runtime) return null;
+    found = { name: name.expression.text, runtime };
+  }
+  return found;
+}
+
+/** The key of a run-time symbol brand an object type carries: an
+ * intersection part shaped like a brand object with a member whose symbol
+ * key has a run-time value. No record representation holds such a member
+ * (record shapes have no symbol-keyed fields), so such a type is refused
+ * rather than erased. A primitive part cannot hold any property, so a
+ * primitive brand stays the primitive's. Null when `type` carries none. */
+export function runtimeSymbolBrandKey(type: ts.Type, checker: ts.TypeChecker): string | null {
+  if (!type.isIntersectionType()) return null;
+  const parts = ts.constituentTypes(type);
+  if (parts.some((part) => (part.flags & ts.TypeFlags.Object) === 0)) return null;
+  for (const part of parts) {
+    if (!isBrandObject(part, checker)) continue;
+    for (const prop of checker.getPropertiesOfType(part)) {
+      const key = ts.symbolName(prop).startsWith("__@") ? symbolBrandKey(prop, checker) : null;
+      if (key?.runtime === true) return key.name;
     }
-    const name = ts.symbolName(prop);
-    return name.startsWith("__");
-  });
+  }
+  return null;
 }
 
 /** Unwrap phantom brand intersections such as

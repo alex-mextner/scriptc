@@ -183,6 +183,66 @@ test("a nullable-pointer source rebuilds the target box", () => {
   expect(retag).not.toContain("retype.share");
 });
 
+test("a widening that shares a refreshable box makes its target's narrowings rebuild", () => {
+  // S = [A, B] widens to W = [A, B, C] sharing the box, and W narrows to
+  // N = [A, D] listing only A. If a cast cache later refreshes the S box
+  // from A to B (tag 1), N must not still share it: tag 1 is D in N.
+  const shape = (id: string): IrType => ({ kind: "record", shapeId: id });
+  const [a, b, c, d] = ["a", "b", "c", "d"].map(shape);
+  const union = (id: string): IrType => ({ kind: "union", unionId: id });
+  const convert = (name: string, from: string, to: string, tags: number[]): IrFunction => ({
+    name,
+    params: [{ localId: "u", name: "u", type: union(from) }],
+    returnType: union(to),
+    locals: [{ id: "u", name: "u", type: union(from), mutable: false }],
+    body: [
+      {
+        kind: "return",
+        value: {
+          kind: "unionRetype",
+          fromId: from,
+          unionId: to,
+          tags,
+          value: ref("u", union(from)),
+          type: union(to),
+          loc,
+        },
+        loc,
+      },
+    ],
+    loc,
+  });
+  const main: IrFunction = {
+    name: "main",
+    params: [],
+    returnType: VOID,
+    locals: [],
+    body: [],
+    loc,
+  };
+  const ir = emit({
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    records: ["a", "b", "c", "d"].map((id) => ({ id, fields: [{ name: id, type: F64 }] })),
+    unions: [
+      { id: "S", arms: [a!, b!] },
+      { id: "W", arms: [a!, b!, c!] },
+      { id: "N", arms: [a!, d!] },
+    ],
+    functions: [main, convert("widen", "S", "W", [0, 1]), convert("narrow", "W", "N", [0])],
+  });
+  const guard = (id: string): string =>
+    new RegExp(`^@(sc_retype_guard_\\d+) = internal global i8 0 ; ${id} boxes`, "m").exec(ir)![1]!;
+  const widen = body(ir, "sc_bf_widen");
+  expect(widen).not.toMatch(/@scr_union_new|retype\.rebuild/);
+  expect(widen).toContain(`load i8, ptr @${guard("S")}`);
+  expect(widen).toContain(`store i8 1, ptr @${guard("W")}`);
+  const narrow = body(ir, "sc_bf_narrow");
+  expect(narrow).toContain(`load i8, ptr @${guard("W")}`);
+  expect(narrow).toMatch(/retype\.rebuild/);
+});
+
 /** `boxed`: keep every union a tagged box (record unions otherwise become
  * shape unions, which retype without any box). */
 async function llvmFor(source: string, boxed = true): Promise<{ module: IrModule; ir: string }> {
@@ -239,9 +299,11 @@ test("lowered identity retags share the box", async () => {
   expect(shared.length).toBeGreaterThan(0);
   for (const helper of shared) {
     const symbol = `sc_bf__x25_union_retag_${helper.name.slice("%union.retag.".length)}`;
-    const share = /retype\.share\d+:\n([^]*?)\n {2}br label/.exec(body(ir, symbol));
-    expect(share, symbol).not.toBeNull();
-    expect(share![1]).not.toMatch(/@scr_union_new/);
+    const retag = body(ir, symbol);
+    // A retype of every source arm shares the box outright; a narrowing one
+    // shares it on the path no cast cache has refreshed.
+    const share = /retype\.share\d+:\n([^]*?)\n {2}br label/.exec(retag);
+    expect(share?.[1] ?? retag, symbol).not.toMatch(/@scr_union_new/);
   }
 });
 
@@ -262,6 +324,29 @@ console.log(narrowedLeaf(parsed));
   const stored = /store i8 1, ptr (@sc_retype_guard_\d+)/.exec(ir);
   expect(stored).not.toBeNull();
   expect(ir).toContain(`load i8, ptr ${stored![1]}`);
+});
+
+test("a widening retype shares the box even when a cast caches the source's boxes", async () => {
+  const { module, ir } = await llvmFor(`${VISITOR}
+const checked: Leaf = JSON.parse('{"kind":"neg","operand":{"kind":"num","value":3}}');
+console.log(leafValue(checked));
+`);
+  // The checked conversion caches its boxes, so the source union's flag is set.
+  expect(ir).toMatch(/store i8 1, ptr @sc_retype_guard_\d+/);
+  // Every arm of Leaf names the same arm of Expr: whatever arm a refreshed
+  // box holds, the target reads it, so the widening never rebuilds.
+  const widenings = module.functions.filter((fn) => {
+    const ret = fn.body[0];
+    if (!fn.name.startsWith("%union.retag.") || fn.body.length !== 1) return false;
+    if (ret?.kind !== "return" || ret.value?.kind !== "unionRetype") return false;
+    const fromId = ret.value.fromId;
+    return module.unions?.find((u) => u.id === fromId)?.arms.length === ret.value.tags.length;
+  });
+  expect(widenings.length).toBeGreaterThan(0);
+  for (const helper of widenings) {
+    const symbol = `sc_bf__x25_union_retag_${helper.name.slice("%union.retag.".length)}`;
+    expect(body(ir, symbol), symbol).not.toMatch(/@scr_union_new|retype\.rebuild/);
+  }
 });
 
 test("record unions retype as the record pointer itself", async () => {
