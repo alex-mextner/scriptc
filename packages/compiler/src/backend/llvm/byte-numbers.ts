@@ -81,16 +81,19 @@ function emitByteNumberScoped(
   const integer = exactInteger(host, offset, e.args[spec.offsetArg]);
   const valueRange = spec.write && !spec.dataView && !spec.floating ? byteNumberRange(spec) : null;
   const knownValue = valueRange ? host.integerRanges.get(e.args[spec.valueArg]!) : null;
+  const provenOffset = (integer !== null || host.currentCheckFree) && host.bytesBounds.has(e);
   const checked = !(
-    (integer || host.currentCheckFree) &&
-    host.bytesBounds.has(e) &&
-    (!valueRange ||
-      (knownValue && knownValue.min >= valueRange.min && knownValue.max <= valueRange.max))
+    provenOffset &&
+    (valueRange === null ||
+      (knownValue !== undefined &&
+        knownValue !== null &&
+        knownValue.min >= valueRange.min &&
+        knownValue.max <= valueRange.max))
   );
   let index: string,
     fits: string,
     room = "true";
-  if ((integer || host.currentCheckFree) && host.bytesBounds.has(e)) {
+  if (provenOffset) {
     const wide = integer
       ? widenInteger(host, integer)
       : (offset.nanInteger ??
