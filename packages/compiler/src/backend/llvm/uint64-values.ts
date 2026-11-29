@@ -14,7 +14,7 @@ import {
   type IrModule,
   type IrType,
 } from "../../ir/ir.js";
-import { bigintLiteralValue, uint64Mode } from "../../ir/uint64-trees.js";
+import { bigintLiteralValue, uint64Mode, type UInt64Mode } from "../../ir/uint64-trees.js";
 import { emitCallExpr } from "./expr-calls.js";
 import { noteBytesReceiver } from "./expr-bytes.js";
 import { bytesElementAlias, bytesHeaderAlias } from "./bytes-alias.js";
@@ -163,19 +163,69 @@ export function findUInt64Locals(fn: IrFunction, mod: IrModule): Set<string> {
   return result;
 }
 
-/** Whether a variable read, a call or a member read yields an unboxed
- * UInt64: the leaves of the trees ir/uint64-trees.ts classifies. */
-function uint64Leaf(host: LlvmEmitterContext, e: IrExpr): boolean {
+/** The mode of `BigInt(number)`: exact when `number` is proven a
+ * non-negative integer, wrap when it is proven an integer that may be
+ * negative (its `i64` is the value mod 2^64), and none otherwise: a fraction
+ * throws, and the runtime converts a wide number. Proven means a constant,
+ * an expression with an integer range, or an element of integer bytes read
+ * in bounds. */
+function conversionMode(host: LlvmEmitterContext, number: IrExpr): UInt64Mode | null {
+  if (number.kind === "numLit") {
+    if (!Number.isSafeInteger(number.value)) return null;
+    return number.value >= 0 ? "exact" : "wrap";
+  }
+  if (
+    number.kind === "bytesIntrinsic" &&
+    number.method === "get" &&
+    number.receiver.type.kind === "bytes"
+  ) {
+    const elem = number.receiver.type.elem;
+    if (!isIntegerBytesElem(elem) || !(host.currentCheckFree || host.bytesBounds.has(number)))
+      return null;
+    return elem === "i8" || elem === "i16" || elem === "i32" ? "wrap" : "exact";
+  }
+  const range = host.integerRanges.get(number);
+  if (range == null || !Number.isSafeInteger(range.min) || !Number.isSafeInteger(range.max))
+    return null;
+  return range.min >= 0 ? "exact" : "wrap";
+}
+
+/** The mode of a leaf of the trees ir/uint64-trees.ts classifies: a
+ * variable read, a member read, a call, or a conversion `BigInt(number)`. */
+function uint64Leaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | null {
   switch (e.kind) {
     case "varRef":
     case "assignExpr":
-      return host.uint64Locals.has(e.localId);
+      return host.uint64Locals.has(e.localId) ? "exact" : null;
     case "recordGet":
-      return isUnboxedUInt64Get(host, e);
-    case "call":
-      return host.int32Abis.get(e.callee)?.uint64Result === true;
+      return isUnboxedUInt64Get(host, e) ? "exact" : null;
+    case "call": {
+      if (host.int32Abis.get(e.callee)?.uint64Result === true) return "exact";
+      // `BigInt(expr)`, lowered through `%bigint.scalar.*(union)`.
+      const arg = e.args[0];
+      if (!e.callee.startsWith("%bigint.scalar.") || e.args.length !== 1 || arg === undefined)
+        return null;
+      // An element of unsigned bytes, read in bounds.
+      if (arg.kind === "call" && arg.callee.startsWith("%bytes.idxOr.")) {
+        const bytes = arg.args[0]?.type;
+        return bytes?.kind === "bytes" &&
+          (bytes.elem === "u8" ||
+            bytes.elem === "u8c" ||
+            bytes.elem === "u16" ||
+            bytes.elem === "u32") &&
+          host.bytesBounds.has(arg)
+          ? "exact"
+          : null;
+      }
+      const number = matchNanCodedNumberArg(arg);
+      return number === null ? null : conversionMode(host, number);
+    }
+    case "libCall":
+      return e.fn === "bigint.fromF64" && e.args.length === 1
+        ? conversionMode(host, e.args[0]!)
+        : null;
     default:
-      return false;
+      return null;
   }
 }
 
@@ -251,8 +301,10 @@ function numberToUInt64(host: LlvmEmitterContext, val: LlValue, expr: IrExpr): s
     }
   }
   if (val.nanInteger !== undefined && val.ordered !== undefined) return val.nanInteger;
+  // The number is a proven integer (conversionMode), possibly negative: its
+  // signed conversion is the value mod 2^64, and never poison.
   const out = B.tmp();
-  B.line(`${out} = fptoui double ${val.name} to i64`);
+  B.line(`${out} = fptosi double ${val.name} to i64`);
   return out;
 }
 
@@ -587,32 +639,26 @@ export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
       }
       if ((e.fn === "bigint.shl" || e.fn === "bigint.shr") && e.args.length === 2) {
         const l = emitUInt64(host, e.args[0]!);
-        const shiftLit = bigintLiteralValue(e.args[1]!);
-        if (shiftLit !== null) {
-          if (shiftLit < 0n) {
-            const absShift = -shiftLit;
-            if (absShift >= 64n) return "0";
-            const revOp = e.fn === "bigint.shr" ? "shl" : "lshr";
-            const res = B.tmp();
-            B.line(`${res} = ${revOp} i64 ${l}, ${u64Const(absShift)}`);
-            return res;
-          }
-          if (shiftLit >= 64n) return "0";
-          const shiftOp = e.fn === "bigint.shl" ? "shl" : "lshr";
+        const count = bigintLiteralValue(e.args[1]!);
+        if (count !== null) {
+          // A negative constant shifts the other way. The classifier admits
+          // a left shift of fewer than 64 bits and any right shift.
+          const bits = count < 0n ? -count : count;
+          if (bits >= 64n) return "0";
+          const left = (e.fn === "bigint.shl") === count >= 0n;
           const res = B.tmp();
-          B.line(`${res} = ${shiftOp} i64 ${l}, ${u64Const(shiftLit)}`);
+          B.line(`${res} = ${left ? "shl" : "lshr"} i64 ${l}, ${bits}`);
           return res;
         }
-        // Dynamic UInt64 shift count: mask shift operand to 0..63 so LLVM
-        // shl/lshr never produces poison, and select 0 when shift >= 64.
+        // A right shift by a UInt64 count: `lshr` by 64 or more is poison,
+        // and the value is zero.
         const r = emitUInt64(host, e.args[1]!);
-        const shiftOp = e.fn === "bigint.shl" ? "shl" : "lshr";
         const masked = B.tmp();
         const shifted = B.tmp();
         const inRange = B.tmp();
         const res = B.tmp();
         B.line(`${masked} = and i64 ${r}, 63`);
-        B.line(`${shifted} = ${shiftOp} i64 ${l}, ${masked}`);
+        B.line(`${shifted} = lshr i64 ${l}, ${masked}`);
         B.line(`${inRange} = icmp ult i64 ${r}, 64`);
         B.line(`${res} = select i1 ${inRange}, i64 ${shifted}, i64 0`);
         return res;

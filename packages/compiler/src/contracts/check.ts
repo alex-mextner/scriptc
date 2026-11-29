@@ -41,7 +41,7 @@ import type {
 import { isRefCounted, typeKey } from "../ir/ir.js";
 import { ALWAYS_THROW_LIB_FNS } from "../ir/builtin-effects.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../ir/traverse.js";
-import { isUInt64Value } from "../ir/uint64-trees.js";
+import { isUInt64Value, type UInt64Mode } from "../ir/uint64-trees.js";
 import {
   analyzeIntegerRanges,
   INT32_RANGE,
@@ -1334,10 +1334,13 @@ class UInt64Contracts {
 
   /** The UInt64 members of object types, by `${shapeId}\0${field}`. A heap
    * record keeps a BigInt in the field; the contract lets a record returned
-   * in registers hold the 64 bits instead, and a read of the field count as
-   * a UInt64. So every value written into the field must be one
-   * (ir/uint64-trees.ts): by an object literal, an assignment (a compound
-   * one assigns the operator's result) or a spread's override. */
+   * in registers hold the 64 bits instead. So every value written into the
+   * field must be a UInt64 (ir/uint64-trees.ts): by an object literal, an
+   * assignment (a compound one assigns the operator's result) or a spread's
+   * override. A read of the field is not one here: the object may be a
+   * value the program did not build (`input as Row`), whose field is any
+   * bigint, so a member copied from another object is narrowed with
+   * `BigInt.asUintN`, which costs nothing when that object is in registers. */
   private recordFields(): Map<string, ContractNote> {
     const c = this.c;
     const fields = new Map<string, ContractNote>();
@@ -1361,12 +1364,14 @@ class UInt64Contracts {
     }
     if (fields.size === 0) return fields;
     for (const fn of c.mod.functions) {
-      const leaf = (e: IrExpr): boolean =>
-        e.kind === "varRef"
-          ? this.locals.has(`${fn.name}\0${e.localId}`)
-          : e.kind === "call"
-            ? this.returns.has(e.callee)
-            : e.kind === "recordGet" && fields.has(`${e.shapeId}\0${e.field}`);
+      const leaf = (e: IrExpr): UInt64Mode | null =>
+        (
+          e.kind === "varRef"
+            ? this.locals.has(`${fn.name}\0${e.localId}`)
+            : e.kind === "call" && this.returns.has(e.callee)
+        )
+          ? "exact"
+          : null;
       const written = (shapeId: string, field: string, value: IrExpr, at: SrcLoc): void => {
         const note = fields.get(`${shapeId}\0${field}`);
         if (note === undefined || isUInt64Value(value, leaf)) return;

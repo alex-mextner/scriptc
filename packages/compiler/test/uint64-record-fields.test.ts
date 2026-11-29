@@ -28,8 +28,9 @@ function lookup(view: DataView, rows: number, want: UInt64): Hit {
 
 function total(view: DataView, rows: number): UInt64 {
   let sum: UInt64 = 0n;
+  let want: UInt64 = 0n;
   for (let k = 0; k <= rows; k++) {
-    const want: UInt64 = BigInt(k + 1);
+    want = want + 1n;
     const hit = lookup(view, rows, want);
     if (hit.found) sum = sum ^ hit.value;
   }
@@ -251,4 +252,69 @@ console.log(row(1).key);
   await expect(build(source, false)).rejects.toThrow(
     /SC7003: the UInt64 contract on 'value' cannot be checked: the member is not a required plain bigint of a record type/,
   );
+});
+
+test.skipIf(process.platform === "win32")(
+  "a shift by an unbounded amount and a conversion of an unproven number keep their BigInt results and errors",
+  async () => {
+    const source = `
+import type { UInt64 } from "@scriptc/types";
+
+function attempt(run: () => string): string {
+  try {
+    return run();
+  } catch (error) {
+    return error instanceof RangeError ? "RangeError" : "other";
+  }
+}
+function shifted(k: UInt64): number {
+  return Number(BigInt.asUintN(64, 1n << k));
+}
+function unshifted(k: bigint): number {
+  return Number(BigInt.asUintN(64, 1n >> -k));
+}
+function converted(x: number): string {
+  return BigInt.asUintN(64, BigInt(x)).toString();
+}
+function above(u: UInt64, x: number): boolean {
+  return u > BigInt(x);
+}
+function truthy(x: number): boolean {
+  return BigInt.asUintN(64, BigInt(x)) ? true : false;
+}
+
+const huge: UInt64 = 1073741824n;
+const amounts = [3, 1.5, -1, 18446744073709551616];
+console.log(shifted(3n), attempt(() => String(shifted(huge))), attempt(() => String(unshifted(huge))));
+console.log(amounts.map((x) => attempt(() => converted(x))).join(" "));
+console.log(above(0n, -1), above(0n, 1), truthy(18446744073709551616), truthy(-1));
+`;
+    const { stdout } = await build(source, true);
+    expect(stdout).toBe(
+      [
+        "8 RangeError RangeError",
+        "3 RangeError 18446744073709551615 0",
+        "true false false true",
+        "",
+      ].join("\n"),
+    );
+  },
+);
+
+test("a UInt64 member read from an object the program did not build is not a UInt64 until narrowed", async () => {
+  const pick = (value: string): string => `
+import type { UInt64 } from "@scriptc/types";
+type Row = { value: UInt64 };
+type Hit = { readonly found: true; readonly value: UInt64 } | { readonly found: false };
+function pick(row: Row): Hit {
+  return { found: true, value: ${value} };
+}
+const input: unknown = { value: 1n << BigInt(process.argv.length + 62) };
+const hit = pick(input as Row);
+console.log(hit.found ? hit.value.toString() : "miss");
+`;
+  await expect(build(pick("row.value"), false)).rejects.toThrow(
+    /SC7003: the UInt64 contract on 'value' cannot be checked: a value stored into it here is not a UInt64/,
+  );
+  await build(pick("BigInt.asUintN(64, row.value)"), false);
 });

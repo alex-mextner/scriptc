@@ -32,11 +32,16 @@ export type Int32 = number;
  * boundary boxes once; `Number(u64)` lowers to `uitofp i64 to double`.
  *
  * An expression keeps the value JavaScript gives it. `+`, `-`, `*`, `~` and a
- * left shift can leave 64 bits, so they run in 64 bits only where the result
- * is stored into a `UInt64` or narrowed with `BigInt.asUintN(64, ...)`;
- * anywhere else, and as an operand of `/`, `%`, `>>`, a comparison or
- * `Number()`, such a result is computed as a `bigint`. `&`, `|`, `^`, `/`, `%`
- * and `>>` of `UInt64` operands stay in 64 bits everywhere.
+ * left shift by a constant below 64 can leave 64 bits, so they run in 64 bits
+ * only where the result is stored into a `UInt64` or narrowed with
+ * `BigInt.asUintN(64, ...)`; anywhere else, and as an operand of `/`, `%`,
+ * `>>`, a comparison or `Number()`, such a result is computed as a `bigint`.
+ * `&`, `|`, `^`, `/`, `%` and `>>` of `UInt64` operands stay in 64 bits
+ * everywhere. A left shift by a variable or a wider amount, and `BigInt(x)` of
+ * a number not proven an integer, are computed as a `bigint` with their errors.
+ * A member copied from another object (`{ value: other.value }`) is narrowed
+ * with `BigInt.asUintN(64, other.value)`: the other object may not be one the
+ * program built.
  *
  * A required `UInt64` member of an object type (`{ found: true; value: UInt64 }
  * | { found: false }`) is checked: every value written into the member, by an

@@ -18,6 +18,14 @@
  * - none: it is evaluated as a BigInt, and narrowed afterwards where a
  *   UInt64 is wanted.
  *
+ * A right shift only loses bits, so it is exact by any constant and by a
+ * UInt64 count. A left shift has a mode only by a constant of fewer than
+ * 64 bits: a wider one is a RangeError once the result passes the size a
+ * BigInt can have, and a count that is a value is not known to be smaller.
+ * A conversion `BigInt(number)` has one only where its caller proves the
+ * number a non-negative integer: a fraction throws, and a negative or a
+ * wide number is no UInt64.
+ *
  * The contract checker (contracts/check.ts) and the LLVM backend
  * (backend/llvm/uint64-values.ts) both classify with uint64Mode. They
  * differ only in which leaves they know to be UInt64s. */
@@ -25,8 +33,10 @@ import type { IrExpr } from "./ir.js";
 
 export type UInt64Mode = "exact" | "wrap";
 
-/** Whether a variable read, a call or a member read is a UInt64. */
-export type UInt64Leaf = (e: IrExpr) => boolean;
+/** The mode of a leaf: a variable read, a member read, a call, or a
+ * conversion `BigInt(number)`. A conversion of a proven integer that may be
+ * negative is a wrap leaf. */
+export type UInt64Leaf = (e: IrExpr) => UInt64Mode | null;
 
 const U64_MAX = (1n << 64n) - 1n;
 
@@ -69,11 +79,8 @@ export function uint64Mode(e: IrExpr, leaf: UInt64Leaf): UInt64Mode | null {
     case "varRef":
     case "assignExpr":
     case "recordGet":
-      return leaf(e) ? "exact" : null;
     case "call":
-      if (leaf(e)) return "exact";
-      // BigInt(number): a negative or a wide number is no UInt64.
-      return e.callee.startsWith("%bigint.scalar.") && e.args.length === 1 ? "wrap" : null;
+      return leaf(e);
     case "ternary": {
       if (e.type.kind !== "bigint") return null;
       return both(uint64Mode(e.then, leaf), uint64Mode(e.else_, leaf), true);
@@ -92,7 +99,7 @@ export function uint64Mode(e: IrExpr, leaf: UInt64Leaf): UInt64Mode | null {
         ? "exact"
         : null;
     case "bigint.fromF64":
-      return e.args.length === 1 ? "wrap" : null;
+      return leaf(e);
     case "bigint.asUintN":
       return narrowedBits(e) !== null && uint64Mode(second!, leaf) !== null ? "exact" : null;
     case "bigint.add":
@@ -125,12 +132,15 @@ export function uint64Mode(e: IrExpr, leaf: UInt64Leaf): UInt64Mode | null {
       if (e.args.length !== 2) return null;
       const value = uint64Mode(first!, leaf);
       if (value === null) return null;
-      // A negative count shifts the other way.
+      // A negative constant shifts the other way.
       const count = bigintLiteralValue(second!);
-      if (count === null && uint64Mode(second!, leaf) !== "exact") return null;
-      const left = (e.fn === "bigint.shl") === (count === null || count >= 0n);
-      if (left) return "wrap";
-      return value === "exact" ? "exact" : null;
+      const right =
+        count === null ? e.fn === "bigint.shr" : (e.fn === "bigint.shr") === count >= 0n;
+      if (right) {
+        if (count === null && uint64Mode(second!, leaf) !== "exact") return null;
+        return value === "exact" ? "exact" : null;
+      }
+      return count !== null && count > -64n && count < 64n ? "wrap" : null;
     }
     default:
       return null;
