@@ -15,6 +15,41 @@ import {
   classValueConstructor,
 } from "./ir.js";
 
+/** Whether `a` and `b` are the same node. */
+export function same(a: IrExpr | IrStmt | undefined, b: IrExpr | IrStmt): boolean {
+  return a !== undefined && a === b;
+}
+
+/** The index of `node` in `list`, or -1. */
+export function indexOfNode(list: readonly IrExpr[], node: IrExpr | IrStmt): number {
+  for (let i = 0; i < list.length; i++) if (same(list[i], node)) return i;
+  return -1;
+}
+
+/** Whether `parent` passes `child`'s value on as its own value (a branch of
+ * a conditional, a union wrap or narrow, a class up- or downcast, the
+ * result of a sequence), so the value's fate is the parent's. */
+export function transparent(child: IrExpr | IrStmt, parent: IrExpr | IrStmt | undefined): boolean {
+  if (parent === undefined) return false;
+  switch (parent.kind) {
+    case "ternary":
+      return same(parent.then, child) || same(parent.else_, child);
+    case "nullish":
+    case "logical":
+      return true;
+    case "seqExpr":
+      return same(parent.result, child);
+    case "unionWrap":
+    case "unionRetype":
+    case "unionNarrow":
+    case "upcast":
+    case "downcast":
+      return same(parent.value, child);
+    default:
+      return false;
+  }
+}
+
 /** Destination tags for a union widening that preserves every payload's
  * representation. A missing arm is not a widening; callers must never
  * reinterpret its tag under a different union definition. */

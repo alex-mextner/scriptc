@@ -28,18 +28,16 @@ import {
 } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import { boundedNode } from "../may-throw.js";
+import { indexOfNode, same, transparent } from "../../ir/analysis.js";
 import {
   ALLOCATIONS,
   FRESH_ARRAY_METHODS,
   argsOf,
   children,
   forEachNode,
-  indexOfNode,
   isExpr,
   keepsInFrame,
-  same,
   refType,
-  transparent,
   type Node,
 } from "./region-ir.js";
 import { VirtualTargets } from "./reference-effects.js";

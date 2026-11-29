@@ -1,8 +1,10 @@
 /* IR helpers shared by the region analyses (region-groups.ts): node
- * traversal, allocation kinds, and how a use of a value passes it on or
- * keeps it in the frame. */
+ * traversal, allocation kinds, and how a use of a value keeps it in the
+ * frame. How a parent passes a child's value on (transparent) is shared
+ * with the frontend's checks, in ir/analysis.ts. */
 import type { IrExpr, IrStmt, IrType } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { indexOfNode, same } from "../../ir/analysis.js";
 
 export type Node = IrExpr | IrStmt;
 
@@ -109,35 +111,6 @@ export function isExpr(node: Node): node is IrExpr {
   return !STMT_KINDS.has(node.kind);
 }
 
-/** Whether `a` and `b` are the same node. */
-export function same(a: Node | undefined, b: Node): boolean {
-  return a !== undefined && a === b;
-}
-
-/** Whether `parent` passes `child`'s value on as its own value (a branch of
- * a conditional, a union wrap or narrow, a class up- or downcast, the
- * result of a sequence), so the value's fate is the parent's. */
-export function transparent(child: Node, parent: Node | undefined): boolean {
-  if (parent === undefined) return false;
-  switch (parent.kind) {
-    case "ternary":
-      return same(parent.then, child) || same(parent.else_, child);
-    case "nullish":
-    case "logical":
-      return true;
-    case "seqExpr":
-      return same(parent.result, child);
-    case "unionWrap":
-    case "unionRetype":
-    case "unionNarrow":
-    case "upcast":
-    case "downcast":
-      return same(parent.value, child);
-    default:
-      return false;
-  }
-}
-
 /** Whether a use of a local's value as `child` of `parent` keeps it in the
  * frame (given the current parameter summaries). */
 export function keepsInFrame(
@@ -198,12 +171,6 @@ export function keepsInFrame(
     default:
       return false;
   }
-}
-
-/** The index of `node` in `list`, or -1. */
-export function indexOfNode(list: readonly IrExpr[], node: Node): number {
-  for (let i = 0; i < list.length; i++) if (same(list[i], node)) return i;
-  return -1;
 }
 
 /** The arguments of a node that takes them (calls, constructions,

@@ -28,17 +28,8 @@
  * and opening and dropping their arenas costs more than their frees. */
 import { isRefCounted, type IrFunction, type IrModule } from "../../ir/ir.js";
 import { contentOf, source, storeOf, storeTarget, type RegionGroups } from "./region-groups.js";
-import {
-  argsOf,
-  children,
-  forEachNode,
-  indexOfNode,
-  isExpr,
-  refType,
-  same,
-  transparent,
-  type Node,
-} from "./region-ir.js";
+import { indexOfNode, same, transparent } from "../../ir/analysis.js";
+import { argsOf, children, forEachNode, isExpr, refType, type Node } from "./region-ir.js";
 import { VirtualTargets } from "./reference-effects.js";
 
 export interface RegionSites {

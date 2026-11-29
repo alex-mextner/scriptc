@@ -32,15 +32,8 @@
  * frames can outlive a call or are the program's own. */
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
-import {
-  isExpr,
-  indexOfNode,
-  keepsInFrame,
-  same,
-  refType,
-  transparent,
-  type Node,
-} from "./region-ir.js";
+import { indexOfNode, same, transparent } from "../../ir/analysis.js";
+import { isExpr, keepsInFrame, refType, type Node } from "./region-ir.js";
 
 export interface FrameEscapes {
   /** The reference locals of `fn` whose value never leaves its frame:
