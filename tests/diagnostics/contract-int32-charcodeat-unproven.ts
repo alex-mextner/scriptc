@@ -1,0 +1,48 @@
+// A `charCodeAt` read whose index is not proven inside the string can be NaN, so an Int32 slot refuses it: each
+// reported read needs a guard on the path or an explicit `| 0`.
+import type { Int32 } from "@scriptc/types";
+
+function unguarded(text: string, i: number): Int32 {
+  const c: Int32 = text.charCodeAt(i);
+  return c;
+}
+
+function lookahead(text: string): Int32 {
+  const n: Int32 = text.length;
+  let total: Int32 = 0;
+  for (let i: Int32 = 0; i < n; i = (i + 1) | 0) {
+    const c: Int32 = text.charCodeAt(i + 1);
+    total = (total + c) | 0;
+  }
+  return total;
+}
+
+function otherString(text: string, other: string): Int32 {
+  let total: Int32 = 0;
+  for (let i: Int32 = 0; i < other.length; i = (i + 1) | 0) {
+    const c: Int32 = text.charCodeAt(i);
+    total = (total + c) | 0;
+  }
+  return total;
+}
+
+function reset(text: string, back: number): Int32 {
+  let total: Int32 = 0;
+  for (let i: Int32 = 0; i < text.length; i = (i + 1) | 0) {
+    if (total > 100) i = back;
+    const c: Int32 = text.charCodeAt(i);
+    total = (total + c) | 0;
+  }
+  return total;
+}
+
+function shifted(hex: string): Int32 {
+  let total: Int32 = 0;
+  for (let i: Int32 = 0; i < hex.length >>> 1; i = (i + 1) | 0) {
+    const c: Int32 = hex.charCodeAt(i << 1);
+    total = (total + c) | 0;
+  }
+  return total;
+}
+
+console.log(unguarded("ab", 1), lookahead("ab"), otherString("ab", "cd"), reset("ab", 0), shifted("ab"));

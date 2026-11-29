@@ -54,6 +54,7 @@ import {
 import { findInitializerBindings, withInitializerBindings } from "../ir/initializer-bindings.js";
 import { unshareNodes } from "../ir/unshare.js";
 import { dynamicallyStoredFamilies, functionCallFacts, Int32Slots } from "../ir/int32-slots.js";
+import { provenCharCodeReads } from "../ir/string-index-bounds.js";
 import { computeMayThrow, type MayThrowReason } from "../backend/may-throw.js";
 import {
   computeTraced,
@@ -1189,7 +1190,13 @@ class Int32Contracts {
     const elementRanges = new Map<string, IntegerRanges>();
     for (const fn of c.mod.functions) {
       const numeric = withInitializerBindings(fn, bindings.get(fn.name) ?? []);
-      const ranges = analyzeIntegerRanges(numeric, this.int32Facts(fn.name));
+      // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
+      const reads = provenCharCodeReads(fn);
+      const facts = this.int32Facts(fn.name);
+      const ranges = analyzeIntegerRanges(
+        numeric,
+        reads.size > 0 ? { ...facts, exprRanges: reads } : facts,
+      );
       if (elementFunctions.has(fn.name)) elementRanges.set(fn.name, ranges);
       // Scalar Int32 slots accept exactly what the backend's int32 storage
       // proves (int32-slots.ts stores pinned slots from proven writes).

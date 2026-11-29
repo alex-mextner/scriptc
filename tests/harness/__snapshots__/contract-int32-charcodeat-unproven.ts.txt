@@ -1,0 +1,53 @@
+contract-int32-charcodeat-unproven.ts:6:20 - error SC7002: the value stored into 'c' (Int32) is not provably an int32: 'text.charCodeAt(i)'
+
+  5 | function unguarded(text: string, i: number): Int32 {
+  6 |   const c: Int32 = text.charCodeAt(i);
+    |                    ^~~~~~~~~~~~~~~~~~
+  7 |   return c;
+
+  hint: make the int32 conversion explicit, for example 'text.charCodeAt(i) | 0', so Node computes the same value
+
+contract-int32-charcodeat-unproven.ts:14:22 - error SC7002: the value stored into 'c' (Int32) is not provably an int32: 'text.charCodeAt(i + 1)'
+
+  13 |   for (let i: Int32 = 0; i < n; i = (i + 1) | 0) {
+  14 |     const c: Int32 = text.charCodeAt(i + 1);
+     |                      ^~~~~~~~~~~~~~~~~~~~~~
+  15 |     total = (total + c) | 0;
+
+  hint: make the int32 conversion explicit, for example 'text.charCodeAt(i + 1) | 0', so Node computes the same value
+
+contract-int32-charcodeat-unproven.ts:23:22 - error SC7002: the value stored into 'c' (Int32) is not provably an int32: 'text.charCodeAt(i)'
+
+  22 |   for (let i: Int32 = 0; i < other.length; i = (i + 1) | 0) {
+  23 |     const c: Int32 = text.charCodeAt(i);
+     |                      ^~~~~~~~~~~~~~~~~~
+  24 |     total = (total + c) | 0;
+
+  hint: make the int32 conversion explicit, for example 'text.charCodeAt(i) | 0', so Node computes the same value
+
+contract-int32-charcodeat-unproven.ts:32:26 - error SC7002: the value stored into 'i' (Int32) is not provably an int32: 'back'
+
+  31 |   for (let i: Int32 = 0; i < text.length; i = (i + 1) | 0) {
+  32 |     if (total > 100) i = back;
+     |                          ^~~~
+  33 |     const c: Int32 = text.charCodeAt(i);
+
+  hint: make the int32 conversion explicit, for example 'back | 0', so Node computes the same value
+
+contract-int32-charcodeat-unproven.ts:33:22 - error SC7002: the value stored into 'c' (Int32) is not provably an int32: 'text.charCodeAt(i)'
+
+  32 |     if (total > 100) i = back;
+  33 |     const c: Int32 = text.charCodeAt(i);
+     |                      ^~~~~~~~~~~~~~~~~~
+  34 |     total = (total + c) | 0;
+
+  hint: make the int32 conversion explicit, for example 'text.charCodeAt(i) | 0', so Node computes the same value
+
+contract-int32-charcodeat-unproven.ts:42:22 - error SC7002: the value stored into 'c' (Int32) is not provably an int32: 'hex.charCodeAt(i << 1)'
+
+  41 |   for (let i: Int32 = 0; i < hex.length >>> 1; i = (i + 1) | 0) {
+  42 |     const c: Int32 = hex.charCodeAt(i << 1);
+     |                      ^~~~~~~~~~~~~~~~~~~~~~
+  43 |     total = (total + c) | 0;
+
+  hint: make the int32 conversion explicit, for example 'hex.charCodeAt(i << 1) | 0', so Node computes the same value
