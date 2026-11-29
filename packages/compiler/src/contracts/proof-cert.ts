@@ -10,7 +10,7 @@ import type { IrClassDef, IrExpr, IrFunction, IrStmt, SrcLoc } from "../ir/ir.js
 import type { IntegerRange } from "../ir/integer-ranges.js";
 import { byteNumberAccess } from "../ir/byte-numbers.js";
 import { everyStmtList } from "../ir/traverse.js";
-import { SourceLocations } from "../backend/source-locations.js";
+import type { SourceLocations } from "../backend/source-locations.js";
 
 export const PROOF_CERT_SCHEMA = "scriptc-proof-cert/v1" as const;
 
@@ -682,20 +682,21 @@ function parseSingleRequireClause(
   return [];
 }
 
-/** Indexed proof certificate bound against exact source texts. */
+/** Indexed proof certificate bound against exact source texts: the files
+ * as written, each location read through `positions` (SourceLocations), so a
+ * certificate the prover made from the file binds where the build compiled the
+ * file in a rewritten form. */
 export class ProofCertIndex {
   private readonly fileHashes = new Map<string, string>();
   private readonly matchedModules = new Map<string, ProofModule>();
-  private readonly positions: SourceLocations;
   private readonly methodNames = new Map<string, string>();
   readonly staleMismatches: readonly StaleProofMismatch[];
 
   constructor(
     readonly loaded: LoadedProofCert,
-    private readonly sources: ReadonlyMap<string, string>,
+    private readonly positions: SourceLocations,
     classes?: readonly IrClassDef[],
   ) {
-    this.positions = new SourceLocations(sources);
     for (const cls of classes ?? []) {
       if (!cls.jsName) continue;
       for (const own of cls.methods ?? []) {
@@ -705,7 +706,7 @@ export class ProofCertIndex {
       }
     }
     const mismatches: StaleProofMismatch[] = [];
-    for (const [file, text] of sources) {
+    for (const [file, text] of positions.files()) {
       const actual = blake3Hex(text);
       this.fileHashes.set(file, actual);
       const exactByHash = loaded.modulesByBlake3.get(actual);
@@ -746,8 +747,10 @@ export class ProofCertIndex {
   functionFor(fn: IrFunction): ProofFunction | null {
     const mod = this.matchedModules.get(fn.loc.file);
     if (mod === null || mod === undefined) return null;
-    const text = this.sources.get(fn.loc.file);
-    const { startByte, endByte } = byteSpanOf(fn.loc, text);
+    const { startByte, endByte } = byteSpanOf(
+      this.positions.span(fn.loc),
+      this.positions.text(fn.loc.file),
+    );
     // The class declaration owns its instance method's IR binding. Generated
     // helpers and inherited slots do not acquire the declaring method's grant.
     const method = this.methodNames.get(fn.name);
@@ -794,8 +797,10 @@ export class ProofCertIndex {
    * statement while a prover may emit the exact LHS `a[i]` span starting at the
    * same `startByte` (with `endByte <= stmtEndByte`). */
   matchesSpan(loc: SrcLoc, span: ProofSpan, allowPrefixInStmt = false): boolean {
-    const text = this.sources.get(loc.file);
-    const { startByte, endByte } = byteSpanOf(loc, text);
+    const { startByte, endByte } = byteSpanOf(
+      this.positions.span(loc),
+      this.positions.text(loc.file),
+    );
     const hasBytes = span.startByte !== 0 || span.endByte !== 0;
     if (hasBytes) {
       if (span.startByte === startByte && span.endByte === endByte) return true;
@@ -999,9 +1004,9 @@ export class ProofCertIndex {
    * for uncertified functions or functions without the `"checkfree"` claim. */
   verifiedRequires(fn: IrFunction, certFn: ProofFunction): VerifiedRequire[] {
     if (!certFn.claims.includes("checkfree") || fn.async || fn.generator) return [];
-    const source = this.sources.get(fn.loc.file);
+    const source = this.positions.text(fn.loc.file);
     if (source === undefined) return [];
-    const jsdoc = leadingJsDocBlock(source, fn.loc.start);
+    const jsdoc = leadingJsDocBlock(source, this.positions.span(fn.loc).start);
     if (jsdoc === null || !jsdoc.includes("@requires")) return [];
     const paramIndexByName = new Map<string, number>();
     const bytesParamIndices = new Set<number>();

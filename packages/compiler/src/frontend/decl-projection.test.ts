@@ -19,7 +19,8 @@ describe("decl-projection", () => {
       { start: 6, end: 6, text: "(" },
       { start: 7, end: 7, text: " as Inner)", rank: -6 },
     ]);
-    expect(out).toBe("x = (a.(b as Inner) as Outer);");
+    expect(out.text).toBe("x = (a.(b as Inner) as Outer);");
+    expect(out.edits).toEqual([4, 4, 1, 6, 6, 1, 7, 7, 10, 7, 7, 10]);
   });
 
   test("applyEdits keeps the first of overlapping replacements and every line", () => {
@@ -28,7 +29,8 @@ describe("decl-projection", () => {
       { start: 9, end: 26, text: "__scriptc_decl_0" },
       { start: 11, end: 16, text: "nope" },
     ]);
-    expect(out).toBe("type A = __scriptc_decl_0;\nconst x = 1;");
+    expect(out.text).toBe("type A = __scriptc_decl_0;\nconst x = 1;");
+    expect(out.edits).toEqual([9, 26, 16]);
   });
 
   test("names", () => {

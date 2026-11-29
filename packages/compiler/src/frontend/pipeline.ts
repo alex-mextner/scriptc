@@ -1276,7 +1276,7 @@ function loadFrontend(
       };
       const lowerLoad = (l: typeof finalLoad): LowerResult => {
         if (l.shapeOverlayState !== undefined) restoreShapeOverlayState(l.shapeOverlayState);
-        return lowerToIr(l.program, l.entry, lowerOrder(l), {
+        const result = lowerToIr(l.program, l.entry, lowerOrder(l), {
           ...opts,
           define: options.define,
           frontendServices: l.services,
@@ -1291,6 +1291,11 @@ function loadFrontend(
           externalTypes: l.externalTypes,
           externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
         });
+        // Its locations in a projected file are offsets of the projected
+        // text: the module says how they read in the file as written.
+        if (result.module !== null && l.writtenSources !== undefined)
+          result.module.writtenSources = l.writtenSources;
+        return result;
       };
       const lowerOnce = (): LowerResult => lowerLoad(finalLoad);
       let lowered = lowerOnce();

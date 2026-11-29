@@ -24,6 +24,16 @@ export interface SrcLoc {
   end: number;
 }
 
+/** A source file the module was lowered from in a rewritten form (the
+ * declaration-typed boundary's casts, frontend/decl-projection.ts). The
+ * module's locations in `file` are offsets of the rewritten text; `text` is
+ * the file as written and `edits` the rewrite, as triples in source order:
+ * the written range [start, end) became `length` code units. */
+export interface IrWrittenSource {
+  file: string;
+  text: string;
+  edits: number[];
+}
 /* ── types ─────────────────────────────────────────────────────────────── */
 
 /** Numeric typed-array element kinds with a native representation. BigInt
@@ -1238,6 +1248,12 @@ export interface IrModule {
    * package, version, suggested range, selector, where it is declared,
    * declared type. */
   declOrigins?: string[];
+  /** The files the module was lowered from in a rewritten form. Every
+   * location the build names to another tool (an artifact origin, a proof
+   * certificate's span) is read through them as an offset of the text as
+   * written (backend/source-locations.ts). Absent when no file was
+   * rewritten. */
+  writtenSources?: IrWrittenSource[];
   /** The program constructs LifetimeRegion (@scriptc/experimental): every
    * ProgramLifetime instance lives in a counted region (the region.*
    * intrinsics; backend/llvm/regions.ts). */

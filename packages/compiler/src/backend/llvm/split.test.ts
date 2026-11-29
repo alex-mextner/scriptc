@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, expect, test } from "vitest";
 import { splitLlvmLibraryProgram, splitLlvmProgram, splitLlvmProgramFile } from "./split.js";
 import { LlvmDebugInfo } from "./debug-info.js";
+import { SourceLocations } from "../source-locations.js";
 import { VOID } from "../../ir/ir.js";
 
 const scratch: string[] = [];
@@ -292,7 +293,7 @@ test("shared metadata bounds shard growth while preserving every definition", ()
 function debugSample(): string {
   const debug = new LlvmDebugInfo(
     "/source/main.ts",
-    new Map([["/source/main.ts", "console.log(1);\n"]]),
+    new SourceLocations(new Map([["/source/main.ts", "console.log(1);\n"]])),
   );
   let source = SAMPLE;
   for (const name of ["left", "right", "public_entry"]) {

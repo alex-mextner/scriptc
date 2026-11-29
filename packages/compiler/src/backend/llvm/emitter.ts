@@ -2581,6 +2581,10 @@ export class LlEmitter {
   private readonly positionOf: ((loc: SrcLoc) => SourcePosition | null) | null;
   private readonly sourceTextOf: ((file: string) => string | undefined) | undefined;
   private readonly originModules = new Map<string, string>();
+  /** The position sources read as the files are written
+   * (IrModule.writtenSources): what positions, artifact origins and proof
+   * certificate spans name. Null without position sources. */
+  private readonly writtenPositions: SourceLocations | null;
   /** Whether the function being emitted has a source frame to position. */
   frameActive = false;
   /** The executable prints its frame chain when it aborts. */
@@ -2654,16 +2658,18 @@ export class LlEmitter {
     // calls such as util.getCallSites answer real positions there too.
     this.stackPositions = this.stackTraces && options.positionSources !== undefined;
     const positionSources = options.positionSources;
+    this.writtenPositions =
+      positionSources === undefined
+        ? null
+        : new SourceLocations(positionSources, options.positionSourceLoader, mod.writtenSources);
     this.sourceTextOf =
       positionSources === undefined
         ? options.positionSourceLoader
         : (file) => positionSources.get(file) ?? options.positionSourceLoader?.(file);
+    const writtenPositions = this.writtenPositions;
     this.positionOf =
-      this.stackPositions && positionSources !== undefined
-        ? (() => {
-            const locations = new SourceLocations(positionSources, options.positionSourceLoader);
-            return (loc: SrcLoc) => locations.position(loc);
-          })()
+      this.stackPositions && writtenPositions !== null
+        ? (loc: SrcLoc) => writtenPositions.position(loc)
         : null;
     // A build that carries debug sources can say where a checked conversion
     // is, so its conversions report their failures (scr_conversion_trace.c).
@@ -2690,17 +2696,17 @@ export class LlEmitter {
         ? null
         : new LlvmDebugInfo(
             mod.sourceFile,
-            options.debugSources,
+            new SourceLocations(options.debugSources, undefined, mod.writtenSources),
             options.pointerBits,
             mod.unions,
             this.nullableUnions.armTypes(),
           );
     this.locations =
       this.debug ??
-      (options.artifactOrigins && options.positionSources
+      (options.artifactOrigins && this.writtenPositions !== null
         ? new LlvmDebugInfo(
             mod.sourceFile,
-            options.positionSources,
+            this.writtenPositions,
             options.pointerBits,
             undefined,
             undefined,
@@ -2767,7 +2773,8 @@ export class LlEmitter {
       options.proofCert !== undefined
         ? new ProofCertIndex(
             options.proofCert,
-            options.positionSources ?? options.debugSources ?? new Map(),
+            this.writtenPositions ??
+              new SourceLocations(options.debugSources ?? new Map(), undefined, mod.writtenSources),
             mod.classes,
           )
         : null;
@@ -7625,10 +7632,13 @@ export class LlEmitter {
     return copies;
   }
   private sourceOrigin(fn: IrFunction): string | undefined {
-    const { file, start, end } = fn.loc;
-    const source = this.targetOptions.positionSources?.get(file);
-    if (source === undefined || !fn.sourceName || start < 0 || start >= end || end > source.length)
-      return;
+    const positions = this.writtenPositions;
+    const source = positions?.text(fn.loc.file);
+    if (positions === null || source === undefined || !fn.sourceName || fn.loc.start < 0) return;
+    // The span as written: the function's own declaration in the file a
+    // checker read, whatever the build rewrote inside it.
+    const { file, start, end } = positions.span(fn.loc);
+    if (start >= end || end > source.length) return;
     let origin = this.originModules.get(file);
     if (origin === undefined) {
       const path = relative(dirname(this.mod.sourceFile), file).split(sep).join("/");

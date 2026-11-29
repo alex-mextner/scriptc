@@ -248,9 +248,9 @@ class ContractChecker {
     readonly sources: ReadonlyMap<string, string>,
     proofs?: ProofCheckOptions,
   ) {
-    this.positions = new SourceLocations(sources);
+    this.positions = new SourceLocations(sources, undefined, mod.writtenSources);
     this.proofIndex = proofs?.proofCert
-      ? new ProofCertIndex(proofs.proofCert, sources, mod.classes)
+      ? new ProofCertIndex(proofs.proofCert, this.positions, mod.classes)
       : null;
     this.requireProofs = proofs?.requireProofs === true || proofs?.proofCert !== undefined;
     for (const fn of mod.functions) {

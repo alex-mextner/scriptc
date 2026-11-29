@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -619,6 +619,137 @@ export function callBoth(n: number): number { return a(n) + b(n); }
       ...llvm.matchAll(/^; scriptc\.origin\.v1[^\n]*\n([\s\S]*?)^; scriptc\.origin\.end$/gm),
     ];
     expect(groups.some((g) => g[1]!.match(/^define /gm)?.length === 2)).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("origins and proof certificates name the text as written where the declaration boundary rewrote it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-written-origins-"));
+  try {
+    await linkScriptcTypes(dir);
+    // A package whose declarations type a guard its JavaScript does not: the
+    // lowering compiles rows.ts with a boundary cast inserted at the push.
+    const pkg = join(dir, "node_modules", "guard");
+    await mkdir(pkg, { recursive: true });
+    await writeFile(
+      join(pkg, "package.json"),
+      JSON.stringify({
+        name: "guard",
+        version: "1.0.0",
+        type: "module",
+        main: "index.js",
+        types: "index.d.ts",
+      }),
+    );
+    await writeFile(
+      join(pkg, "index.js"),
+      "export function isRecord(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value);\n}\n",
+    );
+    await writeFile(
+      join(pkg, "index.d.ts"),
+      "export declare function isRecord(value: unknown): value is Record<string, unknown>;\n",
+    );
+    const read = "view.getInt32(0, true)";
+    const reader = `export function readWord(view: DataView): NoThrow<number> { if (view.byteLength < 4) return 0; return ${read}; }`;
+    const keep = `export function keep(text: string): number {
+  const rows: Record<string, unknown>[] = [];
+  const r = parse(text);
+  if (!r.ok || !isRecord(r.value)) return 0;
+  rows.push(r.value);
+  return rows.length;
+}`;
+    const parse = `function parse(text: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  return text.length > 0 ? { ok: true, value: JSON.parse(text) } : { ok: false };
+}`;
+    const after = "export function after(n: number): number { return n + 1; }";
+    const rows = `import type { NoThrow } from "@scriptc/types";
+import { isRecord } from "guard";
+${parse}
+${keep}
+${after}
+/** @checkfree */
+${reader}
+`;
+    await writeFile(join(dir, "rows.ts"), rows);
+    const entry = join(dir, "main.ts");
+    await writeFile(
+      entry,
+      `import { after, keep, readWord } from "./rows.ts";
+export function run(text: string): number {
+  return keep(text) + after(1) + readWord(new DataView(new ArrayBuffer(4)));
+}
+`,
+    );
+    const cert = (span: ProofSpan): ProofCert => ({
+      schema: PROOF_CERT_SCHEMA,
+      prover: { tool: "prover", version: "test" },
+      modules: [
+        {
+          path: join(dir, "rows.ts"),
+          blake3: blake3Hex(rows),
+          functions: [
+            {
+              name: "readWord",
+              span,
+              claims: ["checkfree", "nothrow"],
+              accesses: [
+                {
+                  span: spanOf(rows, read),
+                  kind: "dataViewGet",
+                  receiver: "view",
+                  width: 4,
+                  rule: "guard",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const proofsPath = join(dir, "proofs.json");
+    const output = join(dir, "out.ll");
+    const build = () =>
+      compile(entry, {
+        outDir: dir,
+        outPath: output,
+        outputKind: "llvm",
+        keepExports: true,
+        artifactOrigins: true,
+        proofsPath,
+        requireProofs: true,
+      });
+    await writeFile(proofsPath, JSON.stringify(cert(spanOf(rows, reader))));
+    const result = await build();
+    if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
+    expect((result.warnings ?? []).map((w) => w.code)).not.toContain("SC6102");
+    const llvm = await readFile(output, "utf8");
+    const encoded = Buffer.from("rows.ts").toString("base64url");
+    const origin = (text: string) => {
+      const start = rows.indexOf(text);
+      return `; scriptc.origin.v1 ${encoded} ${blake3Hex(rows)} ${start} ${start + text.length}\ndefine `;
+    };
+    // Each span is its declaration in rows.ts as written: one holding the
+    // cast and two after it.
+    expect(llvm).toContain(origin(keep));
+    expect(llvm).toContain(origin(after));
+    expect(llvm).toContain(origin(reader));
+
+    // A certificate span that is not the declaration as written still refuses.
+    const moved = spanOf(rows, reader);
+    await writeFile(
+      proofsPath,
+      JSON.stringify(cert({ ...moved, startByte: moved.startByte + 1, col: moved.col + 1 })),
+    );
+    expect(await build()).toMatchObject({
+      ok: false,
+      diagnostics: expect.arrayContaining([
+        expect.objectContaining({
+          code: "SC7005",
+          message: "CheckFree on 'readWord' requires a valid proof certificate",
+        }),
+      ]),
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

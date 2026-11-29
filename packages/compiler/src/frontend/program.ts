@@ -39,6 +39,7 @@
  *    that path (no snapshot pins it). */
 
 import { isFrontendIsland } from "../node-islands/boundary.js";
+import type { IrWrittenSource } from "../ir/ir.js";
 import { builtinModules } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
 import * as ts from "./ts7/adapter.js";
@@ -794,6 +795,12 @@ export interface LoadResult {
    * source: diagnostics and debug positions point into it, and the frontend
    * cache compares an edit with it. Absent when there is none. */
   elidedSources?: ReadonlyMap<string, string>;
+  /** The files the lowering compiles with the declaration-typed boundary's
+   * casts (decl-projection.ts), each as written with the projection's edits.
+   * The lowering's locations in them are offsets of the projected text; the
+   * module carries these (IrModule.writtenSources) so the locations it names
+   * to other tools read as the text as written. Absent when there is none. */
+  writtenSources?: IrWrittenSource[];
   /** The TypeScript files whose tsconfig compiles class fields in the
    * constructor (`target` below ES2022, or `useDefineForClassFields: false`):
    * a class declared there assigns its parameter properties before its
@@ -2020,6 +2027,7 @@ function loadProgram7(
     const jsx = lowerProgramJsx7(program, options);
     let tscWorld: LoadResult["tscWorld"];
     const declBoundaryNotes: ScrDiagnostic[] = [];
+    let writtenSources: IrWrittenSource[] = [];
     if (jsx.refusal !== null) {
       config.diags.push(jsx.refusal);
     } else if (jsx.sources.size > 0) {
@@ -2093,6 +2101,9 @@ function loadProgram7(
           programRoots.pop();
           program = original;
         } else {
+          writtenSources = [...projection.written.values()].filter(
+            (w) => !dropped.includes(w.file),
+          );
           let diagnostics: readonly ts.Diagnostic[] | null = null;
           tscWorld = {
             program: original,
@@ -2298,6 +2309,7 @@ function loadProgram7(
       ...(declBoundaryNotes.length > 0 ? { declBoundaryNotes } : {}),
       ...(importWarnings.length > 0 ? { importWarnings } : {}),
       ...(elidedSources.size > 0 ? { elidedSources } : {}),
+      ...(writtenSources.length > 0 ? { writtenSources } : {}),
       ...(parameterPropertiesFirst.size > 0 ? { parameterPropertiesFirst } : {}),
       dependencyJs: dependencyJsPredicate(entry.fileName, projectSources),
       typeWorld: {

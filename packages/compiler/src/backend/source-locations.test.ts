@@ -54,3 +54,29 @@ test("a file the build carries no text for is read once through the loader", () 
   expect(carried.position({ file: "main.ts", start: 4, end: 7 })?.line).toBe(2);
   expect(reads).toEqual(["late.ts", "gone.ts"]);
 });
+
+test("a span of a rewritten file reads as the span it covers in the file as written", () => {
+  // "x = a.b;" with `a.b` wrapped as `(a.(b as Inner) as Outer)`: the
+  // projection's edits (IrWrittenSource.edits) in source order.
+  const text = "x = a.b;";
+  const rewritten = "x = (a.(b as Inner) as Outer);";
+  const edits = [4, 4, 1, 6, 6, 1, 7, 7, 10, 7, 7, 10];
+  const locations = new SourceLocations(new Map([["a.ts", rewritten]]), undefined, [
+    { file: "a.ts", text, edits },
+  ]);
+  const at = (part: string) => {
+    const start = rewritten.indexOf(part);
+    return locations.span({ file: "a.ts", start, end: start + part.length });
+  };
+  expect(locations.text("a.ts")).toBe(text);
+  expect([...locations.files()]).toEqual([["a.ts", text]]);
+  // The inner operand, the whole wrapped expression, and the text after it.
+  expect(at("b")).toEqual({ file: "a.ts", start: 6, end: 7 });
+  expect(at("(a.(b as Inner) as Outer)")).toEqual({ file: "a.ts", start: 4, end: 7 });
+  expect(at(";")).toEqual({ file: "a.ts", start: 7, end: 8 });
+  expect(locations.position({ file: "a.ts", start: rewritten.indexOf(";"), end: 0 })).toEqual({
+    file: "a.ts",
+    line: 1,
+    column: 8,
+  });
+});

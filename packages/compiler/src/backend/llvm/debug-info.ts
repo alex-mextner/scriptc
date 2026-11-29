@@ -10,7 +10,7 @@ import {
   type IrUnionDef,
   type SrcLoc,
 } from "../../ir/ir.js";
-import { SourceLocations, type SourcePosition } from "../source-locations.js";
+import type { SourceLocations, SourcePosition } from "../source-locations.js";
 import { mangleFunction } from "../mangle.js";
 
 /** A request a range emitter made of its debug info that added nodes
@@ -55,7 +55,6 @@ export class LlvmDebugInfo {
   private readonly lexicalScopes = new Map<string, { loc: SrcLoc; id: string }[]>();
   private readonly types = new Map<string, string>();
   private readonly units = new Map<string, { id: string; globalList: string; globals: string[] }>();
-  private readonly source: SourceLocations;
   private readonly version: string;
   private readonly dwarf: string;
   private readonly annotations = new Map<string, string>();
@@ -63,7 +62,7 @@ export class LlvmDebugInfo {
 
   constructor(
     private readonly sourceFile: string,
-    sources: ReadonlyMap<string, string>,
+    private readonly source: SourceLocations,
     private readonly pointerBits = 64,
     private readonly unions: readonly IrUnionDef[] = [],
     /** Unions whose values are the nullable arm pointer itself. */
@@ -71,7 +70,6 @@ export class LlvmDebugInfo {
     private readonly originOf?: (fn: IrFunction) => string | undefined,
     private readonly linkedOrigins = false,
   ) {
-    this.source = new SourceLocations(sources);
     this.unit(sourceFile);
     this.version = this.add('!{i32 2, !"Debug Info Version", i32 3}');
     this.dwarf = this.add('!{i32 2, !"Dwarf Version", i32 4}');

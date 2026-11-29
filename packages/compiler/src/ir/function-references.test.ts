@@ -267,6 +267,8 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "inferredFactFiles[].file": "other",
   "inferredFactFiles[].pkg": "other",
   "declOrigins[]": "other",
+  "writtenSources[].file": "other",
+  "writtenSources[].text": "other",
   "recordLinks[].from": "other",
   "recordLinks[].to": "other",
   "recordLinks[].compose": "reference",
