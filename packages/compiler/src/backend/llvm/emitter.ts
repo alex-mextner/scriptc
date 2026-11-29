@@ -927,16 +927,21 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // Keep source storage intact for debugger inspection in dev builds.
   if (options.debugSources !== undefined) return { mod: rolled, analysis: null, nodes: undefined };
   const timing = options.timing ?? (() => {});
+  // A read of a module constant is its literal before the initializers are
+  // deferred: a function that reads only such constants of a deferred
+  // module names none of its globals, so it gets no guard.
+  const rolledNodes = new IrNodeIndex(rolled);
+  const folded = foldConstantGlobals(rolled, rolledNodes);
+  const foldedNodes = folded === rolled ? rolledNodes : new IrNodeIndex(folded, rolledNodes);
   // Module initializers that only compute run at the first use of what
   // they make; every pass after this one sees their guards as ordinary
   // statements.
-  const rolledNodes = new IrNodeIndex(rolled);
-  const mod = deferClosedInitializers(rolled, rolledNodes, initializerTrace(rolled));
+  const mod = deferClosedInitializers(folded, foldedNodes, initializerTrace(folded));
   // One index of the module the passes start from. Each pass skips the
   // functions the index records without the node kinds it rewrites, and
   // reads its scans of whole bodies from the index; it walks the functions
   // an earlier pass rewrote, which the index does not record.
-  const nodes = mod === rolled ? rolledNodes : new IrNodeIndex(mod, rolledNodes);
+  const nodes = mod === folded ? foldedNodes : new IrNodeIndex(mod, foldedNodes);
   rounds.nodes = nodes;
   const passed = versionUnionArmLoops(
     versionParameters(

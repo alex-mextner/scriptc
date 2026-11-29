@@ -4,21 +4,20 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile } from "../src/index.js";
 
+const readsWhenAsked = `import { total } from "./table.ts";
+if (process.argv.length > 2) console.log(total());
+else console.log("idle");
+`;
+
 /** The LLVM text of a two-module program: `table.ts` as given, and an entry
- * that reads the table only when asked to. */
-async function emit(table: string): Promise<string> {
+ * that by default reads the table only when asked to. */
+async function emit(table: string, main: string = readsWhenAsked): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-lazy-initializer-"));
   try {
     const entry = join(dir, "main.ts");
     const outPath = join(dir, "main.ll");
     await writeFile(join(dir, "table.ts"), table);
-    await writeFile(
-      entry,
-      `import { total } from "./table.ts";
-if (process.argv.length > 2) console.log(total());
-else console.log("idle");
-`,
-    );
+    await writeFile(entry, main);
     const result = await compile(entry, { outDir: dir, outPath, outputKind: "llvm" });
     expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
     return await readFile(outPath, "utf8");
@@ -66,5 +65,28 @@ test.runIf(process.arch === "x64" || process.arch === "arm64")(
   async () => {
     const llvm = await emit(`${computes}console.log("table loaded");\n`);
     expect(llvm).not.toMatch(/_x25_lazy_/);
+  },
+);
+
+test.runIf(process.arch === "x64" || process.arch === "arm64")(
+  "a function that reads only a constant of a deferred module tests no flag",
+  async () => {
+    const llvm = await emit(
+      `${computes}export const LIMIT = 4096;\n`,
+      `import { LIMIT, total } from "./table.ts";
+function clamp(n: number): number {
+  return n > LIMIT ? LIMIT : n;
+}
+if (process.argv.length > 2) console.log(total());
+else console.log(clamp(process.argv.length));
+`,
+    );
+    // The module is deferred, and the function that reads its table is guarded.
+    expect(definition(llvm, "_x25_lazy_0")).not.toBe("");
+    expect(definition(llvm, "total")).toMatch(/_x25_lazy_0/);
+    // The constant reads as its literal: nothing of the group is named.
+    const clamp = definition(llvm, "clamp");
+    expect(clamp).toMatch(/0x40B0000000000000/);
+    expect(clamp).not.toMatch(/_x25_lazy_/);
   },
 );
