@@ -152,3 +152,25 @@ function liveMap(src: Iterable<[string, number]>): string {
   return seen.join(",");
 }
 console.log("live set", liveSet(set), "live map", liveMap(map));
+
+
+const recovered = new Set([1, 2, 3]);
+function fail(): string {
+  throw new Error("return expression failed");
+}
+function stayInLoop(src: Iterable<number>): string {
+  const seen: number[] = [];
+  for (const item of src) {
+    seen.push(item);
+    if (item !== 1) continue;
+    try {
+      return fail();
+    } catch {
+      recovered.clear();
+      recovered.add(4);
+      recovered.add(5);
+    }
+  }
+  return seen.join(",");
+}
+console.log("caught return", stayInLoop(recovered));

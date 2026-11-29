@@ -36,7 +36,7 @@ import {
   stepDrivable,
 } from "../lower-generators.js";
 import { classGeneratorIterable, iteratesThroughGenerator } from "../class-iterables.js";
-import { exitBeforeReturns } from "./for-of.js";
+import { withCollectionIteration } from "./for-of.js";
 import {
   iteratorSlotAdapter,
   lowerArrayIteratorValue,
@@ -638,37 +638,11 @@ export function lowerForOfHelperChain(
     // Each delivered value lands in a hidden local the loop binding reads.
     const valueId = frame.local("hv", elem, false);
     const binds = generatorLoopBinding(lowerer, stmt, varRef(valueId, elem, loc), elem);
-    let body = lowerer.inCtl(
+    const body = lowerer.inCtl(
       "loop",
       () => lowerer.lowerScopedBlock(stmt.statement),
       source.kind === "collection" ? undefined : labels,
     );
-    if (source.kind === "collection") {
-      // A return from the body ends the live walk first, as for-of does.
-      const t = source.type;
-      body = exitBeforeReturns(body, () => ({
-        kind: "exprStmt",
-        expr:
-          t.kind === "map"
-            ? {
-                kind: "mapIntrinsic",
-                method: "iterExit",
-                receiver: varRef(itemsId, t, loc),
-                args: [],
-                type: VOID,
-                loc,
-              }
-            : {
-                kind: "setIntrinsic",
-                method: "iterExit",
-                receiver: varRef(itemsId, t, loc),
-                args: [],
-                type: VOID,
-                loc,
-              },
-        loc,
-      }));
-    }
     const emit = foldStages(
       lowerer,
       frame,
@@ -1706,8 +1680,6 @@ function walkCollection(
         ? valRead()
         : keyRead();
   const vId = frame.local("v", seedT, false);
-  const exit = (): IrStmt => ({ kind: "exprStmt", expr: iter("iterExit", [], VOID), loc });
-  const caughtId = frame.local("exc", CAUGHT, false);
   const loop: IrStmt = {
     kind: "for",
     init: { kind: "varDecl", localId: iId, init: iter("iterStart", [], F64), loc },
@@ -1742,18 +1714,7 @@ function walkCollection(
     ...(labels && { labels }),
     loc,
   };
-  return [
-    { kind: "exprStmt", expr: iter("iterEnter", [], VOID), loc },
-    {
-      kind: "tryCatch",
-      tryBody: [loop],
-      catchBody: [exit(), { kind: "rethrow", localId: caughtId, loc }],
-      catchLocalId: caughtId,
-      finallyBody: null,
-      loc,
-    },
-    exit(),
-  ];
+  return withCollectionIteration(loop, iter("iterEnter", [], VOID), iter("iterExit", [], VOID));
 }
 
 /** A flatMap stage's inner walk over the callback's result in local
