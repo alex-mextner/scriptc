@@ -680,34 +680,11 @@ function matchVersion(
     if (write) writtenViews.add(receiver);
   };
   const visitExpr = (e: IrExpr): boolean => {
-    if (e.kind === "bytesIntrinsic") {
-      const numeric = byteNumberAccess(e);
-      if (numeric) access(e, e.receiver, e.args[numeric.offsetArg]!, numeric.width);
-      else if (e.method === "get" && e.args[0]) {
-        access(e, e.receiver, e.args[0], 1);
-        scope(e, e.receiver, false);
-      }
-    } else if (
-      e.kind === "call" &&
-      e.callee.startsWith("%bytes.idxOr.") &&
-      e.args.length === 2 &&
-      e.args[0]!.type.kind === "bytes"
-    ) {
-      access(e, e.args[0]!, e.args[1]!, 1);
-      scope(e, e.args[0]!, false);
-    } else if (
-      e.kind === "strIntrinsic" &&
-      (e.method === "charCodeAt" || e.method === "charAt") &&
-      e.args[0]
-    )
-      access(e, e.receiver, e.args[0], 1);
+    visitByteLoopAccess(e, access, scope);
     return everyExprChild(e, visitExpr, visitStmt);
   };
   const visitStmt = (s: IrStmt): boolean => {
-    if (s.kind === "bytesSet") {
-      access(s, s.arr, s.index, 1);
-      scope(s, s.arr, true);
-    }
+    visitByteLoopAccess(s, access, scope);
     const isLoop =
       s.kind === "for" || s.kind === "forOf" || s.kind === "while" || s.kind === "doWhile";
     const isWhile = s.kind === "while" || s.kind === "doWhile";
@@ -1823,4 +1800,49 @@ function scaleCounter(host: LlvmEmitterContext, value: string, scale: number): s
   const scaled = host.B.tmp();
   host.B.line(`${scaled} = mul i64 ${value}, ${scale}`);
   return scaled;
+}
+
+/** The exact accesses a byte-loop version can guard. Without a visitor this
+ * answers whether the node can seed a range-changing version. Proven accesses
+ * do not seed numeric ranges (matchVersion's access), even when a separate
+ * worker ownership guard is needed. */
+export function visitByteLoopAccess(
+  node: IrExpr | IrStmt,
+  access?: (n: Node, receiver: IrExpr, index: IrExpr, width: number) => void,
+  scope?: (n: Node, receiver: IrExpr, write: boolean) => void,
+): boolean {
+  if (node.kind === "bytesSet") {
+    access?.(node, node.arr, node.index, 1);
+    scope?.(node, node.arr, true);
+    return true;
+  }
+  if (node.kind === "bytesIntrinsic") {
+    const numeric = byteNumberAccess(node);
+    if (numeric) {
+      access?.(node, node.receiver, node.args[numeric.offsetArg]!, numeric.width);
+      return true;
+    }
+    if (node.method === "get" && node.args[0]) {
+      access?.(node, node.receiver, node.args[0], 1);
+      scope?.(node, node.receiver, false);
+      return true;
+    }
+  } else if (
+    node.kind === "call" &&
+    node.callee.startsWith("%bytes.idxOr.") &&
+    node.args.length === 2 &&
+    node.args[0]!.type.kind === "bytes"
+  ) {
+    access?.(node, node.args[0]!, node.args[1]!, 1);
+    scope?.(node, node.args[0]!, false);
+    return true;
+  } else if (
+    node.kind === "strIntrinsic" &&
+    (node.method === "charCodeAt" || node.method === "charAt") &&
+    node.args[0]
+  ) {
+    access?.(node, node.receiver, node.args[0], 1);
+    return true;
+  }
+  return false;
 }

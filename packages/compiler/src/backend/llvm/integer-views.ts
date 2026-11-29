@@ -22,6 +22,7 @@ export function findIntegerViews(
   nodes?: IrNodeIndex,
   finiteU32Inputs?: ReadonlySet<IrExpr>,
   compareMayUseWord?: (read: IrExpr) => boolean,
+  mayAddRanges?: (node: IrExpr | IrStmt) => boolean,
 ): Set<string> {
   const wanted = new Set<string>();
   if (fn.async || fn.generator) return wanted;
@@ -56,6 +57,7 @@ export function findIntegerViews(
     if (!value || !bitwiseValue(value)) nonBitwise.add(localId);
   };
   const expr = (node: IrExpr): boolean => {
+    if (guardedOnly?.size && loopDepth && mayAddRanges?.(node)) guardedOnly.clear();
     if (guardedOnly?.size && node.kind === "varRef" && !finiteU32Inputs?.has(node))
       guardedOnly.delete(node.localId);
     if (node.kind === "assignExpr") stored(node.localId, node.value);
@@ -104,6 +106,7 @@ export function findIntegerViews(
       node.kind === "while" ||
       node.kind === "doWhile";
     if (loop) loopDepth++;
+    if (guardedOnly?.size && loopDepth && mayAddRanges?.(node)) guardedOnly.clear();
     if (node.kind === "varDecl") {
       initialized.add(node.localId);
       declared.add(node.localId);

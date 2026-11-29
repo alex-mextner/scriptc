@@ -57,6 +57,14 @@ export function beginLoopEntryVersions(
   state.versioning.clear();
 }
 
+/** Layout is shared by every emitted copy. Use the same cached plan that
+ * emits those copies, not just the ordinary copy's comparison facts. */
+export function hasLoopEntryVersions(emitter: LlEmitter): boolean {
+  const state = ENTRY_VERSIONS.of(emitter);
+  if (!emitter.speculativeLoopsEnabled || !state.fn || !state.facts) return false;
+  state.versions ??= findLoopEntryVersions(state.fn, state.facts, state.slots);
+  return state.versions.size !== 0;
+}
 /** The entry version of `loop`, when it has one and the emitter can test
  * its locals: plain double slots or int32 locals of the current function,
  * outside a speculative copy and a coroutine. */

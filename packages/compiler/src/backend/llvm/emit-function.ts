@@ -46,7 +46,9 @@ import { findLocalStackUnions } from "./stack-unions.js";
 import { findLocalStackObjects, findReassignedStackObjects } from "./stack-objects.js";
 import { findLocalUnionStorage } from "./local-union-storage.js";
 import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.js";
-import { beginLoopEntryVersions } from "./loop-entry-versions.js";
+import { beginLoopEntryVersions, hasLoopEntryVersions } from "./loop-entry-versions.js";
+import { isByteWindowLimit } from "./byte-windows.js";
+import { visitByteLoopAccess } from "./bytes-loop-versions.js";
 import { findAllBytesAccesses, findBytesBounds, verifiedBytesBounds } from "./bytes-bounds.js";
 import { emitFunctionBytesHeaders } from "./bytes-headers.js";
 import { emitBytesHeaderLength } from "./expr-bytes.js";
@@ -535,12 +537,34 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
 
   const paramIds = new Set(fn.params.map((p) => p.localId));
   if (emitter.debug === null) {
+    // An eager slot is shared by *all* loop copies. Only discount it when
+    // the baseline comparison facts apply to every copy. For byte versions
+    // an unproved access suffices to keep the original policy; do not plan
+    // (or emit) all their guards a second time to save a single slot.
+    const discounts =
+      rangeFacts.finiteU32Inputs?.size && !hasLoopEntryVersions(emitter)
+        ? rangeFacts.finiteU32Inputs
+        : undefined;
     for (const id of findIntegerViews(
       numericFn,
       emitter.nodeIndex,
-      rangeFacts.finiteU32Inputs,
-      rangeFacts.finiteU32Inputs?.size
-        ? (read) => integerOrNaNRange(emitter, read) !== null
+      discounts,
+      discounts ? (read) => integerOrNaNRange(emitter, read) !== null : undefined,
+      discounts
+        ? (node) => {
+            if (
+              node.kind === "for" &&
+              LOOPS.of(emitter).byteWindowsEnabled &&
+              node.cond?.kind === "bin" &&
+              (isByteWindowLimit(node.cond.left) || isByteWindowLimit(node.cond.right))
+            )
+              return true;
+            return (
+              LOOPS.of(emitter).bytesLoopVersionsEnabled &&
+              !emitter.bytesBounds.has(node) &&
+              visitByteLoopAccess(node)
+            );
+          }
         : undefined,
     )) {
       // An i32 slot is its own view.

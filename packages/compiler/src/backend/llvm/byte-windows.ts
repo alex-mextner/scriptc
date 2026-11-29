@@ -51,6 +51,18 @@ export function findInitializedByteLoopBindings(
   return entries;
 }
 
+/** Byte-window range refinement requires a direct u8 length as the loop limit. */
+export function isByteWindowLimit(
+  e: IrExpr,
+): e is IrExpr & { kind: "bytesIntrinsic"; receiver: IrExpr & { kind: "varRef" } } {
+  return (
+    e.kind === "bytesIntrinsic" &&
+    (e.method === "length" || e.method === "byteLength") &&
+    e.receiver.kind === "varRef" &&
+    e.receiver.type.kind === "bytes" &&
+    e.receiver.type.elem === "u8"
+  );
+}
 /** A complete-record guard proves both the last field's extent and exact
  * affine offsets. The checked loop remains authoritative for partial input.
  * Only bounded, synchronous bodies with stable direct receivers qualify. */
@@ -68,11 +80,7 @@ export function matchByteWindow(
     Object.is(counted.start.value, -0) ||
     counted.step <= 1 ||
     counted.inclusive ||
-    counted.limit.kind !== "bytesIntrinsic" ||
-    (counted.limit.method !== "length" && counted.limit.method !== "byteLength") ||
-    counted.limit.receiver.kind !== "varRef" ||
-    counted.limit.receiver.type.kind !== "bytes" ||
-    counted.limit.receiver.type.elem !== "u8"
+    !isByteWindowLimit(counted.limit)
   )
     return null;
   const receiver = counted.limit.receiver;
