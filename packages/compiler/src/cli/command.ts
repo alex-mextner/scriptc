@@ -731,6 +731,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values["keep-exports"] || values["lto-exports"] ? { keepExports: true } : {}),
       ...(values["lto-exports"] ? { ltoExports: true } : {}),
       ...(values["export-init"] !== undefined ? { exportInit: values["export-init"] } : {}),
+      ...(values["init-bodies"] !== undefined
+        ? { initBodiesPath: resolve(values["init-bodies"]) }
+        : {}),
       ...(values["artifact-origins"] ? { artifactOrigins: true } : {}),
       ...(values.proofs !== undefined ? { proofsPath: resolve(values.proofs) } : {}),
       ...(values["require-proofs"] || values.proofs !== undefined ? { requireProofs: true } : {}),

@@ -3619,7 +3619,7 @@ export class LlEmitter {
             profiled,
             this.cpuCopies,
             this.cpuCopies === "dispatch" ? this.copySelection() : undefined,
-            new Set(initBodySymbols(this)),
+            new Set(this.exportInit === null ? [] : initBodySymbols(this.mod, this.exportInit)),
           );
     const all = this.heapCensus === null ? out : [...out, this.heapCensus.definitions().join("\n")];
     return alignFunctionEntries(all);

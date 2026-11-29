@@ -44,6 +44,7 @@ export const CLI_OPTIONS = {
   "keep-exports": { type: "boolean", default: false },
   "lto-exports": { type: "boolean", default: false },
   "export-init": { type: "string" },
+  "init-bodies": { type: "string" },
   "artifact-origins": { type: "boolean", default: false },
   proofs: { type: "string" },
   "require-proofs": { type: "boolean", default: false },
@@ -532,6 +533,18 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  "init-bodies": {
+    entries: [
+      {
+        term: "--init-bodies <path>",
+        help: [
+          "with --export-init, write the symbols of the bodies that",
+          "initializer runs to <path> as a JSON array: the initializer,",
+          "the entry function and each module's initializer",
+        ],
+      },
+    ],
+  },
   "artifact-origins": {
     entries: [
       {
@@ -820,6 +833,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "keep-exports",
   "lto-exports",
   "export-init",
+  "init-bodies",
   "artifact-origins",
   "proofs",
   "require-proofs",

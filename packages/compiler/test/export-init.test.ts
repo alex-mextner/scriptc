@@ -30,7 +30,7 @@ function _x25_init_user(): number {
         outPath: llPath,
         outputKind: "llvm",
         keepExports: true,
-        ...(exportInit === undefined ? {} : { exportInit }),
+        ...(exportInit === undefined ? {} : { exportInit, initBodiesPath: join(dir, "bodies.json") }),
       });
       if (!res.ok) {
         throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
@@ -61,6 +61,20 @@ function _x25_init_user(): number {
       "ptr @sc_f__x25_main",
     ]);
     expect(withInit).toMatch(/^define internal [^\n]*@sc_f__x25_init_user\(/m);
+    // The same list is the build's own answer, beside the artifact: an audit
+    // takes the bodies from it, never from the artifact's text.
+    expect(JSON.parse(await readFile(join(dir, "bodies.json"), "utf8"))).toEqual(
+      node![1]!.split(", ").map((operand) => operand.slice("ptr @".length)),
+    );
+    const alone = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      initBodiesPath: join(dir, "alone.json"),
+    });
+    expect(alone.ok).toBe(false);
+    expect(existsSync(join(dir, "alone.json"))).toBe(false);
     expect(bare).not.toContain("scriptc.init_bodies");
     // The entry evaluates the module and names nothing else: an object whose
     // module values need no runtime links without one.

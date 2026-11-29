@@ -157,6 +157,13 @@ export interface CompileBaseOptions {
    * reads module-level values only after its host called it; a repeat call
    * evaluates nothing (the module's run-once guard). */
   exportInit?: string;
+  /** `--init-bodies <path>`: with `exportInit`, write the symbols of the
+   * bodies that initializer runs (the initializer, the entry function and each
+   * module's initializer) to `path` as a JSON array of strings. An audit of
+   * the artifact knows them from the functions a program wrote by this list
+   * alone: a symbol name shows nothing, and no text in the artifact is the
+   * compiler's word. */
+  initBodiesPath?: string;
   /** Attach declaration and instruction origins to LLVM for an external native object audit. */
   artifactOrigins?: boolean;
   /** `--proofs <path>`: path to an `scriptc-proof-cert/v1` JSON proof certificate.

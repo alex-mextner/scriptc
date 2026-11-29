@@ -92,7 +92,7 @@ import {
   targetLevelDefs,
 } from "./cpu-dispatch.js";
 import { LANE_INIT_CALL, lanePlansEnabled, laneToggleDefs } from "./lanes.js";
-import type { IrFunction } from "../../ir/ir.js";
+import type { IrFunction, IrModule } from "../../ir/ir.js";
 import { ERROR_READER_PROPERTIES, errorReaderName } from "../../ir/function-references.js";
 import {
   type FunctionLayout,
@@ -1538,7 +1538,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       // mangles like a module initializer. The compiler names them here, by
       // names that are its own (no source identifier holds `%`). LLVM keeps
       // the list and nulls the entry of a body it removes.
-      const bodies = initBodySymbols(emitter);
+      const bodies = initBodySymbols(emitter.mod, emitter.exportInit);
       out.push(
         `${INIT_BODIES_METADATA} = !{!${INIT_BODIES_NODE}}`,
         `!${INIT_BODIES_NODE} = !{${bodies.map((symbol) => `ptr @${symbol}`).join(", ")}}`,
@@ -3245,14 +3245,15 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
   return { globals, defs };
 }
 
-/** The symbols of the bodies an exported initializer runs: the initializer,
- * the entry function and each module's initializer. None without one. */
-export function initBodySymbols(emitter: LlEmitter): string[] {
-  if (emitter.exportInit === null) return [];
+/** The symbols of the bodies the exported initializer `exportInit` of `mod`
+ * runs: the initializer, the entry function and each module's initializer.
+ * The names they are chosen by are the compiler's own: no source identifier
+ * holds `%`. */
+export function initBodySymbols(mod: IrModule, exportInit: string): string[] {
   return [
-    emitter.exportInit,
-    ...emitter.mod.functions
-      .filter((fn) => fn.name === emitter.mod.entry || /^%init\.\d+$/.test(fn.name))
+    exportInit,
+    ...mod.functions
+      .filter((fn) => fn.name === mod.entry || /^%init\.\d+$/.test(fn.name))
       .map((fn) => mangleFunction(fn.name)),
   ];
 }

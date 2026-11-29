@@ -120,6 +120,7 @@ import {
   LlvmUnsupportedError,
   lowRegionTarget,
 } from "./backend/llvm/emitter.js";
+import { initBodySymbols } from "./backend/llvm/emit-module.js";
 import { inlineRcOption } from "./backend/llvm/shapes.js";
 import {
   emitNativeArtifact,
@@ -1414,6 +1415,12 @@ async function prepareExecutableInput(
         sourceTexts,
       };
     }
+    if (opts.initBodiesPath !== undefined && opts.exportInit !== undefined) {
+      await writeFile(
+        opts.initBodiesPath,
+        `${JSON.stringify(initBodySymbols(mod, opts.exportInit))}\n`,
+      );
+    }
     let llvm: string | readonly string[];
     try {
       llvm = emitLlvmModuleSource(mod, {
@@ -2093,6 +2100,19 @@ async function compileTracked(
         nativeCodegenDiag(
           "SC3002",
           "--lto-exports keeps exports as LLVM IR for an LTO link: it requires --emit=llvm",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
+  if (opts.initBodiesPath !== undefined && opts.exportInit === undefined) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--init-bodies lists the bodies an exported initializer runs: it requires --export-init",
           entryPath,
         ),
       ],
