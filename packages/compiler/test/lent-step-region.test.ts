@@ -437,8 +437,13 @@ function inner(n: number): number {
     return -42;
   }
 }
+// The handler discharges an ordinary throw from the call, never a step's end.
 function run(f: (n: number) => number, n: number): number {
-  return f(n);
+  try {
+    return f(n);
+  } catch {
+    return -7;
+  }
 }
 export function step(n: number): number {
   const choices: ((k: number) => number)[] = [(k: number) => inner(k), (k: number) => k * 2];
