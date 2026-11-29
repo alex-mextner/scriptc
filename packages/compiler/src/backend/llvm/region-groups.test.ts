@@ -716,6 +716,45 @@ console.log(total);
   expect(callsOf(mod, "iterated").some((c) => groups.roots.has(c))).toBe(false);
 });
 
+test("a builder that returns its object or null is fresh, and its result a root", async () => {
+  const mod = await moduleFor(`
+class Cell {
+  next: Cell | null;
+  value: number;
+  constructor(value: number, next: Cell | null) {
+    this.value = value;
+    this.next = next;
+  }
+}
+const shared = new Cell(-1, null);
+function chain(n: number): Cell | null {
+  if (n < 0) return null;
+  let head: Cell | null = null;
+  for (let i = 0; i < n; i++) head = new Cell(i, head);
+  return head;
+}
+function sharedOrNull(n: number): Cell | null {
+  return n < 0 ? null : shared;
+}
+function sum(c: Cell | null): number {
+  let s = 0;
+  for (let at = c; at !== null; at = at.next) s += at.value;
+  return s;
+}
+let total = 0;
+for (let r = -1; r < 4; r++) total += sum(chain(r)) + sum(sharedOrNull(r));
+console.log(total);
+`);
+  const groups = analyzeRegionGroups(mod);
+  // The null arm holds no reference: every value the builder returns is
+  // one it allocated.
+  expect(groups.fresh.has("chain")).toBe(true);
+  expect(callsOf(mod, "chain").some((c) => groups.roots.has(c))).toBe(true);
+  // A module object returned beside null is not the builder's own.
+  expect(groups.fresh.has("sharedOrNull")).toBe(false);
+  expect(callsOf(mod, "sharedOrNull").some((c) => groups.roots.has(c))).toBe(false);
+});
+
 test("the source table names the allocation kinds", () => {
   const allocations = Object.entries(SOURCE_KINDS)
     .filter(([, how]) => how === "allocation")

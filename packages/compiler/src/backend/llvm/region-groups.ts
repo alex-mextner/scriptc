@@ -1326,8 +1326,11 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
       if (node.kind === "return") {
         const v = node.value;
         if (v !== null && refType(v.type)) {
+          // A leaf (`null`, a number, a string) holds no reference, so it
+          // costs a value made of members nothing: `return null` beside
+          // `return head` still returns only what the function allocated.
           for (const u of leaves(v)) {
-            if (!(memberSource(u) || (u.kind === "varRef" && members.has(u.localId))))
+            if (!(leaf(u) || memberSource(u) || (u.kind === "varRef" && members.has(u.localId))))
               returnsFresh = false;
             if (u.kind === "call" && !fresh.has(u.callee)) returnsFresh = false;
           }
