@@ -3879,8 +3879,8 @@ export class LlEmitter {
 
   private mangledFunctions: Map<string, string> | null = null;
 
-  /** The module functions whose ordinary or borrowed body `text` mentions. */
-  *mentionedFunctions(text: string): Generator<string> {
+  /** Visit ordinary and borrowed mentions in text order, stopping when the visitor says true. */
+  someMentionedFunction(text: string, visit: (callee: string) => boolean): boolean {
     if (this.mangledFunctions === null) {
       this.mangledFunctions = new Map();
       for (const fn of this.mod.functions) {
@@ -3903,9 +3903,11 @@ export class LlEmitter {
         continue;
       }
       const callee = this.mangledFunctions.get(text.slice(at + 1, end));
-      if (callee !== undefined) yield callee;
+      if (callee !== undefined && visit(callee)) return true;
       at = text.indexOf("@sc_", end);
     }
+
+    return false;
   }
 
   /** Chooses the native async functions and async generators whose bodies
@@ -3932,11 +3934,14 @@ export class LlEmitter {
     // Coroutine bodies emitted below are the only inline-await callers, and
     // replacing their text changes no other function's parking.
     this.inlineAwaitable = this.neverParkingAsync(parks);
+
+    let checking = "";
+    const mentionsParkingCallee = (callee: string): boolean =>
+      callee !== checking && parks.has(callee);
     const qualifies = (fn: IrFunction, text: string, suspends: RegExp): boolean => {
       if (suspends.test(text)) return false;
-      for (const callee of this.mentionedFunctions(text))
-        if (callee !== fn.name && parks.has(callee)) return false;
-      return true;
+      checking = fn.name;
+      return !this.someMentionedFunction(text, mentionsParkingCallee);
     };
     this.mod.functions.forEach((fn, index) => {
       if (fn.async !== true) return;

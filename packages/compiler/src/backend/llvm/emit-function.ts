@@ -1911,17 +1911,22 @@ export function parkingFunctions(emitter: LlEmitter): Set<string> | null {
   const mentionedBy = new Map<string, Set<string>>();
   const parks = new Set<string>();
   const work: string[] = [];
+
+  let caller = "";
+  const collectMention = (callee: string): boolean => {
+    if (callee === caller) return false;
+    let callers = mentionedBy.get(callee);
+    if (callers === undefined) mentionedBy.set(callee, (callers = new Set()));
+    callers.add(caller);
+    return false;
+  };
   for (const [name, text] of emitter.fnDefText) {
     if (mentionsSuspension(text)) {
       parks.add(name);
       work.push(name);
     }
-    for (const callee of emitter.mentionedFunctions(text)) {
-      if (callee === name) continue;
-      let callers = mentionedBy.get(callee);
-      if (callers === undefined) mentionedBy.set(callee, (callers = new Set()));
-      callers.add(name);
-    }
+    caller = name;
+    emitter.someMentionedFunction(text, collectMention);
   }
   while (work.length > 0) {
     const callers = mentionedBy.get(work.pop()!);
