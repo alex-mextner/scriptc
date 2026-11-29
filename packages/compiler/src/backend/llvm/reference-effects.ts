@@ -229,8 +229,10 @@ function statementPreservesEdges(s: IrStmt, privateLocals?: ReadonlySet<string>)
 }
 
 /** The module functions a virtual call can reach: the implementation the
- * static class inherits or declares, plus every override in its subtree.
- * Runtime classes keep their dispatch out of view, so they answer null. */
+ * static class dispatches to (its nearest concrete declaration, past any
+ * abstract re-declaration, as vtEntriesFor fills the vtable), plus every
+ * override in its subtree. Runtime classes keep their dispatch out of view,
+ * so they answer null. */
 export class VirtualTargets {
   private readonly classes = new Map<string, IrClassDef>();
   private readonly children = new Map<string, IrClassDef[]>();
@@ -256,27 +258,26 @@ export class VirtualTargets {
   }
 
   private compute(className: string, method: string): readonly string[] | null {
-    const declares = (cls: IrClassDef): "concrete" | "abstract" | null =>
-      cls.methods?.includes(method) !== true
-        ? null
-        : cls.abstractMethods?.includes(method) === true
-          ? "abstract"
-          : "concrete";
+    const concrete = (cls: IrClassDef): boolean =>
+      cls.methods?.includes(method) === true && cls.abstractMethods?.includes(method) !== true;
     const targets = new Set<string>();
-    // The nearest declaration on the static class or its ancestors.
+    // The nearest concrete declaration on the static class or its ancestors:
+    // a class whose chain re-declares the method abstract without a body
+    // below it still runs the concrete ancestor's (vtEntriesFor).
     for (let name: string | undefined = className; name !== undefined;) {
       const cls = this.classes.get(name);
       if (!cls || cls.runtime) return null;
-      const declared = declares(cls);
-      if (declared === "concrete") targets.add(`%${cls.name}.${method}`);
-      if (declared !== null) break;
+      if (concrete(cls)) {
+        targets.add(`%${cls.name}.${method}`);
+        break;
+      }
       name = cls.base;
     }
     const pending = [...(this.children.get(className) ?? [])];
     while (pending.length > 0) {
       const cls = pending.pop()!;
       if (cls.runtime) return null;
-      if (declares(cls) === "concrete") targets.add(`%${cls.name}.${method}`);
+      if (concrete(cls)) targets.add(`%${cls.name}.${method}`);
       pending.push(...(this.children.get(cls.name) ?? []));
     }
     return [...targets];
