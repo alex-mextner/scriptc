@@ -35,14 +35,17 @@ export function findIntegerViews(
   const excluded = new Set(
     [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
   );
+  // Start with the original demand. A guard can remove it only if every
+  // other loop read is a plain numeric comparison. Unknown consumers keep
+  // the view; this proof does not need a list of lowering intrinsics.
+  let guardedOnly: Set<string> | undefined;
+  if (finiteU32Inputs?.size) {
+    guardedOnly = new Set();
+    for (const use of finiteU32Inputs) if (use.kind === "varRef") guardedOnly.add(use.localId);
+  }
   let loopDepth = 0;
   const operand = (expr: IrExpr): void => {
-    if (
-      loopDepth > 0 &&
-      expr.kind === "varRef" &&
-      expr.type.kind === "f64" &&
-      !finiteU32Inputs?.has(expr)
-    )
+    if (loopDepth > 0 && expr.kind === "varRef" && expr.type.kind === "f64")
       wanted.add(expr.localId);
   };
   const declared = new Set<string>();
@@ -52,11 +55,20 @@ export function findIntegerViews(
     if (!value || !bitwiseValue(value)) nonBitwise.add(localId);
   };
   const expr = (node: IrExpr): boolean => {
+    if (guardedOnly?.size && loopDepth > 0 && node.kind === "varRef" && !finiteU32Inputs?.has(node))
+      guardedOnly.delete(node.localId);
     if (node.kind === "assignExpr") stored(node.localId, node.value);
     else if (node.kind === "incDec") nonBitwise.add(node.localId);
     else if (loopDepth > 0 && node.kind === "bin" && COMPARES.has(node.op)) {
       for (const side of [node.left, node.right])
         if (side.kind === "varRef" && side.type.kind === "f64") compared.add(side.localId);
+      if (guardedOnly?.size && node.left.type.kind === "f64" && node.right.type.kind === "f64") {
+        // Only the immediate reads are comparisons. Any operand expression
+        // can itself contain a word consumer, so visit it normally.
+        if (node.left.kind !== "varRef") expr(node.left);
+        if (node.right.kind !== "varRef") expr(node.right);
+        return true;
+      }
     }
     if (
       node.kind === "bin" &&
@@ -109,6 +121,7 @@ export function findIntegerViews(
   // A conversion observed only after a floating loop must not add work to
   // each iteration. Expression results still carry their existing views.
   fn.body.every(stmt);
+  if (guardedOnly) for (const id of guardedOnly) wanted.delete(id);
   for (const id of compared) if (declared.has(id) && !nonBitwise.has(id)) wanted.add(id);
   const eligible = new Set(
     fn.locals

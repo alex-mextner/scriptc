@@ -50,6 +50,40 @@ test("selects computed integer views without assuming the original number is int
   expect(findIntegerViews(straight).size).toBe(0);
 });
 
+for (const name of ["experimental.popcnt32", "experimental.ctz32"] as const) {
+  test(`a separate ${name} branch retains the ordinary word view`, () => {
+    const fn = fixture();
+    const fast = ref("input");
+    const loop: IrStmt = {
+      kind: "while",
+      loc,
+      cond: { kind: "boolLit", value: true, type: BOOL, loc },
+      body: [
+        {
+          kind: "if",
+          loc,
+          cond: { kind: "boolLit", value: true, type: BOOL, loc },
+          then: [
+            {
+              kind: "exprStmt",
+              loc,
+              expr: { kind: "intrinsic", name, args: [ref("input")], type: F64, loc },
+            },
+          ],
+          else_: [
+            {
+              kind: "exprStmt",
+              loc,
+              expr: { kind: "bin", op: ">>>", left: fast, right: num(0), type: F64, loc },
+            },
+          ],
+        },
+      ],
+    };
+    fn.body = [loop];
+    expect(findIntegerViews(fn, undefined, new Set([fast])).has("input")).toBe(true);
+  });
+}
 test("excludes locals whose values are supplied by iteration or specialized induction", () => {
   const fn = fixture();
   fn.body.push({
