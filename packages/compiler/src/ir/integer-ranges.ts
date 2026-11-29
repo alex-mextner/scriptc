@@ -825,7 +825,10 @@ export function analyzeIntegerRangeFacts(
         // One shared IR object must qualify at every evaluation. Unknown
         // occurrences delete the fact, and a later guard cannot restore it.
         if (e === finiteInput) {
-          if (!ranges.has(e)) (finiteU32Inputs ??= new Set()).add(e);
+          if (!ranges.has(e)) {
+            finiteU32Inputs ??= new Set<IrExpr>();
+            finiteU32Inputs.add(e);
+          }
         } else finiteU32Inputs?.delete(e);
         range = facts.get(e.localId) ?? boxedRange(e.localId);
         break;
