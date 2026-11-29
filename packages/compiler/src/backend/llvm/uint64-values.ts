@@ -498,6 +498,14 @@ function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | nu
   return out;
 }
 
+/** Only the unboxed scalar leaves a conditional arm. Release anything the
+ * conversion owned before the branch to the phi's block. */
+function emitUInt64Arm(host: LlvmEmitterContext, expr: IrExpr): string {
+  host.frames.push([]);
+  const value = emitUInt64(host, expr);
+  host.releaseTemps(host.frames.pop()!);
+  return value;
+}
 /** Emit any `bigint`-typed IR expression directly to an unboxed LLVM `i64`. */
 export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
   const B = host.B;
@@ -525,11 +533,11 @@ export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
       const doneLbl = B.newLabel("u64.done");
       B.condBr(cond.name, thenLbl, elseLbl);
       B.startBlock(thenLbl);
-      const tv = emitUInt64(host, e.then);
+      const tv = emitUInt64Arm(host, e.then);
       const thenEnd = B.currentLabel();
       B.br(doneLbl);
       B.startBlock(elseLbl);
-      const ev = emitUInt64(host, e.else_);
+      const ev = emitUInt64Arm(host, e.else_);
       const elseEnd = B.currentLabel();
       B.br(doneLbl);
       B.startBlock(doneLbl);

@@ -624,6 +624,48 @@ export function callBoth(n: number): number { return a(n) + b(n); }
   }
 });
 
+test("UInt64 ternary arms release their own boxed inputs before the scalar join", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-u64-ternary-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    await writeFile(
+      join(dir, "tag.ts"),
+      'import type { UInt64 } from "@scriptc/types"; export const tag: UInt64 = 0x7ff1000000000000n;',
+    );
+    await writeFile(
+      entry,
+      `import type { UInt64 } from "@scriptc/types";
+import { tag } from "./tag.js";
+export function pack(a: boolean): UInt64 { return a ? tag | 1n : tag; }
+export function nested(a: boolean, b: boolean): UInt64 { return a ? (b ? tag | 1n : tag) : tag | 2n; }
+export function keep(x: UInt64): UInt64 { return x ^ 3n; }
+export function argument(a: boolean): UInt64 { return keep(a ? tag | 1n : tag); }`,
+    );
+    const opts = { outDir: dir, keepExports: true };
+    const native = await compile(entry, {
+      ...opts,
+      outputKind: "obj",
+      outPath: join(dir, "main.o"),
+    });
+    if (!native.ok) throw new Error(native.diagnostics.map((d) => d.message).join("\n"));
+    const outPath = join(dir, "main.ll");
+    const ir = await compile(entry, { ...opts, outputKind: "llvm", outPath });
+    if (!ir.ok) throw new Error(ir.diagnostics.map((d) => d.message).join("\n"));
+    const ll = await readFile(outPath, "utf8");
+    for (const name of ["pack", "nested", "argument"]) {
+      const fn = extractFn(ll, name);
+      expect(fn).toContain("phi i64");
+      expect(fn).not.toContain("call ptr @scr_bigint_from_mag64");
+      const retains = [...fn.matchAll(/(%\w+) = call ptr @scr_bigint_retain_v/g)];
+      expect(retains.length).toBeGreaterThan(0);
+      for (const [_, value] of retains)
+        expect(fn.split(`call void @scr_bigint_release(ptr ${value})`)).toHaveLength(2);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 test("BigInt(Int32) + u64 / 1_000_000n pass NoThrow; bounded Number(u64) folds to trunc i64->i32 while unbounded preserves IEEE-754 rounding (2^53+1)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-u64-lowering-"));
   try {
