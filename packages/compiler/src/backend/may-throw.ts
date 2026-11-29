@@ -68,6 +68,11 @@ export function computeMayThrow(
     /** Optional BLAKE3-verified proof certificate index (supplies attested
      * non-zero divisors and attested index ranges). */
     proofCert?: ProofCertIndex;
+    /** Answer which functions may end a host's step instead (llvm/
+     * lent-region.ts): the named functions do, through the same call,
+     * construction and indirect edges, and no handler stops it. Nothing
+     * else seeds the answer. */
+    endsStep?: ReadonlySet<string>;
   } = {},
 ): {
   fns: Set<string>;
@@ -205,8 +210,10 @@ export function computeMayThrow(
       list.push(`%${cls.name}.${m}`);
     }
   }
-  // Termination requests unwind through every handler of a worker program.
-  const handlersCatchAll = mod.workers !== true;
+  // Termination requests unwind through every handler of a worker program,
+  // and so does the end of a step.
+  const endsStep = options.endsStep;
+  const handlersCatchAll = mod.workers !== true && endsStep === undefined;
   const checkFreeSet = new Set(mod.contracts?.checkFree ?? []);
   const int32ParamsSet = new Set(mod.contracts?.int32Params ?? []);
   const int32LocalsSet = new Set(mod.contracts?.int32Locals ?? []);
@@ -733,7 +740,7 @@ export function computeMayThrow(
       ? undefined
       : { kind: "indirect", target, loc: facts.get(caller)?.callValueLoc ?? null };
   for (const [name, f] of facts) {
-    if (f.throws) mark(name, f.seed);
+    if (endsStep === undefined ? f.throws : endsStep.has(name)) mark(name, f.seed);
     if (f.callsValue) indirectCallers.push(name);
     for (const callee of new Set(f.callees)) {
       let list = callers.get(callee);

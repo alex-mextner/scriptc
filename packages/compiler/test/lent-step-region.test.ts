@@ -423,3 +423,60 @@ int main(void) {
     expect(stdout).toBe("1 1 0 0\n");
   });
 });
+test("a step that runs out of region behind a function value runs nothing more in its callers", async () => {
+  await inDir("scriptc-lent-indirect-", async (dir) => {
+    const source = `interface Cell {
+  x: number;
+}
+let committed = 0;
+function inner(n: number): number {
+  try {
+    const cells: Cell[] = [{ x: n }];
+    return cells[0]!.x;
+  } catch {
+    return -42;
+  }
+}
+function run(f: (n: number) => number, n: number): number {
+  return f(n);
+}
+export function step(n: number): number {
+  const choices: ((k: number) => number)[] = [(k: number) => inner(k), (k: number) => k * 2];
+  const out = run(choices[n > 100 ? 1 : 0]!, n);
+  committed++;
+  return out + 1;
+}
+export function effects(): number {
+  return committed;
+}
+`;
+    const host = String.raw`#include <stdint.h>
+#include <stdio.h>
+#include "scr_lent_region.h"
+extern double step(double n);
+extern double effects(void);
+extern _Bool scr_exc_pending(void);
+extern void scr_exc_clear(void);
+static uint8_t span[64];
+int main(void) {
+  ScrLentRegion r = { span, 0, 8, 0, 0, 0 };
+  if (scr_lent_region_bind(&r) != 0) return 10;
+  (void)step(5);
+  int pending = scr_exc_pending();
+  int exhausted = r.exhausted > r.end;
+  scr_exc_clear();
+  uint64_t peak = 0;
+  if (scr_lent_region_reset(&r, &peak) != 0) return 11;
+  printf("%d %d %.0f\n", pending, exhausted, effects());
+  return 0;
+}
+`;
+    const stdout = await hostRun(
+      dir,
+      source,
+      [{ name: "inner", decl: "function inner", stepLocal: ["{ x: n }"] }],
+      host,
+    );
+    expect(stdout).toBe("1 1 0\n");
+  });
+});
