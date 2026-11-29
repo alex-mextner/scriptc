@@ -129,6 +129,36 @@ test("an attested step-local allocation bumps the bound step region", async () =
   });
 });
 
+test("an attested object that holds a counted reference keeps the heap", async () => {
+  await inDir("scriptc-lent-counted-", async (dir) => {
+    const source = `interface Named {
+  name: string;
+  size: number;
+}
+export function step(n: number): number {
+  const items: Named[] = [{ name: "n" + n, size: n }];
+  return items[0]!.name.length + items[0]!.size;
+}
+`;
+    const entry = join(dir, "main.ts");
+    await writeFile(entry, source);
+    const outPath = join(dir, "main.ll");
+    const built = await compile(entry, {
+      outDir: dir,
+      outPath,
+      outputKind: "llvm",
+      keepExports: true,
+      proofsCert: certFor(entry, source, [
+        { name: "step", decl: "export function step", stepLocal: ['{ name: "n" + n, size: n }'] },
+      ]),
+    });
+    if (!built.ok) throw new Error(built.diagnostics.map((d) => d.message).join("\n"));
+    // A region never releases a field, so the string would leak at reset:
+    // the backend keeps the heap, and the certificate is not wrong.
+    expect(await readFile(outPath, "utf8")).not.toContain("scr_lent_region");
+  });
+});
+
 test("an attestation that a value stored in a module binding is step-local is refused", async () => {
   await inDir("scriptc-lent-forged-", async (dir) => {
     const source = `interface Point {

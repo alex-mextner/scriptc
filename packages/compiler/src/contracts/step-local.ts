@@ -5,21 +5,16 @@
  * The certificate's prover owns the claim (the value is read and passed
  * down, never returned past the step, stored in state, or live across a
  * `yield` or an `await`), and its interprocedural part. scriptc refuses an
- * attestation its own IR contradicts:
- * - the object holds a counted reference: nothing releases a field of a
- *   region object, and a reset reclaims bytes, not counts;
- * - the value, or a local that holds it, is stored in a module binding or
- *   into the graph of one, captured by a closure, or thrown, in the
- *   allocating function.
- * A refusal is a proof error, never a silent heap fallback: an attestation
- * that does not hold means the certificate is wrong. */
-import {
-  isRefCounted,
-  type IrClassDef,
-  type IrExpr,
-  type IrFunction,
-  type IrModule,
-} from "../ir/ir.js";
+ * attestation its own IR contradicts: the value, or a local that holds it,
+ * is stored in a module binding or into the graph of one, captured by a
+ * closure, or thrown, in the allocating function. A refusal is a proof
+ * error, never a silent heap fallback: an attestation that does not hold
+ * means the certificate is wrong.
+ *
+ * Whether the region can hold the object is the backend's question, not
+ * the certificate's: a layout it cannot hold keeps the heap
+ * (LlEmitter.lentRecord, lentClass). */
+import type { IrExpr, IrFunction } from "../ir/ir.js";
 import { storeOf, storeTarget } from "../backend/llvm/region-groups.js";
 import { forEachNode, type Node } from "../backend/llvm/region-ir.js";
 import { transparent } from "../ir/analysis.js";
@@ -32,39 +27,10 @@ export interface StepLocalRefusal {
 /** Module bindings are named `%g.<qualifier>.<name>` (ir.ts IrGlobal). */
 const moduleBinding = (id: string): boolean => id.startsWith("%g.");
 
-/** The reference field of the allocated type that makes it unfit for the
- * region, or null. */
-function countedField(
-  mod: IrModule,
-  classes: ReadonlyMap<string, IrClassDef>,
-  site: IrExpr,
-): string | null {
-  if (site.type.kind === "record") {
-    const shapeId = site.type.shapeId;
-    const shape = (mod.records ?? []).find((r) => r.id === shapeId);
-    if (shape === undefined || shape.indexValue !== undefined) return "an index signature";
-    return shape.fields.find((f) => isRefCounted(f.type))?.name ?? null;
-  }
-  if (site.kind === "new") {
-    for (let cls = classes.get(site.className); cls !== undefined;) {
-      const field = cls.fields.find((f) => isRefCounted(f.type));
-      if (field !== undefined) return field.name;
-      cls = cls.base === undefined ? undefined : classes.get(cls.base);
-    }
-    return null;
-  }
-  return "no object layout";
-}
-
 /** The refusals of the step-local `sites` of `fn`. */
-export function stepLocalRefusals(
-  mod: IrModule,
-  fn: IrFunction,
-  sites: ReadonlySet<IrExpr>,
-): StepLocalRefusal[] {
+export function stepLocalRefusals(fn: IrFunction, sites: ReadonlySet<IrExpr>): StepLocalRefusal[] {
   const out: StepLocalRefusal[] = [];
   if (sites.size === 0) return out;
-  const classes = new Map((mod.classes ?? []).map((c) => [c.name, c]));
   const parent = new Map<Node, Node | undefined>();
   const refs = new Map<string, Node[]>();
   forEachNode(fn.body, (node, p) => {
@@ -81,14 +47,6 @@ export function stepLocalRefusals(
     if (node.kind === "closure") for (const id of node.captures) captured.add(id);
   });
   for (const site of sites) {
-    const field = countedField(mod, classes, site);
-    if (field !== null) {
-      out.push({
-        site,
-        reason: `its object holds a counted reference (${field}) a region never releases`,
-      });
-      continue;
-    }
     // The locals that hold the value in this function, and where it goes.
     const held = new Set<string>();
     const pending: Node[] = [site];

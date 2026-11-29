@@ -904,11 +904,7 @@ class ContractChecker {
     for (const fn of this.mod.functions) {
       const certFn = index.functionFor(fn);
       if (certFn === null) continue;
-      for (const { site, reason } of stepLocalRefusals(
-        this.mod,
-        fn,
-        index.attestedStepLocal(fn, certFn),
-      ))
+      for (const { site, reason } of stepLocalRefusals(fn, index.attestedStepLocal(fn, certFn)))
         this.report(
           "SC7005",
           site.loc,

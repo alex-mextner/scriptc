@@ -42,6 +42,7 @@ import {
 import { containsLoop, loopTestsEveryIteration } from "../loop-polls.js";
 import type {
   IrBytesElem,
+  IrClassDef,
   IrExpr,
   IrFfiCallbackParam,
   IrFfiImport,
@@ -10565,13 +10566,16 @@ export class LlEmitter {
   }
 
   /** A layout the step region can hold: counted (a header whose immortal
-   * count makes retains and releases no-ops), untraced, of fixed size, and
-   * built by a plain constructor. Every other attested site keeps the heap. */
+   * count makes retains and releases no-ops), untraced, of fixed size,
+   * built by a plain constructor, and owning no counted reference, since a
+   * region object's fields are never released and a reset reclaims bytes,
+   * not counts. Every other attested site keeps the heap. */
   private lentRecord(shapeId: string): boolean {
     const shape = this.recordsById.get(shapeId);
     return (
       shape !== undefined &&
       shape.indexValue === undefined &&
+      shape.fields.every((f) => !isRefCounted(f.type) || this.inlineUnions.record(f.type)) &&
       shape.freezable !== true &&
       this.publishedTypes?.recordGuarded(shapeId) !== true &&
       traceAdapter(this.shapeHost, { kind: "record", shapeId }) === null
@@ -10591,8 +10595,22 @@ export class LlEmitter {
       !this.programLifetime.has(className) &&
       this.inlineTailOf(className) === undefined &&
       this.publishedTypes?.classGuarded(className) !== true &&
-      traceAdapter(this.shapeHost, { kind: "object", className }) === null
+      traceAdapter(this.shapeHost, { kind: "object", className }) === null &&
+      this.ownsNoReference(meta.def)
     );
+  }
+
+  /** Whether instances of `def` and its bases hold no counted reference. */
+  private ownsNoReference(def: IrClassDef): boolean {
+    for (let cls: IrClassDef | undefined = def; cls !== undefined;) {
+      const name = cls.name;
+      if (
+        cls.fields.some((f) => isRefCounted(f.type) && !this.inlineUnions.classField(name, f.name))
+      )
+        return false;
+      cls = cls.base === undefined ? undefined : this.classMeta.get(cls.base)?.def;
+    }
+    return true;
   }
 
   /** The record shapes and classes that get a step constructor: those of the
