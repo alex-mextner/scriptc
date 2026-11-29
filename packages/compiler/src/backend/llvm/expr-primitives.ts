@@ -128,11 +128,9 @@ function emitIntegerOrNaNCompare(
   const compare = B.tmp();
   if (mixed64) {
     const lw = l.nanInteger && !li ? l.nanInteger : B.tmp();
-    if (lw !== l.nanInteger || li)
-      B.line(`${lw} = ${lSigned ? "sext" : "zext"} i32 ${left} to i64`);
+    if (lw !== l.nanInteger || li) B.line(`${lw} = ${lSigned ? "sext" : "zext"} i32 ${left} to i64`);
     const rw = r.nanInteger && !ri ? r.nanInteger : B.tmp();
-    if (rw !== r.nanInteger || ri)
-      B.line(`${rw} = ${rSigned ? "sext" : "zext"} i32 ${right} to i64`);
+    if (rw !== r.nanInteger || ri) B.line(`${rw} = ${rSigned ? "sext" : "zext"} i32 ${right} to i64`);
     B.line(`${compare} = icmp ${INTEGER_COMPARES[e.op]} i64 ${lw}, ${rw}`);
   } else {
     B.line(
@@ -145,13 +143,11 @@ function emitIntegerOrNaNCompare(
     [r, ri],
   ] as const) {
     if (integer || value.ordered === "true") continue;
-    const ordered =
-      value.ordered ??
-      (() => {
-        const t = B.tmp();
-        B.line(`${t} = fcmp ord double ${value.name}, 0.0`);
-        return t;
-      })();
+    const ordered = value.ordered ?? (() => {
+      const t = B.tmp();
+      B.line(`${t} = fcmp ord double ${value.name}, 0.0`);
+      return t;
+    })();
     const combined = B.tmp();
     if (e.op === "!==") {
       const unordered = B.tmp();
@@ -759,7 +755,8 @@ export function emitOperatorExpr(
           B.line(`${neg32} = sub i32 0, ${narrowInteger(host, vi)}`);
           return { name: t, type: e.type, uint32: neg32 };
         }
-      } else if (e.op === "!") B.line(`${t} = xor i1 ${v.name}, true`);
+      }
+      else if (e.op === "!") B.line(`${t} = xor i1 ${v.name}, true`);
       else {
         const value = host.emitToUint32(v.name, e.operand, v.uint32);
         const result = B.tmp();
@@ -1938,7 +1935,7 @@ export function emitRecordExpr(
       const rec = B.tmp();
       B.line(`${rec} = call ptr @${host.allocSym(mangleRecordNew(shapeId), e)}()`);
       const out = host.own({ name: rec, type: e.type });
-      // A full step region ends the step with a RangeError (lent-region.ts).
+      // A full step region ends the step (lent-region.ts).
       if (host.lentSite(e)) host.emitPendingCheck();
       // A null-prototype record: SCR_MAP_NULL_PROTO on the fresh map.
       if (e.nullProto) B.line(`store i8 1, ptr ${host.recordMapFlagsPtr(rec, shapeId)}`);

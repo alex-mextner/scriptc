@@ -131,13 +131,21 @@ test("an attested step-local allocation bumps the bound step region", async () =
 
 test("an attested object that holds a counted reference keeps the heap", async () => {
   await inDir("scriptc-lent-counted-", async (dir) => {
-    const source = `interface Named {
+    const source = `import type { NoThrow } from "@scriptc/types";
+interface Named {
   name: string;
   size: number;
 }
 export function step(n: number): number {
   const items: Named[] = [{ name: "n" + n, size: n }];
   return items[0]!.name.length + items[0]!.size;
+}
+export function caught(): NoThrow<number> {
+  try {
+    throw 1;
+  } catch {
+    return 2;
+  }
 }
 `;
     const entry = join(dir, "main.ts");
@@ -350,11 +358,20 @@ int main(void) {
 });
 test("a step that runs out of region inside a callee's handlers runs nothing more in its callers", async () => {
   await inDir("scriptc-lent-transitive-", async (dir) => {
-    const source = `interface Cell {
+    const source = `import type { NoThrow } from "@scriptc/types";
+interface Cell {
   x: number;
 }
 let committed = 0;
 let cleaned = 0;
+// Ending a step is no throw: a caught throw still keeps NoThrow.
+export function caught(): NoThrow<number> {
+  try {
+    throw 1;
+  } catch {
+    return 2;
+  }
+}
 function inner(n: number): number {
   try {
     const cells: Cell[] = [{ x: n }];

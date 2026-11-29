@@ -205,17 +205,8 @@ export function computeMayThrow(
       list.push(`%${cls.name}.${m}`);
     }
   }
-  // Termination requests unwind through every handler of a worker program,
-  // and so does a step region that runs out, in a module with step-local
-  // allocations (llvm/lent-region.ts).
-  const proofCert = options.proofCert;
-  const stepRegion =
-    proofCert !== undefined &&
-    mod.functions.some((fn) => {
-      const certFn = proofCert.functionFor(fn);
-      return certFn !== null && proofCert.attestedStepLocal(fn, certFn).size > 0;
-    });
-  const handlersCatchAll = mod.workers !== true && !stepRegion;
+  // Termination requests unwind through every handler of a worker program.
+  const handlersCatchAll = mod.workers !== true;
   const checkFreeSet = new Set(mod.contracts?.checkFree ?? []);
   const int32ParamsSet = new Set(mod.contracts?.int32Params ?? []);
   const int32LocalsSet = new Set(mod.contracts?.int32Locals ?? []);
@@ -251,13 +242,6 @@ export function computeMayThrow(
     const attestedDivs =
       certFn !== null && options.proofCert !== undefined
         ? options.proofCert.attestedNonZeroDivisors(fn, certFn)
-        : null;
-    // An allocation the certificate attests step-local takes the host's lent
-    // step region, and one that finds it full throws a RangeError
-    // (llvm/lent-region.ts).
-    const stepLocal =
-      certFn !== null && options.proofCert !== undefined
-        ? options.proofCert.attestedStepLocal(fn, certFn)
         : null;
     let strictBounds: ReadonlySet<IrExpr | IrStmt> | undefined;
     let fnRanges: IntegerRanges | null = null;
@@ -477,7 +461,10 @@ export function computeMayThrow(
         case "libCall":
           // The may-throw seed hook: throwing library calls (fs.*,
           // json.parse) count exactly like a `throw` statement.
-          if (rec.fn === "bigint.parse" && rec.args[0]?.kind === "strLit") {
+          if (
+            rec.fn === "bigint.parse" &&
+            rec.args[0]?.kind === "strLit"
+          ) {
             try {
               BigInt(rec.args[0].value);
               break;
@@ -632,10 +619,6 @@ export function computeMayThrow(
         }
         case "new":
           f.callees.push(`%${rec.className}.constructor`);
-          if (stepLocal?.has(rec) === true) f.throws = true;
-          break;
-        case "recordLit":
-          if (stepLocal?.has(rec) === true) f.throws = true;
           break;
         case "newValue": {
           // Construction through a class VALUE reaches the static class's

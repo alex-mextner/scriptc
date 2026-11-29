@@ -439,7 +439,8 @@ import {
   type ArenaPlan,
 } from "./arenas.js";
 import { lentNewSym, SCR_EXC_TERMINATE } from "./lent-region.js";
-import { children, type Node } from "./region-ir.js";
+import { children, forEachNode, type Node } from "./region-ir.js";
+import { VirtualTargets } from "./reference-effects.js";
 import {
   LlDyn,
   recordDynKeepsIdentity,
@@ -2016,7 +2017,7 @@ export class LlEmitter {
   readonly unwindAbi: Set<string>;
   /** Whether the function being emitted is one of unwindAbi. */
   currentUnwindAbi = false;
-  readonly indirectMayThrow: boolean;
+  indirectMayThrow: boolean;
   /** Worker programs: the functions that poll for termination on entry
    * (workerTerminationPolls); null outside worker programs. */
   readonly workerEntryPolls: ReadonlySet<string> | null;
@@ -10620,21 +10621,68 @@ export class LlEmitter {
     if (index === null || this.mod.lifetimeRegions === true) return;
     const shapes = new Set<string>();
     const classes = new Set<string>();
+    const ending = new Set<string>();
     for (const fn of this.mod.functions) {
       const certFn = index.functionFor(fn);
       if (certFn === null) continue;
       for (const e of index.attestedStepLocal(fn, certFn)) {
         if (e.type.kind === "record") {
-          if (this.lentRecord(e.type.shapeId)) shapes.add(e.type.shapeId);
+          if (!this.lentRecord(e.type.shapeId)) continue;
+          shapes.add(e.type.shapeId);
         } else if (e.kind === "new" && this.lentClass(e.className)) classes.add(e.className);
+        else continue;
+        ending.add(fn.name);
       }
     }
     if (shapes.size === 0 && classes.size === 0) return;
     this.shapeHost.lentShapes = shapes;
     this.shapeHost.lentClasses = classes;
+    this.markStepEnds(ending);
     // A record view has no object to place.
     const viewTargets = this.recordViewTargets;
     if (viewTargets !== null) for (const id of shapes) viewTargets.delete(id);
+  }
+
+  /** A function with a step site can end the step, and so can every
+   * function that calls one: their callers check the pending flag after the
+   * call, whatever the may-throw analysis answers. Ending a step is no
+   * throw (the program cannot catch it, and a NoThrow contract is about
+   * what it can), so it joins only the emitter's checks: `mayThrow` here,
+   * never the contract checker's. Indirect calls check in a module whose
+   * closures or methods can end a step. */
+  private markStepEnds(ending: Set<string>): void {
+    const vt = new VirtualTargets(this.mod.classes ?? []);
+    const callers = new Map<string, Set<string>>();
+    const closures = new Set<string>();
+    const edge = (callee: string, caller: string): void => {
+      let set = callers.get(callee);
+      if (set === undefined) callers.set(callee, (set = new Set()));
+      set.add(caller);
+    };
+    for (const fn of this.mod.functions)
+      forEachNode(fn.body, (node) => {
+        if (node.kind === "call") edge(node.callee, fn.name);
+        else if (node.kind === "new") edge(`%${node.className}.constructor`, fn.name);
+        else if (node.kind === "virtualCall")
+          for (const t of vt.targets(node.className, node.method) ?? []) edge(t, fn.name);
+        else if (node.kind === "closure") closures.add(node.fnName);
+      });
+    const queue = [...ending];
+    while (queue.length > 0)
+      for (const caller of callers.get(queue.pop()!) ?? [])
+        if (!ending.has(caller)) {
+          ending.add(caller);
+          queue.push(caller);
+        }
+    for (const name of ending) {
+      this.mayThrow.add(name);
+      if (closures.has(name)) this.indirectMayThrow = true;
+      const method = /^%(.+)\.([^.]+)$/.exec(name);
+      if (method !== null && this.classMeta.has(method[1]!)) {
+        this.mayThrowMethods.add(method[2]!);
+        this.indirectMayThrow = true;
+      }
+    }
   }
 
   /** The arena-aware constructor of `newSym` for an allocation of a
