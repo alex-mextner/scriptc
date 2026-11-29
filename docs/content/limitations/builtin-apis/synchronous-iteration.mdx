@@ -2,3 +2,5 @@
   Mapper-less checked `Array.from` accepts those iterators and plain array-like objects.
   Sparse checked arrays and general borrowed iterator factories are unsupported.
   Direct statically typed class loops accept iterators that are class instances or object literals; a loop that exits early calls the iterator's zero-parameter `return()`, as Node's IteratorClose does.
+  In a native library, spreading the built-in keys or values of a statically typed `Map` or `Set` reads them in insertion order and preserves element identity without keeping an iterator alive.
+  A stored typed collection iterator requires scalar backing slots, because the collection must not retain its own iterator.
