@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { runFrontend } from "../frontend/pipeline.js";
 import { loadProgram } from "../frontend/program-node.js";
+import { everyModuleNode } from "../ir/traverse.js";
 import { loadLibraryProfile } from "./library-profile.js";
 import { prepareLibrary } from "./prepare.js";
 
@@ -98,6 +99,27 @@ test("a structural iterator implementation is not admitted as a builtin collecti
   expect(result.ok).toBe(false);
 });
 
+test.each([
+  "interface Holder { label: string }; " +
+    "export function f(): number { " +
+    "const map = new Map<string, Holder>([['a', { label: 'A' }], ['b', { label: 'B' }]]); " +
+    "return [...map.keys()].join('').length; }",
+  "interface Holder { label: string }; " +
+    "export function f(): number { " +
+    "const set = new Set<Holder>([{ label: 'A' }, { label: 'B' }]); " +
+    "return [...set.keys(), ...set.values()].length; }",
+])("an immediate collection spread drains without an owned cursor (%#)", (source) => {
+  const result = prepare(source);
+  if (!result.ok) throw new Error(result.diagnostics.map((diag) => diag.message).join("; "));
+  expect(
+    everyModuleNode(result.mod, {
+      expr: (expr) => expr.kind !== "libCall" || expr.fn !== "dyn.newCollectionIterator",
+      stmt: () => true,
+      type: () => true,
+    }),
+  ).toBe(true);
+  expect(result.mod.functions.some((fn) => fn.generator !== undefined)).toBe(false);
+});
 test("primitive projection cannot hide a cursor cycle in its backing Map", () => {
   const result = prepare(
     "interface Holder { cursor?: Iterator<string, undefined, undefined>; } " +

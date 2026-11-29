@@ -26,6 +26,10 @@ import { lowerSafeIndexRead } from "./array-values.js";
 import { requireLiveBytes } from "./buffers.js";
 import { isSafeToRepeat } from "./expressions/evaluation-safety.js";
 
+/** A direct spread consumes its entire builtin iterator before any other expression runs. */
+export function isImmediateArraySpread(call: ts.CallExpression): boolean {
+  return ts.isSpreadElement(call.parent) && ts.isArrayLiteralExpression(call.parent.parent);
+}
 /** Synchronous libraries represent a statically known Map/Set iterator as
  * the existing live cursor rather than a synthetic generator around it. */
 export function lowerLibraryCollectionIteratorCall(
@@ -47,6 +51,7 @@ export function lowerLibraryCollectionIteratorCall(
   const mapped = lowerer.mapTypeOf(receiverType);
   if (member !== "next") {
     if (mapped?.kind !== "map" && mapped?.kind !== "set") return null;
+    if (isImmediateArraySpread(call)) return null;
     const resultType = lowerer.mapTypeOf(lowerer.typeOf(call));
     if (resultType?.kind !== "collectionIterator" || call.arguments.nodes.length !== 0) return null;
     const receiver = lowerer.lowerExpr(access.expression);

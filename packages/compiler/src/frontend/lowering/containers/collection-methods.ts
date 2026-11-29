@@ -62,6 +62,7 @@ import {
   appendCollectionCursor,
   generatorDrain,
   lowerCollectionIteratorValue,
+  isImmediateArraySpread,
 } from "../iterator-adapters.js";
 
 /** `<collection>.forEach(...)` in a JavaScript source whose call form the
@@ -311,9 +312,8 @@ function lowerMapIterDrainCall(
   method: "keys" | "values" | "entries",
 ): IrExpr {
   const loc = locOf(call);
-  const inArraySpread =
-    ts.isSpreadElement(call.parent) && ts.isArrayLiteralExpression(call.parent.parent);
-  if (!inArraySpread) return lowerCollectionIteratorCall(lowerer, call, receiver, method);
+  if (!isImmediateArraySpread(call))
+    return lowerCollectionIteratorCall(lowerer, call, receiver, method);
   // The pushed element type. For entries the checker's own element type —
   // the [K, V] tuple behind MapIterator<[K, V]> — carries the interned
   // tuple shape the surrounding literal will intern too.
@@ -759,6 +759,13 @@ export function lowerSetMethodCall(
     );
   }
   if (COLLECTION_ITERATOR_METHODS.has(name)) {
+    if (
+      lowerer.typeCtx.libraryCollections === true &&
+      (name === "keys" || name === "values") &&
+      call.arguments.nodes.length === 0 &&
+      isImmediateArraySpread(call)
+    )
+      return lowerCollectionSpread(lowerer, receiver, call);
     return lowerCollectionIteratorCall(lowerer, call, receiver, name);
   }
   if (SET_COMBINE_METHODS.has(name)) {
