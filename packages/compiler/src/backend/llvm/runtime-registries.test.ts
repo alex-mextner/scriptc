@@ -9,6 +9,7 @@ import {
   SCR_ARR_STATES,
 } from "./common.js";
 import { DYN_KIND, MESSAGE_KIND } from "./dyn.js";
+import { SCR_EXC_TERMINATE } from "./lent-region.js";
 import { mapKeyKindNum } from "./shapes.js";
 import {
   BOOL,
@@ -94,6 +95,10 @@ function expectSingleBits(values: Map<string, number>, what: string): void {
   }
   expectDistinct(values, what);
 }
+
+test("SCR_EXC_TERMINATE matches ScrExcKind", () => {
+  expect(cEnum("scr_exception.h", "ScrExcKind").get("SCR_EXC_TERMINATE")).toBe(SCR_EXC_TERMINATE);
+});
 
 test("DYN_KIND matches ScrDynKind", () => {
   const kinds = cEnum("scr_dyn.h", "ScrDynKind");

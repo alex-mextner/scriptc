@@ -125,7 +125,7 @@ test("an attested step-local allocation bumps the bound step region", async () =
     const ll = await readFile(outPath, "utf8");
     expect(ll).toMatch(/@scr_lent_region_cur = weak_odr thread_local global ptr null/);
     expect(ll).toMatch(/define weak_odr i32 @scr_lent_region_bind\(ptr/);
-    expect(ll).toMatch(/define weak_odr i64 @scr_lent_region_reset\(ptr/);
+    expect(ll).toMatch(/define weak_odr i32 @scr_lent_region_reset\(ptr %r, ptr/);
   });
 });
 
@@ -175,66 +175,146 @@ extern void scr_exc_clear(void);
 
 static uint8_t span[1 << 16];
 
+static uint64_t reset(ScrLentRegion *r) {
+  uint64_t peak = 0;
+  if (scr_lent_region_reset(r, &peak) != 0) exit(90);
+  return peak;
+}
+
 int main(void) {
-  ScrLentRegion r = { span, 0, sizeof span, 0, 0 };
+  ScrLentRegion r = { span, 0, sizeof span, 0, 0, 0 };
   /* Unbound: the heap path, the same answer. */
   double unbound = step(100);
   if (scr_lent_region_bind(&r) != 0) return 10;
-  ScrLentRegion inner = { span, 0, sizeof span, 0, 0 };
-  /* One writer per thread: a nested bind is refused and the outer one stays. */
+  ScrLentRegion inner = { span, 0, sizeof span, 0, 0, 0 };
+  /* One writer per thread: a nested bind is refused and the outer one stays,
+   * and only the bound region can be reset. */
   if (scr_lent_region_bind(&inner) != 1) return 11;
+  uint64_t none = 7;
+  if (scr_lent_region_reset(&inner, &none) != 1 || none != 7) return 11;
   double bound = step(100);
   if (bound != unbound) return 12;
   if (r.top == 0) return 13;
-  uint64_t big = scr_lent_region_reset(&r);
+  uint64_t big = reset(&r);
   if (r.top != 0 || r.peak != 0 || r.hwm != big || big == 0) return 14;
+  if (scr_lent_region_reset(&r, &none) != 1) return 14;
   /* Alternating steps report their own peaks; the mark keeps the largest. */
   if (scr_lent_region_bind(&r) != 0) return 15;
   if (step(10) != 135) return 16;
-  uint64_t small = scr_lent_region_reset(&r);
+  uint64_t small = reset(&r);
   if (!(small > 0 && small < big) || r.hwm != big) return 17;
   if (scr_lent_region_bind(&r) != 0) return 18;
   (void)step(100);
-  if (scr_lent_region_reset(&r) != big) return 19;
-  /* A step that outgrows the region ends with a typed RangeError at the
-   * export boundary; the host clears it, resets, and binds the next step. */
-  ScrLentRegion tiny = { span, 0, 64, 0, 0 };
+  if (reset(&r) != big) return 19;
+  /* A step that outgrows the region ends at the export boundary with the
+   * noncatchable termination and the request in exhausted; the host clears
+   * it, resets, and binds the next step. */
+  ScrLentRegion tiny = { span, 0, 64, 0, 0, 0 };
   if (scr_lent_region_bind(&tiny) != 0) return 20;
   (void)step(100);
-  if (!scr_exc_pending()) return 21;
+  if (!scr_exc_pending() || tiny.exhausted <= tiny.end) return 21;
   scr_exc_clear();
-  (void)scr_lent_region_reset(&tiny);
+  (void)reset(&tiny);
+  if (tiny.exhausted != 0) return 21;
   if (scr_lent_region_bind(&r) != 0) return 22;
   if (step(100) != unbound) return 23;
-  (void)scr_lent_region_reset(&r);
+  (void)reset(&r);
   printf("ok %.0f %llu %llu\n", unbound, (unsigned long long)big, (unsigned long long)small);
   return 0;
 }
 `;
 
-test("a host binds the region per step: same answers, reset peaks, typed exhaustion, one writer per thread", async () => {
+/** Builds `source` with `stepLocal` attested in `fn` as an object, links
+ * the C `host` against it, and runs it. */
+async function hostRun(
+  dir: string,
+  source: string,
+  fn: { name: string; decl: string; stepLocal: string[] }[],
+  host: string,
+): Promise<string> {
+  const entry = join(dir, "main.ts");
+  await writeFile(entry, source);
+  const object = join(dir, "main.o");
+  const built = await compile(entry, {
+    outDir: dir,
+    outPath: object,
+    outputKind: "obj",
+    keepExports: true,
+    proofsCert: certFor(entry, source, fn),
+  });
+  if (!built.ok) throw new Error(built.diagnostics.map((d) => d.message).join("\n"));
+  const harness = join(dir, "harness.c");
+  await writeFile(
+    harness,
+    `#include "${join(repoRoot, "packages/runtime/src/scr_lent_region.h")}"\n${host.replace('#include "scr_lent_region.h"\n', "")}`,
+  );
+  const exe = join(dir, "harness");
+  await compileC({ cPath: harness, outPath: exe, linkInputs: [object] });
+  return (await execFileAsync(exe)).stdout;
+}
+
+test("a host binds the region per step: same answers, reset peaks, exhaustion, one writer per thread", async () => {
   await inDir("scriptc-lent-native-", async (dir) => {
-    const entry = join(dir, "main.ts");
-    await writeFile(entry, STEP);
-    const object = join(dir, "main.o");
-    const built = await compile(entry, {
-      outDir: dir,
-      outPath: object,
-      outputKind: "obj",
-      keepExports: true,
-      proofsCert: certFor(entry, STEP, [
-        { name: "point", decl: "function point", stepLocal: [STEP_SITE] },
-      ]),
-    });
-    if (!built.ok) throw new Error(built.diagnostics.map((d) => d.message).join("\n"));
-    const harness = join(dir, "harness.c");
-    await writeFile(
-      harness,
-      `#include "${join(repoRoot, "packages/runtime/src/scr_lent_region.h")}"\n${HARNESS.replace('#include "scr_lent_region.h"\n', "")}`,
+    const stdout = await hostRun(
+      dir,
+      STEP,
+      [{ name: "point", decl: "function point", stepLocal: [STEP_SITE] }],
+      HARNESS,
     );
-    const exe = join(dir, "harness");
-    await compileC({ cPath: harness, outPath: exe, linkInputs: [object] });
-    const { stdout } = await execFileAsync(exe);
     expect(stdout).toMatch(/^ok 14850 \d+ \d+\n$/);
+  });
+});
+
+test("a step that runs out of region ends past the program's catch and finally handlers", async () => {
+  await inDir("scriptc-lent-catch-", async (dir) => {
+    const source = `interface Cell {
+  x: number;
+}
+let committed = 0;
+let cleaned = 0;
+export function step(n: number): number {
+  try {
+    const cells: Cell[] = [{ x: n }];
+    committed++;
+    return cells[0]!.x;
+  } catch {
+    return -42;
+  } finally {
+    cleaned++;
+  }
+}
+export function effects(): number {
+  return committed * 1000 + cleaned;
+}
+`;
+    const host = String.raw`#include <stdint.h>
+#include <stdio.h>
+#include "scr_lent_region.h"
+extern double step(double n);
+extern double effects(void);
+extern _Bool scr_exc_pending(void);
+extern void scr_exc_clear(void);
+static uint8_t span[64];
+int main(void) {
+  ScrLentRegion r = { span, 0, 8, 0, 0, 0 };
+  if (scr_lent_region_bind(&r) != 0) return 10;
+  double got = step(5);
+  int pending = scr_exc_pending();
+  scr_exc_clear();
+  uint64_t peak = 0;
+  if (scr_lent_region_reset(&r, &peak) != 0) return 11;
+  printf("%d %.0f %.0f\n", pending, got == -42 ? -42.0 : 0.0, effects());
+  return 0;
+}
+`;
+    const stdout = await hostRun(
+      dir,
+      source,
+      [{ name: "step", decl: "export function step", stepLocal: ["{ x: n }"] }],
+      host,
+    );
+    // Pending at the boundary, the catch did not answer -42, and neither the
+    // statement after the site nor the finally ran.
+    expect(stdout).toBe("1 0 0\n");
   });
 });

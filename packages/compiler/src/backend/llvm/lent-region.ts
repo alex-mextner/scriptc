@@ -11,9 +11,13 @@
  *   immortal count (its retains and releases change nothing, and nothing
  *   frees it singly), the interval's peak and the region's high-water mark
  *   raised;
- * - no room: the step ends (§4.3 rule 6) with a RangeError pending, which
- *   the site checks at once, so it reaches the host at the export boundary;
- *   the object comes from the heap so the frame unwinds over a valid value.
+ * - no room: the step ends (§4.3 rule 6). The constructor records the
+ *   request in the region's `exhausted` and leaves the noncatchable
+ *   termination pending (SCR_EXC_TERMINATE); the site checks it at once,
+ *   and every unwind of a module with step sites skips the program's catch
+ *   and finally handlers for it (LlEmitter.emitUnwind), so it reaches the
+ *   host at the export boundary with nothing after the site run. The
+ *   object comes from the heap so the frame unwinds over a valid value.
  * The bind, the reset and the thread's binding are defined here,
  * weak_odr, by every object that has a step site, so a link holds one
  * of each. */
@@ -24,12 +28,16 @@ export function lentNewSym(newSym: string): string {
   return `${newSym}.s`;
 }
 
+/** ScrExcKind's noncatchable context shutdown (scr_exception.h). */
+export const SCR_EXC_TERMINATE = 8;
+
 const REGION = "%ScrLentRegion";
-const EXHAUSTED = "step region exhausted";
 
 /** The region's layout, the thread's binding, and bind and reset. */
 function declareRegion(host: ArenaHost): void {
-  host.declare(`${REGION} = type { ptr, i64, i64, i64, i64 } ; base, top, end, peak, hwm`);
+  host.declare(
+    `${REGION} = type { ptr, i64, i64, i64, i64, i64 } ; base, top, end, peak, hwm, exhausted`,
+  );
   host.declare(`@scr_lent_region_cur = weak_odr thread_local global ptr null`);
   host.declare(`declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull)`);
   host.declare(
@@ -48,24 +56,29 @@ function declareRegion(host: ArenaHost): void {
       `}`,
     ].join("\n"),
   );
+  // Only the region bound on this thread is reset: a reset of any other
+  // changes nothing and answers 1.
   host.declare(
     [
-      `define weak_odr i64 @scr_lent_region_reset(ptr %r) nounwind {`,
+      `define weak_odr i32 @scr_lent_region_reset(ptr %r, ptr %peak.out) nounwind {`,
       `entry:`,
-      `  %topp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 1`,
-      `  store i64 0, ptr %topp`,
-      `  %peakp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 3`,
-      `  %peak = load i64, ptr %peakp`,
-      `  store i64 0, ptr %peakp`,
       `  %cur = call ptr @llvm.threadlocal.address.p0(ptr @scr_lent_region_cur)`,
       `  %bound = load ptr, ptr %cur`,
       `  %mine = icmp eq ptr %bound, %r`,
-      `  br i1 %mine, label %unbind, label %done`,
-      `unbind:`,
+      `  br i1 %mine, label %reset, label %refuse`,
+      `refuse:`,
+      `  ret i32 1`,
+      `reset:`,
+      `  %peakp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 3`,
+      `  %peak = load i64, ptr %peakp`,
+      `  store i64 %peak, ptr %peak.out`,
+      `  %topp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 1`,
+      `  store i64 0, ptr %topp`,
+      `  store i64 0, ptr %peakp`,
+      `  %exhp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 5`,
+      `  store i64 0, ptr %exhp`,
       `  store ptr null, ptr %cur`,
-      `  br label %done`,
-      `done:`,
-      `  ret i64 %peak`,
+      `  ret i32 0`,
       `}`,
     ].join("\n"),
   );
@@ -88,7 +101,9 @@ export function lentNewLines(
   const S = host.sizeType;
   host.declare(`declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)`);
   host.declare(`declare i64 @llvm.umax.i64(i64, i64)`);
-  host.declare(`declare void @scr_throw_error_msg(i32, ptr, ${S})`);
+  host.declare(`declare void @scr_exc_clear()`);
+  host.declare(`declare ptr @scr_exc_current_cell()`);
+  host.declare(`declare void @scr_exc_cell_changed()`);
   return [
     `define internal ptr @${lentNewSym(newSym)}() alwaysinline { ; in the bound step region`,
     `entry:`,
@@ -127,7 +142,12 @@ export function lentNewLines(
     ...init,
     `  ret ptr ${result}`,
     `full:`,
-    `  call void @scr_throw_error_msg(i32 2, ptr ${host.cstr(EXHAUSTED)}, ${S} ${EXHAUSTED.length})`,
+    `  %exhp = getelementptr inbounds ${REGION}, ptr %r, i32 0, i32 5`,
+    `  store i64 %next, ptr %exhp`,
+    `  call void @scr_exc_clear()`,
+    `  %cell = call ptr @scr_exc_current_cell()`,
+    `  store i32 ${SCR_EXC_TERMINATE}, ptr %cell ; ScrExcCell.kind`,
+    `  call void @scr_exc_cell_changed()`,
     `  br label %heap`,
     `heap:`,
     `  %h = call ptr @${newSym}()`,

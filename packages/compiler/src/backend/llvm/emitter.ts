@@ -437,7 +437,7 @@ import {
   planArenas,
   type ArenaPlan,
 } from "./arenas.js";
-import { lentNewSym } from "./lent-region.js";
+import { lentNewSym, SCR_EXC_TERMINATE } from "./lent-region.js";
 import { children, type Node } from "./region-ir.js";
 import {
   LlDyn,
@@ -5272,32 +5272,55 @@ export class LlEmitter {
    * unwind returns it as the dummy, so a call in tail position keeps a single
    * return and stays eligible for tail-call and recursion elimination. */
   emitUnwind(passThrough?: string): void {
-    if (this.mod.workers && this.tryStack.length > 0) {
-      const stop = this.B.newLabel("context.stop");
+    // A step region that runs out ends the step (lent-region.ts): its
+    // termination skips the program's handlers like a worker's stop does.
+    const region = this.shapeHost.lentShapes !== undefined;
+    if ((this.mod.workers || region) && this.tryStack.length > 0) {
       const ordinary = this.B.newLabel("context.throw");
-      if (this.executableTls) {
-        // A set stop bit unwinds while the active cell may still be clear:
-        // install the termination sentinel before skipping the handlers.
-        const word = this.loadExcFlag();
-        const bit = this.B.tmp();
-        const stopped = this.B.tmp();
-        this.B.line(`${bit} = and i32 ${word}, 2`);
-        this.B.line(`${stopped} = icmp ne i32 ${bit}, 0`);
-        this.B.condBr(stopped, stop, ordinary);
-        this.B.startBlock(stop);
-        this.declare(`declare zeroext i1 @scr_context_checkpoint()`);
-        this.B.line(`call zeroext i1 @scr_context_checkpoint()`);
-      } else {
-        this.declare(`declare zeroext i1 @scr_context_stopping()`);
-        const stopped = this.B.tmp();
-        this.B.line(`${stopped} = call zeroext i1 @scr_context_stopping()`);
-        this.B.condBr(stopped, stop, ordinary);
-        this.B.startBlock(stop);
+      const pastHandlers = (): void => {
+        const handlers = this.tryStack;
+        this.tryStack = [];
+        this.emitUnwind();
+        this.tryStack = handlers;
+      };
+      if (this.mod.workers) {
+        const stop = this.B.newLabel("context.stop");
+        const next = region ? this.B.newLabel("region.check") : ordinary;
+        if (this.executableTls) {
+          // A set stop bit unwinds while the active cell may still be clear:
+          // install the termination sentinel before skipping the handlers.
+          const word = this.loadExcFlag();
+          const bit = this.B.tmp();
+          const stopped = this.B.tmp();
+          this.B.line(`${bit} = and i32 ${word}, 2`);
+          this.B.line(`${stopped} = icmp ne i32 ${bit}, 0`);
+          this.B.condBr(stopped, stop, next);
+          this.B.startBlock(stop);
+          this.declare(`declare zeroext i1 @scr_context_checkpoint()`);
+          this.B.line(`call zeroext i1 @scr_context_checkpoint()`);
+        } else {
+          this.declare(`declare zeroext i1 @scr_context_stopping()`);
+          const stopped = this.B.tmp();
+          this.B.line(`${stopped} = call zeroext i1 @scr_context_stopping()`);
+          this.B.condBr(stopped, stop, next);
+          this.B.startBlock(stop);
+        }
+        pastHandlers();
+        if (region) this.B.startBlock(next);
       }
-      const handlers = this.tryStack;
-      this.tryStack = [];
-      this.emitUnwind();
-      this.tryStack = handlers;
+      if (region) {
+        const stop = this.B.newLabel("region.stop");
+        this.declare(`declare ptr @scr_exc_current_cell()`);
+        const cell = this.B.tmp();
+        const kind = this.B.tmp();
+        const ended = this.B.tmp();
+        this.B.line(`${cell} = call ptr @scr_exc_current_cell()`);
+        this.B.line(`${kind} = load i32, ptr ${cell} ; ScrExcCell.kind`);
+        this.B.line(`${ended} = icmp eq i32 ${kind}, ${SCR_EXC_TERMINATE}`);
+        this.B.condBr(ended, stop, ordinary);
+        this.B.startBlock(stop);
+        pastHandlers();
+      }
       this.B.startBlock(ordinary);
     }
     const target = this.tryStack[this.tryStack.length - 1];
