@@ -249,6 +249,7 @@ export class ReferenceWrites {
     private readonly immutable: ImmutableFields | null = null,
     /** The module's node index, read instead of walking the bodies. */
     private readonly nodes?: IrNodeIndex,
+    externalEntries?: ReadonlySet<string>,
   ) {
     this.key(HEAP_KEY);
     this.unions = new Map((types.unions ?? []).map((u) => [u.id, u]));
@@ -260,7 +261,10 @@ export class ReferenceWrites {
     this.freshConstructors = [...functions.values()].every((fn) =>
       this.onlySuperCalls(fn, constructors),
     );
-    this.callTargets = new CallTargets(functions, this.virtualTargets, nodes);
+    // Foreign callers can pass closures absent from the module, including
+    // to an export which also has known internal call sites.
+    this.foreignFunctionValues = externalEntries !== undefined && externalEntries.size > 0;
+    this.callTargets = new CallTargets(functions, this.virtualTargets, nodes, externalEntries);
     this.solve(constructors);
   }
 
@@ -1150,7 +1154,9 @@ class CallTargets {
     private readonly functions: ReadonlyMap<string, IrFunction>,
     virtualTargets: VirtualTargets,
     private readonly nodes: IrNodeIndex | undefined,
+    externalEntries?: ReadonlySet<string>,
   ) {
+    if (externalEntries) for (const name of externalEntries) this.opaque.add(name);
     const site = (callee: string, caller: IrFunction, args: readonly IrExpr[]): void => {
       let list = this.sites.get(callee);
       if (!list) this.sites.set(callee, (list = []));

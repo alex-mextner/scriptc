@@ -749,6 +749,127 @@ export function runTable(n: Int32): Int32 {
   }
 });
 
+test("CheckFree byte fields reload across transitive replacement and hoist only for the proven extent", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-byte-field-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const outPath = join(dir, "main.ll");
+    await writeFile(
+      entry,
+      `class Pool {
+  view: Uint8Array;
+  fixed: Uint8Array;
+  constructor(view: Uint8Array) { this.view = view; this.fixed = view; }
+}
+export function replace(p: Pool, next: Uint8Array): void { p.view = next; }
+export function grow(p: Pool, next: Uint8Array): void { replace(p, next); }
+/** @checkfree */
+export function across(p: Pool, next: Uint8Array, n: number): number {
+  let sum = 0;
+  for (let i = 0; i < n; ++i) {
+    sum += p.view[0]!;
+    grow(p, next);
+    sum += p.view[0]!;
+  }
+  return sum;
+}
+/** @checkfree */
+export function read(p: Pool): number { return p.view[0]!; }
+class Reassigned {
+  view: Uint8Array;
+  seen: number;
+  constructor(a: Uint8Array, b: Uint8Array) {
+    this.view = a;
+    this.seen = this.view[0]!;
+    this.view = b;
+  }
+}
+class EarlyRead {
+  view!: Uint8Array;
+  seen: boolean;
+  constructor(a: Uint8Array) { this.seen = this.view === a; this.view = a; }
+}
+/** @checkfree */
+export function afterReassign(p: Reassigned): number { return p.view[0]!; }
+/** @checkfree */
+export function afterEarly(p: EarlyRead): number { return p.view[0]!; }
+export function observed(a: Uint8Array, b: Uint8Array): number {
+  const r = new Reassigned(a, b);
+  const early = new EarlyRead(b);
+  return r.seen + afterReassign(r) + Number(early.seen) + afterEarly(early);
+}
+type RecordPool = { view: Uint8Array };
+export function changeRecord(p: RecordPool, next: Uint8Array): void { p.view = next; }
+/** @checkfree */
+export function readRecord(p: RecordPool): number { return p.view[0]!; }
+type FixedRecord = { fixed: Uint8Array };
+/** @checkfree */
+export function readFixed(p: FixedRecord): number { return p.fixed[0]!; }
+export function buildFixed(view: Uint8Array): number { return readFixed({ fixed: view }); }
+/** @checkfree */
+export function throughCallback(p: Pool, f: () => void): number {
+  const before = p.view[0]!;
+  f();
+  return before + p.view[0]!;
+}
+/** @checkfree */
+export function control(p: Pool, n: number): number {
+  let sum = 0;
+  for (let i = 0; i < n; ++i) sum += p.fixed[i & 1]!;
+  return sum;
+}
+export function run(a: Uint8Array, b: Uint8Array, n: number): number {
+  const p = new Pool(a);
+  const first = read(p);
+  grow(p, b);
+  return first + read(p) + across(p, a, n) + control(p, n);
+}`,
+    );
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    if (!res.ok) throw new Error(res.diagnostics.map((d) => d.message).join("\n"));
+    const ll = await readFile(outPath, "utf8");
+    const slots = (body: string) => [
+      ...body.matchAll(
+        /(%\w+) = getelementptr inbounds %(?:sc_o_(?:Pool|Reassigned|EarlyRead)|sc_rs_\w+), [^\n]+\n\s*(%\w+) = load ptr, ptr \1\b([^\n]*)/g,
+      ),
+    ];
+    // Class and record slots start as NULL, even when initialized exactly once.
+    for (const fn of ["control", "readFixed", "read", "readRecord", "afterReassign", "afterEarly"]) {
+      const observed = slots(extractFn(ll, fn));
+      expect(observed.length).toBeGreaterThan(0);
+      expect.soft(
+        observed.every((s) => !s[3]!.includes("!invariant.load")),
+        fn,
+      ).toBe(true);
+    }
+    const callback = extractFn(ll, "throughCallback");
+    const indirect = /call void %\w+\(/.exec(callback);
+    expect(indirect).not.toBeNull();
+    const resumed = callback.slice(indirect!.index + indirect![0].length);
+    expect(
+      slots(resumed).some((s) =>
+        resumed.includes(`getelementptr inbounds %ScrBytes, ptr ${s[2]},`),
+      ),
+    ).toBe(true);
+    const across = extractFn(ll, "across");
+    const call = /call void @sc_b?f_grow\(/.exec(across);
+    expect(call).not.toBeNull();
+    const after = across.slice(call!.index + call![0].length);
+    const reads = slots(after);
+    expect(
+      reads.some((s) => after.includes(`getelementptr inbounds %ScrBytes, ptr ${s[2]},`)),
+    ).toBe(true);
+    expect(slots(across).every((s) => !s[3]!.includes("!invariant.load"))).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("--keep-exports emits no-builtin-memset/bzero/memcpy/memmove and produces 0 _bzero/_memset relocs on 64-byte zero-fill", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-keep-exports-nobuiltin-"));
   try {

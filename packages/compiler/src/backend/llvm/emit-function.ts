@@ -381,20 +381,6 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   };
   emitter.currentCheckFree =
     emitter.debug === null && !fn.async && !fn.generator && checkFreeBase(fn.name);
-  let mutatesBytesFields = false;
-  if (emitter.currentCheckFree) {
-    everyStmtList(fn.body, {
-      expr: () => true,
-      stmt: (s) => {
-        if ((s.kind === "fieldSet" || s.kind === "recordSet") && s.value.type.kind === "bytes") {
-          mutatesBytesFields = true;
-          return false;
-        }
-        return true;
-      },
-    });
-  }
-  emitter.currentCheckFreeMutatesBytesFields = mutatesBytesFields;
   if (emitter.requireProofs) {
     emitter.bytesBounds = verifiedBytesBounds(
       numericFn,

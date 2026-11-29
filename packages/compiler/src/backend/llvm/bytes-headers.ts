@@ -32,34 +32,34 @@ export interface BytesHeaderScope {
   values: Map<string, BytesHeader>;
 }
 
-interface FieldReceiverRef {
-  objLocalId: string;
-  className: string;
-  field: string;
-}
+type FieldReceiverRef = Extract<IrExpr, { kind: "fieldGet" }>;
 
 function hoistFieldHeaders(
   emitter: LlEmitter,
   fieldRefs: ReadonlyMap<string, FieldReceiverRef>,
   rebound: ReadonlySet<string>,
-  mutatedFields: ReadonlySet<string>,
+  scope: string | IrStmt,
   parameters: ReadonlySet<string>,
 ): Map<string, BytesHeader> {
   const fields = new Map<string, BytesHeader>();
+  const rw = emitter.referenceWrites;
+  if (fieldRefs.size === 0 || rw === null || emitter.inConstructor) return fields;
+  const writes = typeof scope === "string" ? rw.summary(scope) : rw.stmt(scope);
   for (const [key, ref] of fieldRefs) {
-    if (rebound.has(ref.objLocalId)) continue;
-    const fieldKey = `${ref.className}\0${ref.field}`;
-    if (mutatedFields.has(fieldKey)) continue;
-    if (!emitter.readonlyBytesFields.has(fieldKey) && !emitter.currentCheckFree) continue;
-    const objLocal = emitter.currentLocals.get(ref.objLocalId);
+    if (ref.obj.kind !== "varRef") continue;
+    const id = ref.obj.localId;
+    if (rebound.has(id)) continue;
+    if (!emitter.currentCheckFree && !emitter.constructionOnlyField(ref)) continue;
+    if (rw.conflicts([rw.fieldKey(ref.className, ref.field)], writes)) continue;
+    const objLocal = emitter.currentLocals.get(id);
     if (objLocal === undefined || objLocal.boxed === true || objLocal.type.kind !== "object") {
       continue;
     }
-    if (objLocal.mutable && !parameters.has(ref.objLocalId)) continue;
+    if (objLocal.mutable && !parameters.has(id)) continue;
     const B = emitter.B;
     const obj = B.tmp();
     B.line(
-      `${obj} = load ptr, ptr ${emitter.binding(ref.objLocalId).slot}${emitter.slotAlias(ref.objLocalId)}`,
+      `${obj} = load ptr, ptr ${emitter.binding(id).slot}${emitter.slotAlias(id)}`,
     );
     const { ptr, type, inline } = emitter.classFieldPtr(
       obj,
@@ -95,19 +95,12 @@ export function emitLoopBytesHeaders(
   const receivers = new Set<string>();
   const fieldReceivers = new Map<string, FieldReceiverRef>();
   const rebound = new Set<string>();
-  const mutatedFields = new Set<string>();
   const receiver = (e: IrExpr): void => {
     if (e.kind === "varRef") {
       receivers.add(e.localId);
     } else if (e.kind === "fieldGet" && e.type.kind === "bytes" && e.obj.kind === "varRef") {
       const key = `${e.obj.localId}\0${e.className}\0${e.field}`;
-      if (!fieldReceivers.has(key)) {
-        fieldReceivers.set(key, {
-          objLocalId: e.obj.localId,
-          className: e.className,
-          field: e.field,
-        });
-      }
+      fieldReceivers.set(key, e);
     }
   };
   everyStmt(loop, {
@@ -127,7 +120,6 @@ export function emitLoopBytesHeaders(
     },
     stmt: (s) => {
       if (s.kind === "bytesSet") receiver(s.arr);
-      else if (s.kind === "fieldSet") mutatedFields.add(`${s.className}\0${s.field}`);
       else if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl")
         rebound.add(s.localId);
       else if (s.kind === "tryCatch" && s.catchLocalId !== null) rebound.add(s.catchLocalId);
@@ -150,7 +142,7 @@ export function emitLoopBytesHeaders(
       shared: emitter.mod.workers ? emitBytesSharedStorage(emitter, view) : null,
     });
   }
-  const fields = hoistFieldHeaders(emitter, fieldReceivers, rebound, mutatedFields, parameters);
+  const fields = hoistFieldHeaders(emitter, fieldReceivers, rebound, loop, parameters);
   if (locals.size === 0 && fields.size === 0) return null;
   return { fn: emitter.currentFunctionName, locals, fields, values: new Map() };
 }
@@ -171,7 +163,6 @@ export function emitFunctionBytesHeaders(
   const accessedBytesParams = new Set<string>(emitter.currentCheckFree ? bytesParamSet : []);
   const fieldReceivers = new Map<string, FieldReceiverRef>();
   const rebound = new Set<string>();
-  const mutatedFields = new Set<string>();
   const recordReceiver = (e: IrExpr): void => {
     if (e.kind === "varRef" && bytesParamSet.has(e.localId)) {
       accessedBytesParams.add(e.localId);
@@ -182,13 +173,7 @@ export function emitFunctionBytesHeaders(
       paramIds.has(e.obj.localId)
     ) {
       const key = `${e.obj.localId}\0${e.className}\0${e.field}`;
-      if (!fieldReceivers.has(key)) {
-        fieldReceivers.set(key, {
-          objLocalId: e.obj.localId,
-          className: e.className,
-          field: e.field,
-        });
-      }
+      fieldReceivers.set(key, e);
     }
   };
   everyStmtList(fn.body, {
@@ -210,7 +195,6 @@ export function emitFunctionBytesHeaders(
     },
     stmt: (s) => {
       if (s.kind === "bytesSet") recordReceiver(s.arr);
-      else if (s.kind === "fieldSet") mutatedFields.add(`${s.className}\0${s.field}`);
       else if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl")
         rebound.add(s.localId);
       else if (s.kind === "tryCatch" && s.catchLocalId !== null) rebound.add(s.catchLocalId);
@@ -231,7 +215,7 @@ export function emitFunctionBytesHeaders(
       shared: emitter.mod.workers ? emitBytesSharedStorage(emitter, view) : null,
     });
   }
-  const fields = hoistFieldHeaders(emitter, fieldReceivers, rebound, mutatedFields, paramIds);
+  const fields = hoistFieldHeaders(emitter, fieldReceivers, rebound, fn.name, paramIds);
   if (locals.size === 0 && fields.size === 0) return null;
   return { fn: emitter.currentFunctionName, locals, fields, values: new Map() };
 }

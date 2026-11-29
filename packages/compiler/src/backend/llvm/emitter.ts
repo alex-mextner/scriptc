@@ -1764,16 +1764,11 @@ export class LlEmitter {
   readonly checkFreeFunctions: ReadonlySet<string>;
   readonly proofCertIndex: ProofCertIndex | null;
   readonly requireProofs: boolean;
-  /** Class fields of `type.kind === "bytes"` never written outside their class
-   * constructor (`${className}\0${field}`): safe to hoist at function/loop entry
-   * and mark `.length` loads `!invariant.load`. */
-  readonly readonlyBytesFields: ReadonlySet<string>;
   /** `bigint.div` / `bigint.mod` nodes in the current function attested non-zero
    * by the active proof certificate. */
   attestedNonZeroDivisors: ReadonlySet<IrExpr> = new Set();
   readonly elfProbeSemaphores = new Set<string>();
   currentCheckFree = false;
-  currentCheckFreeMutatesBytesFields = false;
   readonly detachedExit: boolean;
   readonly stdoutBuffering: boolean;
   readonly nodeIslandModuleData: Uint8Array | null;
@@ -2760,41 +2755,6 @@ export class LlEmitter {
           )
         : null;
     this.requireProofs = options.requireProofs === true || this.proofCertIndex !== null;
-    {
-      const classByName = new Map((mod.classes ?? []).map((c) => [c.name, c]));
-      const readonlyBytes = new Set<string>();
-      for (const cls of mod.classes ?? []) {
-        for (const f of cls.fields) {
-          if (f.type.kind === "bytes") readonlyBytes.add(`${cls.name}\0${f.name}`);
-        }
-      }
-      if (readonlyBytes.size > 0) {
-        const dropField = (className: string, field: string): void => {
-          readonlyBytes.delete(`${className}\0${field}`);
-          let cur = classByName.get(className);
-          while (cur?.base !== undefined) {
-            readonlyBytes.delete(`${cur.base}\0${field}`);
-            cur = classByName.get(cur.base);
-          }
-        };
-        for (const fn of mod.functions) {
-          const ctorMatch = /^%(.+)\.constructor$/.exec(fn.name);
-          const ctorClass = ctorMatch ? ctorMatch[1]! : null;
-          everyStmtList(fn.body, {
-            expr: () => true,
-            stmt: (s) => {
-              if (s.kind === "fieldSet" && s.value.type.kind === "bytes") {
-                if (ctorClass === null || s.className !== ctorClass) {
-                  dropField(s.className, s.field);
-                }
-              }
-              return true;
-            },
-          });
-        }
-      }
-      this.readonlyBytesFields = readonlyBytes;
-    }
     if (this.omitMain) this.stackTraces = false;
     this.detachedExit = options.detachedExit === true;
     this.stdoutBuffering = options.stdoutBuffering === true;
@@ -2951,6 +2911,7 @@ export class LlEmitter {
         { unions: mod.unions, records: mod.records },
         this.immutableFields,
         this.nodeIndex,
+        this.keepExports ? this.exportedFunctions : undefined,
       );
     // Inline array fields (ir/inline-arrays.ts), where the module passes
     // prepared their reads and constructions.
@@ -6864,11 +6825,7 @@ export class LlEmitter {
     if (this.compressedFieldPtrs.has(ptr)) return this.loadRef(ptr);
     const fieldTy = llFieldType(t, false);
     const raw = B.tmp();
-    const inv =
-      this.currentCheckFree && t.kind === "bytes" && !this.currentCheckFreeMutatesBytesFields
-        ? ", !invariant.load !{}"
-        : "";
-    B.line(`${raw} = load ${fieldTy}, ptr ${ptr}${this.fieldAliasAttachment(ptr)}${inv}`);
+    B.line(`${raw} = load ${fieldTy}, ptr ${ptr}${this.fieldAliasAttachment(ptr)}`);
     if (fieldTy !== "i8") return raw;
     const b = B.tmp();
     B.line(`${b} = trunc i8 ${raw} to i1`);
@@ -8199,15 +8156,19 @@ export class LlEmitter {
     return canBorrowCallArgument(this, value);
   }
 
-  /** A plain-pointer read of a construction-only field outside any
-   * constructor (ImmutableFields). */
-  immutableRead(e: ExprOf<"fieldGet" | "recordGet">): boolean {
+  /** A field no code replaces after construction; not a lifetime-invariant load. */
+  constructionOnlyField(e: ExprOf<"fieldGet" | "recordGet">): boolean {
     if (this.inConstructor || this.immutableFields === null) return false;
-    const t = e.type.kind;
-    if (t !== "object" && t !== "record" && t !== "array" && t !== "string") return false;
     return e.kind === "fieldGet"
       ? this.immutableFields.classField(e.className, e.field)
       : this.immutableFields.recordField(e.shapeId, e.field);
+  }
+  /** A plain-pointer read of a construction-only field outside any
+   * constructor (ImmutableFields). */
+  immutableRead(e: ExprOf<"fieldGet" | "recordGet">): boolean {
+    const t = e.type.kind;
+    if (t !== "object" && t !== "record" && t !== "array" && t !== "string") return false;
+    return this.constructionOnlyField(e);
   }
 
   /** A projection read whose locations nothing writes while a borrowed

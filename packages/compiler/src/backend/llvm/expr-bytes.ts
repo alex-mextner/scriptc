@@ -982,7 +982,7 @@ export function emitBytesIntrinsic(
     (e.receiver.kind === "fieldGet" &&
       e.receiver.obj.kind === "varRef" &&
       host.currentParameters.has(e.receiver.obj.localId) &&
-      host.readonlyBytesFields.has(`${e.receiver.className}\0${e.receiver.field}`));
+      host.constructionOnlyField(e.receiver));
   switch (method) {
     case "length":
       if (e.receiver.type.kind !== "bytes") {
