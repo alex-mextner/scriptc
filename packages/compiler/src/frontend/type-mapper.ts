@@ -2347,6 +2347,9 @@ export interface TypeMapperCtx {
    * generic instance's type parameters bound. Absent, every protocol type is
    * a generator. */
   asyncProtocolHoldsImplementor?: (element: ts.Type | undefined) => boolean;
+
+  /** Synchronous libraries admit only native collection values into Iterable slots. */
+  libraryCollections?: boolean;
   /** Successful context-free mappings, keyed by the
    * TypeScript server's stable type id. A generated facade can reference the
    * same large record/function type thousands of times; remapping its full
@@ -6749,7 +6752,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   if (isStdlibInterface("Iterable")) {
     const arg = checker.getTypeArguments(widened as ts.TypeReference)[0];
     const elem = arg ? mapType(arg, ctx) : null;
-    return elem ? iterableUnionType(elem, ctx.shapes, unions) : null;
+    return elem ? iterableUnionType(elem, ctx.shapes, unions, ctx.libraryCollections) : null;
   }
   // IteratorResult<T, TReturn> — the checker's type of `g.next()` (an
   // alias for IteratorYieldResult<T> | IteratorReturnResult<TReturn>):
@@ -10285,13 +10288,14 @@ export function iterableUnionType(
   elem: IrType,
   shapes: ShapeRegistry,
   unions: UnionRegistry,
+  collectionsOnly = false,
 ): IrType | null {
   if (elem.kind === "void" || elem.kind === "generator" || !isSupportedArrayElem(elem)) return null;
-  if (!genResultRecord(elem, VOID, shapes, unions)) return null;
-  const arms: IrType[] = [
-    { kind: "array", elem },
-    { kind: "generator", yieldT: elem, retT: VOID, nextT: UNDEFINED_T },
-  ];
+  const arms: IrType[] = [{ kind: "array", elem }];
+  if (!collectionsOnly) {
+    if (!genResultRecord(elem, VOID, shapes, unions)) return null;
+    arms.push({ kind: "generator", yieldT: elem, retT: VOID, nextT: UNDEFINED_T });
+  }
   const elemArms = elem.kind === "union" ? unions.get(elem.unionId)?.arms : undefined;
   if (isSupportedSetElem(elem, elemArms)) arms.push({ kind: "set", elem });
   if (elem.kind === "string") arms.push(STRING);
@@ -10311,6 +10315,7 @@ export function iterableUnionType(
     )
       arms.push({ kind: "map", key: k.type, value: v.type });
   }
+  if (arms.length === 1) return arms[0]!;
   sortArms(arms);
   return { kind: "union", unionId: unions.intern(arms) };
 }

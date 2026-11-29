@@ -1465,6 +1465,8 @@ export interface DegradedType {
 
 /** The Lowerer's pass configuration (see lowerToIr). */
 export interface LowererMode {
+  /** Compile against the library's synchronous collection representation. */
+  libraryCollections?: boolean;
   /** Symbols whose deferred diagnostics reachable emit already flushed —
    * the remainder must not report them a second time. */
   alreadyFlushed?: ReadonlySet<ts.Symbol>;
@@ -1982,6 +1984,7 @@ function lowerToIrWithIslands(
   let ffiValidation: FfiValidationResult;
   {
     const validation = new Lowerer(program, entry, moduleOrder, {
+      libraryCollections: options.libRoots !== undefined,
       facts,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
@@ -2019,6 +2022,7 @@ function lowerToIrWithIslands(
       ffiImports.length === 0
         ? validation
         : new Lowerer(program, entry, moduleOrder, {
+            libraryCollections: options.libRoots !== undefined,
             facts,
             frontendServices: options.frontendServices,
             projectCheckJs: options.projectCheckJs ?? false,
@@ -2168,6 +2172,7 @@ function lowerToIrWithIslands(
         ? new Set([...resultLowerer.dynamicClassValues, ...requested])
         : resultLowerer.dynamicClassValues;
       const pass = new Lowerer(program, entry, moduleOrder, {
+        libraryCollections: options.libRoots !== undefined,
         facts,
         frontendServices: options.frontendServices,
         projectCheckJs: options.projectCheckJs ?? false,
@@ -2257,6 +2262,7 @@ function lowerToIrWithIslands(
     const wholeSlotDegradation = resultLowerer.wholeSlotDegradation;
     const dynamicClassValues = dynamicClassValuesOf(resultLowerer);
     const general = new Lowerer(program, entry, moduleOrder, {
+      libraryCollections: options.libRoots !== undefined,
       facts,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
@@ -2344,6 +2350,7 @@ function lowerToIrWithIslands(
   // without such a settled fence retain checker-backed IR exactly once.
   if (resultLowerer.requiresHistoricalOrderRelower) {
     const emit = new Lowerer(program, entry, moduleOrder, {
+      libraryCollections: options.libRoots !== undefined,
       facts,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
@@ -7979,6 +7986,7 @@ export class Lowerer {
     const islands = this.nodeIslands;
     const shadow = canonShadowHook(this.checker);
     this.typeCtx = {
+      libraryCollections: mode.libraryCollections === true,
       ...(islands !== null ? { foreignType: (t: ts.Type) => this.foreignType(t) } : {}),
       checker: this.checker,
       untypedArrayPropertyType: (decl) => untypedArrayPropertyType(this, decl),

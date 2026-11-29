@@ -20,7 +20,7 @@ import {
   type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
-import { typeKey } from "../type-mapper.js";
+import { iterableUnionType, typeKey } from "../type-mapper.js";
 import { keyedHelperName } from "./stable-names.js";
 import { PoisonError, type Lowerer } from "./lowerer.js";
 import { noLoweringDiag, unsupportedDiag } from "../../diagnostics/diagnostic.js";
@@ -41,8 +41,8 @@ export interface IterableUnion {
   type: IrType & { kind: "union" };
   elem: IrType;
   arms: readonly IrType[];
-  /** The generator arm: a sync generator over `elem`. */
-  gen: GenType;
+  /** Libraries admit no generator in a native collection Iterable slot. */
+  gen: GenType | null;
 }
 
 /** The iterable union `t` names, or null. */
@@ -62,9 +62,24 @@ function iterableSlotUnionOf(lowerer: Lowerer, t: IrType): IterableUnion | null 
   if (t.kind !== "union") return null;
   const arms = lowerer.unions.get(t.unionId)?.arms;
   if (!arms) return null;
-  const elem = iterableArmsElem(arms);
+  let elem = iterableArmsElem(arms);
+  const gen = arms.find((arm) => arm.kind === "generator") ?? null;
+  if (elem === null && gen === null && lowerer.typeCtx.libraryCollections === true) {
+    const array = arms.find((arm) => arm.kind === "array");
+    if (array !== undefined) {
+      const native = iterableUnionType(array.elem, lowerer.shapes, lowerer.unions, true);
+      const nativeArms = native?.kind === "union" ? lowerer.unions.get(native.unionId)?.arms : null;
+      let ordinary = 0;
+      for (const arm of arms) if (arm.kind !== "undefinedT" && arm.kind !== "nullT") ordinary++;
+      if (
+        nativeArms &&
+        nativeArms.length === ordinary &&
+        nativeArms.every((arm) => arms.some((candidate) => typeEquals(arm, candidate)))
+      )
+        elem = array.elem;
+    }
+  }
   if (elem === null) return null;
-  const gen = arms.find((arm) => arm.kind === "generator") as GenType;
   return { unionId: t.unionId, type: t, elem, arms, gen };
 }
 
@@ -92,7 +107,7 @@ export function iterableSlotValue(lowerer: Lowerer, expr: IrExpr, expected: IrTy
     loc: expr.loc,
   });
   if (lowerer.armTag(info.unionId, expr.type) >= 0) return wrap(expr);
-  if (expr.type.kind === "generator" || expr.type.kind === "dyn") {
+  if (info.gen !== null && (expr.type.kind === "generator" || expr.type.kind === "dyn")) {
     const adapted = iteratorSlotAdapter(lowerer, expr, info.gen);
     if (adapted && typeEquals(adapted.type, info.gen)) return wrap(adapted);
   }
@@ -116,6 +131,12 @@ export function iterableSlotValue(lowerer: Lowerer, expr: IrExpr, expected: IrTy
  * or string, or the generator arm itself. */
 export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: IterableUnion): IrExpr {
   const loc = value.loc;
+
+  const gen = info.gen;
+  if (gen === null) {
+    lowerer.pushDiag(noLoweringDiag("opening an iterator over this library Iterable", loc));
+    throw new PoisonError();
+  }
   const key = `iterableOf:${typeKey(info.type)}`;
   let name = lowerer.valueHelpers.get(key);
   if (!name) {
@@ -137,15 +158,15 @@ export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: Iterabl
       };
       const walk =
         arm.kind === "array"
-          ? lowerArrayIteratorValue(lowerer, narrowed, "values", info.gen, loc)
+          ? lowerArrayIteratorValue(lowerer, narrowed, "values", gen, loc)
           : arm.kind === "set"
-            ? lowerCollectionIteratorValue(lowerer, narrowed, "values", info.gen, loc)
+            ? lowerCollectionIteratorValue(lowerer, narrowed, "values", gen, loc)
             : arm.kind === "map"
-              ? lowerCollectionIteratorValue(lowerer, narrowed, "entries", info.gen, loc)
+              ? lowerCollectionIteratorValue(lowerer, narrowed, "entries", gen, loc)
               : arm.kind === "string"
-                ? lowerStringIteratorValue(lowerer, narrowed, info.gen, loc)
+                ? lowerStringIteratorValue(lowerer, narrowed, gen, loc)
                 : null;
-      if (walk === null || !typeEquals(walk.type, info.gen)) {
+      if (walk === null || !typeEquals(walk.type, gen)) {
         lowerer.pushDiag(
           noLoweringDiag(
             `iterating an Iterable<${lowerer.fmt(info.elem)}> that holds a ${arm.kind}`,
@@ -177,7 +198,7 @@ export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: Iterabl
         unionId: info.unionId,
         tag: genTag,
         value: u,
-        type: info.gen,
+        type: gen,
         loc,
       },
       loc,
@@ -187,13 +208,13 @@ export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: Iterabl
     lowerer.liftedFns.push({
       name,
       params: [{ localId: "u.0", name: "u", type: info.type }],
-      returnType: info.gen,
+      returnType: gen,
       locals: [{ id: "u.0", name: "u", type: info.type, mutable: false }],
       body,
       loc,
     });
   }
-  return { kind: "call", callee: name, args: [value], type: info.gen, loc };
+  return { kind: "call", callee: name, args: [value], type: gen, loc };
 }
 
 /** Whether a loop body declares a class (a class has one lowering per
@@ -291,8 +312,11 @@ export function lowerForOfIterable(
       type,
       loc,
     });
-    const genTag = lowerer.armTag(info.unionId, info.gen);
-    let nonArray = lowerForOfGenerator(lowerer, stmt, narrowed(genTag, info.gen));
+    const gen = info.gen;
+    let nonArray: IrStmt[] | null =
+      gen === null
+        ? null
+        : [lowerForOfGenerator(lowerer, stmt, narrowed(lowerer.armTag(info.unionId, gen), gen))];
     for (let tag = info.arms.length - 1; tag >= 0; tag--) {
       const arm = info.arms[tag]!;
       let direct: IrStmt;
@@ -309,21 +333,23 @@ export function lowerForOfIterable(
         default:
           continue;
       }
-      nonArray = {
-        kind: "if",
-        cond: {
-          kind: "unionIsTag",
-          unionId: info.unionId,
-          tag,
-          negated: false,
-          value: srcRef(),
-          type: BOOL,
+      nonArray = [
+        {
+          kind: "if",
+          cond: {
+            kind: "unionIsTag",
+            unionId: info.unionId,
+            tag,
+            negated: false,
+            value: srcRef(),
+            type: BOOL,
+            loc,
+          },
+          then: [direct],
+          else_: nonArray,
           loc,
         },
-        then: [direct],
-        else_: [nonArray],
-        loc,
-      };
+      ];
     }
     return {
       kind: "block",
@@ -356,7 +382,7 @@ export function lowerForOfIterable(
             },
             arrayLoop,
           ],
-          else_: [nonArray],
+          else_: nonArray,
           loc,
         },
       ],
