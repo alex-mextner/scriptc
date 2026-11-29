@@ -238,6 +238,9 @@ export function lowerOpenEnumeration(lowerer: Lowerer, call: ts.CallExpression):
   };
 }
 
+/** The walk below answers only calls; the other nodes of the file stay unmaterialized. */
+const CALL_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.CallExpression]);
+
 /** Registers the bindings that take the elements of an open enumeration as
  * they are: `bind(symbol, type)` for a binding, `bindPattern(pattern, type)`
  * for a destructured one. Runs once, before any body is lowered. */
@@ -274,36 +277,40 @@ export function analyzeOpenEnumerations(
     if (!ts.sourceTextIncludes(sf, "...")) continue;
     if (!ts.sourceTextIncludes(sf, "Object.entries") && !ts.sourceTextIncludes(sf, "Object.values"))
       continue;
-    ts.walkPreorder(sf, (node) => {
-      if (!ts.isCallExpression(node)) return undefined;
-      const open = openEnumerationCall(lowerer, node);
-      if (open === null) return undefined;
-      const called = elementCallback(node, open.member);
-      if (called !== null) {
-        const parameters = called.callback.parameters.nodes;
-        const data =
-          parameters.length > 0 && isThisParameter(parameters[0]!)
-            ? parameters.slice(1)
-            : parameters;
-        for (const index of called.elements) {
-          const parameter = data[index];
-          if (
-            parameter === undefined ||
-            parameter.type ||
-            parameter.initializer ||
-            parameter.dotDotDotToken
-          )
-            continue;
-          bindElement(parameter.name, open);
+    ts.walkPreorder(
+      sf,
+      (node) => {
+        if (!ts.isCallExpression(node)) return undefined;
+        const open = openEnumerationCall(lowerer, node);
+        if (open === null) return undefined;
+        const called = elementCallback(node, open.member);
+        if (called !== null) {
+          const parameters = called.callback.parameters.nodes;
+          const data =
+            parameters.length > 0 && isThisParameter(parameters[0]!)
+              ? parameters.slice(1)
+              : parameters;
+          for (const index of called.elements) {
+            const parameter = data[index];
+            if (
+              parameter === undefined ||
+              parameter.type ||
+              parameter.initializer ||
+              parameter.dotDotDotToken
+            )
+              continue;
+            bindElement(parameter.name, open);
+          }
+          return undefined;
         }
+        const statement = iteratingStatement(node);
+        if (statement === null || !ts.isVariableDeclarationList(statement.initializer))
+          return undefined;
+        const declaration = statement.initializer.declarations.nodes[0];
+        if (declaration !== undefined && !declaration.type) bindElement(declaration.name, open);
         return undefined;
-      }
-      const statement = iteratingStatement(node);
-      if (statement === null || !ts.isVariableDeclarationList(statement.initializer))
-        return undefined;
-      const declaration = statement.initializer.declarations.nodes[0];
-      if (declaration !== undefined && !declaration.type) bindElement(declaration.name, open);
-      return undefined;
-    });
+      },
+      CALL_KINDS,
+    );
   }
 }
