@@ -104,6 +104,9 @@ export function unwindAbiFunctions(
   blocked.add("%error.name.read");
   blocked.add("%error.message.read");
   for (const entry of mod.lib?.exports ?? []) blocked.add(entry.fnName);
+  // A kept export (`--keep-exports`) is called by foreign code, which has
+  // no landing pad: it returns with the pending flag set.
+  for (const name of mod.exportedFunctions ?? []) blocked.add(name);
   // A closure's jsval body is called through the function value's jsval
   // entry (IrFunction.jsEntry), which runtime calls reach.
   for (const fn of mod.functions) if (fn.jsEntry !== undefined) blocked.add(fn.jsEntry);

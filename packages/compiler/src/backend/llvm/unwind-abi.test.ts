@@ -175,6 +175,42 @@ for (let i = -1; i < 2; i++) {
   expect(body(rare, "one")).not.toMatch(/invoke double @sc_b?f_[^(]*leaf/);
 });
 
+test("a kept export is called by foreign code, so it returns with the pending flag", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-unwind-abi-exports-"));
+  try {
+    const entry = join(dir, "main.ts"),
+      output = join(dir, "main.ir.json");
+    await writeFile(
+      entry,
+      `function leaf(n: number): number {
+  if (n === 3) throw new RangeError("three");
+  return n * 2;
+}
+function first(n: number): number { return leaf(n) + 1; }
+function second(n: number): number { return first(n) * 3; }
+function third(n: number): number { return second(n) - 2; }
+export function step(n: number): number {
+  const parts: string[] = ["a" + n];
+  const r = third(n);
+  parts.push("b");
+  return r + parts.length;
+}
+`,
+    );
+    const result = await compile(entry, { outDir: dir, outPath: output, outputKind: "ir", keepExports: true });
+    if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
+    const ir = emitLlvmModule(deserializeModule(await readFile(output, "utf8")), {
+      ...LINUX,
+      keepExports: true,
+      omitMain: true,
+    });
+    // A C or Rust caller has no landing pad: a raise would unwind through it.
+    expect(body(ir, "step")).not.toContain("@scr_unwind_raise");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("without the option, and off Linux, emission keeps the pending-flag ABI", async () => {
   const mod = await moduleFor(SOURCE);
   for (const options of [{}, { targetTriple: "arm64-apple-macosx14.0.0", unwindAbi: true }]) {
