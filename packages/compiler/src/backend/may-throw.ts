@@ -10,9 +10,21 @@ import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
 import { verifiedBytesBounds } from "./llvm/bytes-bounds.js";
 import { computePublishedTypes, writesPublished } from "./publication.js";
-import { analyzeIntegerRanges, INT32_RANGE, type IntegerRange, type IntegerRanges } from "../ir/integer-ranges.js";
+import {
+  analyzeIntegerRanges,
+  INT32_RANGE,
+  integerArithmeticRange,
+  type IntegerRange,
+  type IntegerRanges,
+} from "../ir/integer-ranges.js";
 import { Int32Slots } from "../ir/int32-slots.js";
 import type { ProofCertIndex } from "../contracts/proof-cert.js";
+
+/** The longest typed array every target allocates. The wasm32 runtime (scr_bytes.c) throws a
+ * RangeError before allocating when the length exceeds SIZE_MAX / 8, and SIZE_MAX is 2^32 - 1
+ * there. The NoThrow check (contracts/check.ts) holds on every target, so a size is proven only
+ * up to this. */
+const TYPED_ARRAY_MAX_LENGTH = 0x1fffffff;
 
 /** Why a function may throw (computeMayThrow's `explain` option): its own
  * throwing operation, or the first call edge to a function that may throw. */
@@ -220,6 +232,10 @@ export function computeMayThrow(
       return false;
     }
   };
+  // Ranges of the module's constant numeric globals, computed on the first range query.
+  let constantGlobals: ReadonlyMap<string, IntegerRange> | null = null;
+  const constants = (): ReadonlyMap<string, IntegerRange> =>
+    (constantGlobals ??= constantGlobalRanges(mod));
   for (const fn of mod.functions) {
     const fnCheckFree = !mod.workers && isCheckFree(fn.name);
     const certFn = options.proofCert?.functionFor(fn) ?? null;
@@ -237,12 +253,13 @@ export function computeMayThrow(
       }
       fnRanges = analyzeIntegerRanges(fn, {
         ...(params.size > 0 ? { params } : {}),
-        ...(int32LocalsSet.size > 0
+        ...(int32LocalsSet.size > 0 || constants().size > 0
           ? {
               locals: (id: string) =>
-                int32LocalsSet.has(`${fn.name}\0${id}`) || int32LocalsSet.has(`\0${id}`)
+                constants().get(id) ??
+                (int32LocalsSet.has(`${fn.name}\0${id}`) || int32LocalsSet.has(`\0${id}`)
                   ? INT32_RANGE
-                  : null,
+                  : null),
             }
           : {}),
         ...(int32ReturnsSet.size > 0
@@ -526,12 +543,18 @@ export function computeMayThrow(
             f.throws = true;
           break;
         case "bytesNew": {
-          // The size form (`new Uint8Array(n)`) throws Node's "Invalid
-          // typed array length" RangeError on a bad length. Checked
-          // inputs can also throw during element conversion.
+          // The size form (`new Uint8Array(n)`) throws a RangeError for a negative or infinite
+          // size and for one above TYPED_ARRAY_MAX_LENGTH, the smallest limit across targets
+          // (ToIndex truncates a fraction). A size the range analysis proves an integer in
+          // [0, TYPED_ARRAY_MAX_LENGTH] cannot raise it; what remains is an allocation failure, an
+          // abort like the other runtime traps. Checked inputs can also throw during element
+          // conversion.
           const source = rec.source;
-          if (source && (source.type?.kind === "f64" || source.type?.kind === "dyn"))
-            f.throws = true;
+          if (source && source.type?.kind === "dyn") f.throws = true;
+          else if (source && source.type?.kind === "f64") {
+            const size = getFnRanges().get(source);
+            if (!size || size.min < 0 || size.max > TYPED_ARRAY_MAX_LENGTH) f.throws = true;
+          }
           break;
         }
         case "bytesIntrinsic":
@@ -1588,4 +1611,60 @@ function cyclicFunctions(edges: ReadonlyMap<string, readonly string[]>): Set<str
     }
   }
   return cyclic;
+}
+
+/** The range of each immutable numeric global the module writes exactly once, by an integer
+ * constant expression (`const NODE_HEAD_MAX: Int32 = 64 * 1024`). A read that runs before that
+ * write sees the global's zero, so every range includes 0. A global with another write, or an
+ * initializer that is no constant expression, has none. */
+function constantGlobalRanges(mod: IrModule): Map<string, IntegerRange> {
+  const immutable = new Set<string>();
+  for (const g of mod.globals ?? []) {
+    if (!g.mutable && g.tdz !== true && g.type.kind === "f64") immutable.add(g.id);
+  }
+  const ranges = new Map<string, IntegerRange>();
+  if (immutable.size === 0) return ranges;
+  const written = new Map<string, IrExpr | null>();
+  const note = (id: string, value: IrExpr | null): void => {
+    if (immutable.has(id)) written.set(id, written.has(id) ? null : value);
+  };
+  const walkExpr = (e: IrExpr): boolean => {
+    if (e.kind === "assignExpr" || e.kind === "incDec") note(e.localId, null);
+    return everyExprChild(e, walkExpr, walkStmt);
+  };
+  const walkStmt = (s: IrStmt): boolean => {
+    if (s.kind === "assign") note(s.localId, s.value);
+    return everyStmtChild(s, walkExpr, walkStmt);
+  };
+  for (const fn of mod.functions) for (const s of fn.body) walkStmt(s);
+  const resolving = new Set<string>();
+  const rangeOf = (e: IrExpr): IntegerRange | null => {
+    if (e.kind === "numLit") {
+      return Number.isSafeInteger(e.value) && !Object.is(e.value, -0)
+        ? { min: e.value, max: e.value }
+        : null;
+    }
+    if (e.kind === "varRef") return globalRange(e.localId);
+    if (e.kind === "bin" && e.type.kind === "f64") {
+      const left = rangeOf(e.left);
+      const right = left === null ? null : rangeOf(e.right);
+      return left !== null && right !== null ? integerArithmeticRange(e.op, left, right) : null;
+    }
+    return null;
+  };
+  const globalRange = (id: string): IntegerRange | null => {
+    const known = ranges.get(id);
+    if (known !== undefined) return known;
+    const value = written.get(id);
+    if (value === undefined || value === null || resolving.has(id)) return null;
+    resolving.add(id);
+    const range = rangeOf(value);
+    resolving.delete(id);
+    if (range === null) return null;
+    const withZero = { min: Math.min(range.min, 0), max: Math.max(range.max, 0) };
+    ranges.set(id, withZero);
+    return withZero;
+  };
+  for (const id of immutable) globalRange(id);
+  return ranges;
 }
