@@ -5,11 +5,9 @@
  * generator, an array, Map or Set iterator, a checked-dynamic iterator —
  * enters the generator arm, single-pass as in JavaScript.
  *
- * Consumers open an iterator over the current arm the way for-of's
- * GetIterator does: an array, Set, Map or string arm starts a fresh live
- * walk (the sources' own iterator helpers), the generator arm is itself.
- * for-of gives the array arm its own array loop, so iterating an Iterable
- * that holds an array runs at array-loop speed. */
+ * A plain synchronous for-of walks concrete arms directly, retaining live
+ * length/order; only the protocol path opens an iterator over the arm.
+ * The generator arm is already its own iterator. */
 import * as ts from "../ts7/adapter.js";
 import { locOf } from "../program.js";
 import { varRef, numLit } from "../../ir/build.js";
@@ -34,6 +32,8 @@ import {
   lowerStringIteratorValue,
 } from "./iterator-adapters.js";
 import { arrayValueRead, arrayValueType } from "./array-values.js";
+
+import { lowerForOfMap, lowerForOfSet } from "./containers/for-of.js";
 
 /** An iterable union and the tags of its arms. */
 export interface IterableUnion {
@@ -210,28 +210,15 @@ function declaresClass(body: ts.Statement): boolean {
   return found;
 }
 
-/** `for (x of iterable)` over an iterable union:
- *
- *   { const %src = <iterable>;
- *     if (%src is the array arm) {
- *       const %arr = <array arm>;
- *       for (let %cur = 0; %cur < %arr.length; %cur++) { const x = %arr[%cur]; <body> }
- *     } else {
- *       for (const x of GetIterator(%src)) <body>     // the generator for-of
- *     }
- *   }
- *
- * The array arm walks exactly like an array for-of (live length, the
- * backend's dense-array loop forms), so an Iterable holding an array
- * iterates at array speed; every other arm drives its iterator with the
- * generator for-of's IteratorClose rules. The body lowers once for each
- * loop; a body that declares a class lowers only once, in the generator
- * for-of over every arm. */
+/** Evaluate the iterable once, then walk its concrete arm directly. Keep the
+ * general protocol for loops that suspend, declare a class, or name a label
+ * (the concrete Map/Set loops do not yet support labeled jumps). */
 export function lowerForOfIterable(
   lowerer: Lowerer,
   stmt: ts.ForOfStatement,
   iterable: IrExpr,
   info: IterableUnion,
+  stringLoop: (source: IrExpr) => IrStmt,
   labels?: string[],
 ): IrStmt {
   const loc = locOf(stmt);
@@ -243,9 +230,7 @@ export function lowerForOfIterable(
       labels,
     );
   const arrayTag = info.arms.findIndex((arm) => arm.kind === "array");
-  // A union without an array arm (`Set<T> | Generator<T>`) has only the
-  // generator loop.
-  if (stmt.awaitModifier || declaresClass(stmt.statement) || arrayTag < 0)
+  if (stmt.awaitModifier || labels !== undefined || declaresClass(stmt.statement) || arrayTag < 0)
     return generatorLoop(iterable);
   const arrT = info.arms[arrayTag]!;
   lowerer.scopes.push(new Map());
@@ -292,13 +277,54 @@ export function lowerForOfIterable(
             loc,
           },
           body: [...binding, ...body],
-          ...(labels && { labels }),
           loc,
         };
       } finally {
         lowerer.scopes.pop();
       }
     })();
+    const narrowed = <T extends IrType>(tag: number, type: T): IrExpr & { type: T } => ({
+      kind: "unionNarrow",
+      unionId: info.unionId,
+      tag,
+      value: srcRef(),
+      type,
+      loc,
+    });
+    const genTag = lowerer.armTag(info.unionId, info.gen);
+    let nonArray = lowerForOfGenerator(lowerer, stmt, narrowed(genTag, info.gen));
+    for (let tag = info.arms.length - 1; tag >= 0; tag--) {
+      const arm = info.arms[tag]!;
+      let direct: IrStmt;
+      switch (arm.kind) {
+        case "map":
+          direct = lowerForOfMap(lowerer, stmt, narrowed(tag, arm), arm);
+          break;
+        case "set":
+          direct = lowerForOfSet(lowerer, stmt, narrowed(tag, arm), arm);
+          break;
+        case "string":
+          direct = stringLoop(narrowed(tag, arm));
+          break;
+        default:
+          continue;
+      }
+      nonArray = {
+        kind: "if",
+        cond: {
+          kind: "unionIsTag",
+          unionId: info.unionId,
+          tag,
+          negated: false,
+          value: srcRef(),
+          type: BOOL,
+          loc,
+        },
+        then: [direct],
+        else_: [nonArray],
+        loc,
+      };
+    }
     return {
       kind: "block",
       body: [
@@ -330,7 +356,7 @@ export function lowerForOfIterable(
             },
             arrayLoop,
           ],
-          else_: [generatorLoop(srcRef())],
+          else_: [nonArray],
           loc,
         },
       ],

@@ -15192,7 +15192,15 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
   let iterable = lowerer.lowerExpr(iterSrc);
   {
     const iterableUnion = iterableUnionOf(lowerer, iterable.type);
-    if (iterableUnion) return lowerForOfIterable(lowerer, stmt, iterable, iterableUnion, labels);
+    if (iterableUnion)
+      return lowerForOfIterable(
+        lowerer,
+        stmt,
+        iterable,
+        iterableUnion,
+        (source) => lowerForOfString(lowerer, stmt, source),
+        labels,
+      );
   }
   {
     const emptyArrayArm = lowerForOfEmptyArrayArm(lowerer, stmt, iterable, iterSrc, labels);
