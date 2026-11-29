@@ -69,9 +69,11 @@ function pairs(text: string): Int32 {
   return total;
 }
 
+// An index that arrives as a plain number is converted to an integer before the guard that proves the read.
 function checked(text: string, at: number): Int32 {
-  if (at >= 0 && at < text.length) {
-    const c: Int32 = text.charCodeAt(at);
+  const index = at | 0;
+  if (index >= 0 && index < text.length) {
+    const c: Int32 = text.charCodeAt(index);
     return c;
   }
   return -1;

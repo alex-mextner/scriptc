@@ -136,10 +136,6 @@ export function lengthMinusOne(s: string): number {
 export function ternary(s: string): number {
   return s.length > 0 ? s.charCodeAt(0) : -1;
 }
-export function checkedParameter(s: string, i: number): number {
-  if (i >= 0 && i < s.length) return s.charCodeAt(i);
-  return -1;
-}
 export function strideTwo(s: string): number {
   const n = s.length;
   let t = 0;
@@ -173,7 +169,7 @@ export function integerParameter(s: string, p: number): number {
 }
 console.log(loopLength("ab"), loopIncrement("ab"), aliasLoop("ab"), whileStep("ab"), lookahead("ab"));
 console.log(pairSkip("ab"), andPairSkip("ab", "cd"), earlyReturn("ab"), orGuard("sa"), guardThenStep("ab"));
-console.log(lengthMinusOne("ab"), ternary("ab"), checkedParameter("ab", 1), strideTwo("abcd"));
+console.log(lengthMinusOne("ab"), ternary("ab"), strideTwo("abcd"));
 console.log(optionalParam("ab"), viaMaybe("ab"), integerParameter("abcdef", 1));
 `;
 
@@ -295,18 +291,29 @@ export function fractionalStep(s: string, i: number): number {
   }
   return -1;
 }
+// Without an integer index root nothing is proven: the bound moves literals across the comparison, which a number
+// with a fraction does not follow (for i = 1.9999999999999998 the sum i + 2 rounds to 4).
+export function rearranged(s: string, i: number): number {
+  if (i >= 0 && i - 2 < s.length - 4) return s.charCodeAt(i + 2);
+  return -1;
+}
+export function checkedParameter(s: string, i: number): number {
+  if (i >= 0 && i < s.length) return s.charCodeAt(i);
+  return -1;
+}
 console.log(unguarded("ab", 1), lookaheadUnguarded("ab"), counterReset("ab", 0), counterDown("ab"));
 console.log(otherString("ab", "cd"), reassigned("a", "b"), writtenAfterGuard("ab", 0), orTrue("a", false));
 console.log(continueAfterReset("ab", 0), shiftedIndex("ab"), afterLoop("ab"), nanGuard("ab", 1));
 console.log(writeInsideAnd("ab", 1), writeInsideNegatedAnd("ab", 1), writeInsideOr("ab", 1));
 console.log(hugeStep("ab"), hugeStepUp("ab"), fractionalStep("abcdef", 0.5));
+console.log(rearranged("abcd", 1.9999999999999998), checkedParameter("ab", 1));
 `;
 
 describe("provenCharCodeReads", () => {
   test("proves the reads whose index is below the string's length on every path", async () => {
     const reads = await readsOf(PROVEN);
     const names = [...reads.keys()].filter((name) => reads.get(name)!.total > 0);
-    expect(names.length).toBe(17);
+    expect(names.length).toBe(16);
     for (const name of names) {
       const { total, proven } = reads.get(name)!;
       expect({ name, proven }).toEqual({ name, proven: total });

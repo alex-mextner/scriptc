@@ -78,3 +78,12 @@ contract-int32-charcodeat-unproven.ts:73:22 - error SC7002: the value stored int
   74 |     return c;
 
   hint: make the int32 conversion explicit, for example 'text.charCodeAt(i + 2) | 0', so Node computes the same value
+
+contract-int32-charcodeat-unproven.ts:83:22 - error SC7002: the value stored into 'c' (Int32) is not provably an int32: 'text.charCodeAt(i + 2)'
+
+  82 |   if (i >= 0 && i - 2 < text.length - 4) {
+  83 |     const c: Int32 = text.charCodeAt(i + 2);
+     |                      ^~~~~~~~~~~~~~~~~~~~~~
+  84 |     return c;
+
+  hint: make the int32 conversion explicit, for example 'text.charCodeAt(i + 2) | 0', so Node computes the same value

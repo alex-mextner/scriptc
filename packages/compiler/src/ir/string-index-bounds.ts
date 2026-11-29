@@ -318,7 +318,16 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
     const ascending = holds === "<" || holds === "<=";
     const p = offsetForm(ascending ? left : right);
     const q = lengthForm(ascending ? right : left);
-    if (p !== null && q !== null && !written.has(p.base)) {
+    // The bound moves the literals across the comparison (`i - 2 < n - 4` is `i + 2 < n`), which is only the same
+    // statement over integers: a number with a fraction rounds its sums differently. The facts are kept for small
+    // literals, and a read of one needs its base to be an integer (inBounds).
+    if (
+      p !== null &&
+      q !== null &&
+      !written.has(p.base) &&
+      Math.abs(p.k) <= 2 ** 31 &&
+      q.m <= 2 ** 31
+    ) {
       const c = p.k + q.m + (holds === "<" || holds === ">" ? 0 : -1);
       const key = ltKey(p.base, q.string);
       if ((out.lt.get(key) ?? -Infinity) < c) {
@@ -370,13 +379,16 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
     return { yes: after, no: after };
   };
 
-  /** Whether the read is of a code unit in this state. */
+  /** Whether the read is of a code unit in this state: its index is a literal, or an integer local that is at least 0,
+   * and below the length. Without the integer fact nothing is proven, because the bound was derived by moving
+   * literals across a comparison, and over numbers with a fraction that rearrangement is not exact. */
   const inBounds = (state: State, read: IrExpr & { kind: "strIntrinsic" }): boolean => {
     const index = read.args[0];
     const string = stringOf(read.receiver);
     if (string === null || index === undefined) return false;
     const at = offsetForm(index);
-    if (at === null || at.k < 0 || (at.base !== ZERO && !state.nonneg.has(at.base))) return false;
+    if (at === null || at.k < 0 || at.k > 2 ** 31) return false;
+    if (at.base !== ZERO && !(state.nonneg.has(at.base) && state.int.has(at.base))) return false;
     const c = state.lt.get(ltKey(at.base, string));
     return c !== undefined && c >= at.k;
   };

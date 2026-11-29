@@ -76,6 +76,17 @@ function fractional(text: string, i: number): Int32 {
   return -1;
 }
 
+// Nothing is proven for an index that is not known to be an integer: for i = 1.9999999999999998 the guard below is true
+// and i + 2 rounds to 4, so the read is NaN, not a code unit.
+function rearranged(text: string, i: number): Int32 {
+  if (i >= 0 && i - 2 < text.length - 4) {
+    const c: Int32 = text.charCodeAt(i + 2);
+    return c;
+  }
+  return -1;
+}
+
 console.log(unguarded("ab", 1), lookahead("ab"), otherString("ab", "cd"), reset("ab", 0), shifted("ab"));
 console.log(rewrittenInCondition("ab", 1));
 console.log(roundTrip("ab"), fractional("abcdef", 0.5));
+console.log(rearranged("abcd", 1.9999999999999998));
