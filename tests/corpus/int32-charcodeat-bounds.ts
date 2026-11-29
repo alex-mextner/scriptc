@@ -77,8 +77,28 @@ function checked(text: string, at: number): Int32 {
   return -1;
 }
 
+// A parameter that can arrive as undefined is narrowed at each use; the reads are still proven by the loop.
+function widenedSum(text: string): Int32 {
+  const n: Int32 = text.length;
+  let total: Int32 = 0;
+  for (let i: Int32 = 0; i < n; i = (i + 1) | 0) {
+    const c: Int32 = text.charCodeAt(i);
+    total = (total + c) | 0;
+  }
+  return total;
+}
+
+function maybeSum(text: string | undefined): Int32 {
+  return text === undefined ? -1 : widenedSum(text);
+}
+
+function forcedSum(text: string | undefined): Int32 {
+  return widenedSum(text!);
+}
+
 const samples = ["", "a", "sa", "s0", "s7", "héllo", "a\u{1f600}b", "\ud800", "x\ud800", "abcd"];
 for (const text of samples) {
   console.log(JSON.stringify(text), sum(text), utf8Length(text), sessionNumber(text), pairs(text), checked(text, 1));
 }
+console.log(maybeSum(undefined), maybeSum("abc"), forcedSum("xyz"));
 console.log(compare("abc", "abd"), compare("a\u{1f600}", "a\ue000"), compare("", ""), compare("ab", "a"));

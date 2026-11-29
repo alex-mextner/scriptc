@@ -45,4 +45,14 @@ function shifted(hex: string): Int32 {
   return total;
 }
 
+// A write inside a later operand of the condition kills what the earlier operands proved.
+function rewrittenInCondition(text: string, i: number): Int32 {
+  if (i >= 0 && i < text.length && (i = text.length) >= 0) {
+    const c: Int32 = text.charCodeAt(i);
+    return c;
+  }
+  return -1;
+}
+
 console.log(unguarded("ab", 1), lookahead("ab"), otherString("ab", "cd"), reset("ab", 0), shifted("ab"));
+console.log(rewrittenInCondition("ab", 1));

@@ -115,6 +115,21 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
     own.get(id) === "string" && writes(id) === (params.has(id) ? 0 : 1);
   const isNumber = (id: string): boolean => own.get(id) === "f64";
 
+  /** The local or parameter that a string expression reads, when the function never rewrites it: the local itself, or
+   * its narrowed value for a parameter that arrives as `string | undefined` (each use narrows it, and throws when
+   * it is undefined). */
+  const stringOf = (e: IrExpr): string | null => {
+    if (e.type.kind !== "string") return null;
+    if (e.kind === "varRef") return stableString(e.localId) ? e.localId : null;
+    const narrowed =
+      e.kind === "ternary" && e.then.kind === "libCall" && /^error\.\w*Throw$/.test(e.then.fn)
+        ? e.else_
+        : e;
+    if (narrowed.kind !== "unionNarrow" || narrowed.value.kind !== "varRef") return null;
+    const id = narrowed.value.localId;
+    return params.has(id) && own.get(id) === "union" && writes(id) === 0 ? id : null;
+  };
+
   // A number local written once, by `const n = s.length`, holds the length of `s` wherever it is read.
   const alias = new Map<string, string>();
   const findAliases = (s: IrStmt): boolean => {
@@ -122,12 +137,12 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
       s.kind === "varDecl" &&
       s.init?.kind === "strIntrinsic" &&
       s.init.method === "length" &&
-      s.init.receiver.kind === "varRef" &&
-      stableString(s.init.receiver.localId) &&
       isNumber(s.localId) &&
       writes(s.localId) === 1
-    )
-      alias.set(s.localId, s.init.receiver.localId);
+    ) {
+      const string = stringOf(s.init.receiver);
+      if (string !== null) alias.set(s.localId, string);
+    }
     return everyStmtChild(s, () => true, findAliases);
   };
   for (const s of fn.body) findAliases(s);
@@ -135,8 +150,10 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
   /** `string.length - m`. */
   const lengthForm = (e: IrExpr): { string: string; m: number } | null => {
     if (e.type.kind !== "f64") return null;
-    if (e.kind === "strIntrinsic" && e.method === "length" && e.receiver.kind === "varRef")
-      return stableString(e.receiver.localId) ? { string: e.receiver.localId, m: 0 } : null;
+    if (e.kind === "strIntrinsic" && e.method === "length") {
+      const string = stringOf(e.receiver);
+      return string === null ? null : { string, m: 0 };
+    }
     if (e.kind === "varRef") {
       const string = alias.get(e.localId);
       return string === undefined ? null : { string, m: 0 };
@@ -233,17 +250,14 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
     return out;
   };
 
-  /** What `cond` adds to the facts on the path where it evaluated to `outcome`. */
-  const refine = (state: State, cond: IrExpr, outcome: boolean): State => {
-    if (cond.kind === "unary" && cond.op === "!") return refine(state, cond.operand, !outcome);
-    if (cond.kind === "logical") {
-      if (cond.op === "&&" && outcome)
-        return refine(refine(state, cond.left, true), cond.right, true);
-      if (cond.op === "||" && !outcome)
-        return refine(refine(state, cond.left, false), cond.right, false);
-      return state;
-    }
-    if (cond.kind !== "bin") return state;
+  /** What the comparison `cond` adds to the facts on its `outcome` path. `written` holds the locals its operands wrote:
+   * the comparison read their values before the writes, so it says nothing about them afterwards. */
+  const compareFacts = (
+    state: State,
+    cond: IrExpr & { kind: "bin" },
+    outcome: boolean,
+    written: ReadonlySet<string>,
+  ): State => {
     const { op, left, right } = cond;
     if (op !== "<" && op !== "<=" && op !== ">" && op !== ">=") return state;
     let out = state;
@@ -253,7 +267,7 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
     const ascending = holds === "<" || holds === "<=";
     const p = offsetForm(ascending ? left : right);
     const q = lengthForm(ascending ? right : left);
-    if (p !== null && q !== null) {
+    if (p !== null && q !== null && !written.has(p.base)) {
       const c = p.k + q.m + (holds === "<" || holds === ">" ? 0 : -1);
       const key = ltKey(p.base, q.string);
       if ((out.lt.get(key) ?? -Infinity) < c) {
@@ -269,7 +283,7 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
           : (op === "<=" || op === "<") && integer(left) === 0
             ? offsetForm(right)
             : null;
-      if (x !== null && x.k === 0 && x.base !== ZERO) {
+      if (x !== null && x.k === 0 && x.base !== ZERO && !written.has(x.base)) {
         out = copy(out);
         out.nonneg.add(x.base);
       }
@@ -277,18 +291,42 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
     return out;
   };
 
+  /** The states after `cond` on the path where it was true and on the path where it was false, in evaluation order:
+   * an operand evaluated later cannot restore a fact that an earlier write killed. */
+  const condStates = (cond: IrExpr, state: State): { yes: State; no: State } => {
+    if (cond.kind === "unary" && cond.op === "!") {
+      const inner = condStates(cond.operand, state);
+      return { yes: inner.no, no: inner.yes };
+    }
+    if (cond.kind === "logical") {
+      const left = condStates(cond.left, state);
+      if (cond.op === "&&") {
+        const right = condStates(cond.right, left.yes);
+        return { yes: right.yes, no: intersect(left.no, right.no) };
+      }
+      const right = condStates(cond.right, left.no);
+      return { yes: intersect(left.yes, right.yes), no: right.no };
+    }
+    if (cond.kind === "bin" && ["<", "<=", ">", ">="].includes(cond.op)) {
+      const after = walkExpr(cond.right, walkExpr(cond.left, state));
+      const written = new Set([...writesIn(cond.left), ...writesIn(cond.right)]);
+      return {
+        yes: compareFacts(after, cond, true, written),
+        no: compareFacts(after, cond, false, written),
+      };
+    }
+    const after = walkExpr(cond, state);
+    return { yes: after, no: after };
+  };
+
   /** Whether the read is of a code unit in this state. */
   const inBounds = (state: State, read: IrExpr & { kind: "strIntrinsic" }): boolean => {
     const index = read.args[0];
-    if (
-      read.receiver.kind !== "varRef" ||
-      !stableString(read.receiver.localId) ||
-      index === undefined
-    )
-      return false;
+    const string = stringOf(read.receiver);
+    if (string === null || index === undefined) return false;
     const at = offsetForm(index);
     if (at === null || at.k < 0 || (at.base !== ZERO && !state.nonneg.has(at.base))) return false;
-    const c = state.lt.get(ltKey(at.base, read.receiver.localId));
+    const c = state.lt.get(ltKey(at.base, string));
     return c !== undefined && c >= at.k;
   };
 
@@ -302,15 +340,12 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
       case "numLit":
         return state;
       case "logical": {
-        const left = walkExpr(e.left, state);
-        walkExpr(e.right, refine(left, e.left, e.op === "&&"));
-        return kill(left, writesIn(e.right));
+        const { yes, no } = condStates(e, state);
+        return intersect(yes, no);
       }
       case "ternary": {
-        const cond = walkExpr(e.cond, state);
-        walkExpr(e.then, refine(cond, e.cond, true));
-        walkExpr(e.else_, refine(cond, e.cond, false));
-        return kill(cond, new Set([...writesIn(e.then), ...writesIn(e.else_)]));
+        const cond = condStates(e.cond, state);
+        return intersect(walkExpr(e.then, cond.yes), walkExpr(e.else_, cond.no));
       }
       case "strIntrinsic": {
         let after = walkExpr(e.receiver, state);
@@ -369,8 +404,8 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
 
   /** One walk of a loop from the state at its head. */
   const pass = (s: IrStmt & { kind: "while" | "for" }, head: State): void => {
-    const cond = s.cond === null ? head : walkExpr(s.cond, head);
-    const body = walkList(s.body, s.cond === null ? cond : refine(cond, s.cond, true));
+    const inside = s.cond === null ? head : condStates(s.cond, head).yes;
+    const body = walkList(s.body, inside);
     if (s.kind === "for" && s.update !== null) {
       const next = continues[continues.length - 1]!.reduce(join, body);
       if (next !== null) walkStmt(s.update, next);
@@ -440,9 +475,9 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
           ? step(state, s.expr.localId, s.expr.op === "+" ? 1 : -1, false)
           : walkExpr(s.expr, state);
       case "if": {
-        const cond = walkExpr(s.cond, state);
-        const taken = walkList(s.then, refine(cond, s.cond, true));
-        const skipped = refine(cond, s.cond, false);
+        const cond = condStates(s.cond, state);
+        const taken = walkList(s.then, cond.yes);
+        const skipped = cond.no;
         return join(taken, s.else_ === null ? skipped : walkList(s.else_, skipped));
       }
       case "return":

@@ -51,3 +51,12 @@ contract-int32-charcodeat-unproven.ts:42:22 - error SC7002: the value stored int
   43 |     total = (total + c) | 0;
 
   hint: make the int32 conversion explicit, for example 'hex.charCodeAt(i << 1) | 0', so Node computes the same value
+
+contract-int32-charcodeat-unproven.ts:51:22 - error SC7002: the value stored into 'c' (Int32) is not provably an int32: 'text.charCodeAt(i)'
+
+  50 |   if (i >= 0 && i < text.length && (i = text.length) >= 0) {
+  51 |     const c: Int32 = text.charCodeAt(i);
+     |                      ^~~~~~~~~~~~~~~~~~
+  52 |     return c;
+
+  hint: make the int32 conversion explicit, for example 'text.charCodeAt(i) | 0', so Node computes the same value

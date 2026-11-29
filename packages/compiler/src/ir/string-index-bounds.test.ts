@@ -146,9 +146,26 @@ export function strideTwo(s: string): number {
   for (let i = 0; i + 1 < n; i += 2) t = (t + s.charCodeAt(i) + s.charCodeAt(i + 1)) | 0;
   return t;
 }
+// A parameter that arrives as string-or-undefined is narrowed at each use, and is never rewritten.
+export function optionalParam(s?: string): number {
+  if (s === undefined) return -1;
+  let t = 0;
+  for (let i = 0; i < s.length; i++) t = (t + s.charCodeAt(i)) | 0;
+  return t;
+}
+function widened(text: string): number {
+  const n = text.length;
+  let t = 0;
+  for (let i = 0; i < n; i = (i + 1) | 0) t = (t + text.charCodeAt(i)) | 0;
+  return t;
+}
+export function viaMaybe(x: string | undefined): number {
+  return widened(x!);
+}
 console.log(loopLength("ab"), loopIncrement("ab"), aliasLoop("ab"), whileStep("ab"), lookahead("ab"));
 console.log(pairSkip("ab"), andPairSkip("ab", "cd"), earlyReturn("ab"), orGuard("sa"), guardThenStep("ab"));
 console.log(lengthMinusOne("ab"), ternary("ab"), checkedParameter("ab", 1), strideTwo("abcd"));
+console.log(optionalParam("ab"), viaMaybe("ab"));
 `;
 
 const UNPROVEN = `
@@ -230,16 +247,30 @@ export function nanGuard(s: string, i: number): number {
   if (i < 0 || i >= s.length) return -1;
   return s.charCodeAt(i);
 }
+// A write inside a later operand of the condition kills what the earlier operands proved: facts follow evaluation order.
+export function writeInsideAnd(s: string, i: number): number {
+  if (i >= 0 && i < s.length && (i = s.length) >= 0 && i >= 0) return s.charCodeAt(i);
+  return -1;
+}
+export function writeInsideNegatedAnd(s: string, i: number): number {
+  if (!(i >= 0 && i < s.length && (i = s.length) >= 0)) return -1;
+  return s.charCodeAt(i);
+}
+export function writeInsideOr(s: string, i: number): number {
+  if (i < 0 || i >= s.length || (i = s.length) < 0) return -1;
+  return s.charCodeAt(i);
+}
 console.log(unguarded("ab", 1), lookaheadUnguarded("ab"), counterReset("ab", 0), counterDown("ab"));
 console.log(otherString("ab", "cd"), reassigned("a", "b"), writtenAfterGuard("ab", 0), orTrue("a", false));
 console.log(continueAfterReset("ab", 0), shiftedIndex("ab"), afterLoop("ab"), nanGuard("ab", 1));
+console.log(writeInsideAnd("ab", 1), writeInsideNegatedAnd("ab", 1), writeInsideOr("ab", 1));
 `;
 
 describe("provenCharCodeReads", () => {
   test("proves the reads whose index is below the string's length on every path", async () => {
     const reads = await readsOf(PROVEN);
     const names = [...reads.keys()].filter((name) => reads.get(name)!.total > 0);
-    expect(names.length).toBe(14);
+    expect(names.length).toBe(16);
     for (const name of names) {
       const { total, proven } = reads.get(name)!;
       expect({ name, proven }).toEqual({ name, proven: total });
