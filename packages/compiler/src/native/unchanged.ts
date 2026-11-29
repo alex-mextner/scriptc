@@ -188,7 +188,7 @@ export function unchangedBuildKey(inputs: UnchangedBuildInputs): string | null {
   const frontend = nativeFrontendCacheKey(entry, options, ffi, toolchain);
   if (frontend === null) return null;
   try {
-    const debug = options.optimization === "dev" && options.strip !== true;
+    const debug = (options.optimization === "dev" || options.artifactOrigins) && !options.strip;
     return contentDigest(
       JSON.stringify({
         schema: 1,

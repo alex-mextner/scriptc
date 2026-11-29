@@ -944,6 +944,7 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   "npm-static": { keyed: (o) => ({ ...o, npmStatic: ["a-package"] }) },
   "shape-overlay": { keyed: (o) => ({ ...o, shapeOverlay: true }) },
   "keep-exports": { keyed: (o) => ({ ...o, keepExports: true }) },
+  "artifact-origins": { keyed: (o) => ({ ...o, artifactOrigins: true }) },
   "lto-exports": {
     unkeyed:
       "--lto-exports is refused for every output but LLVM IR, and only executables are cached",

@@ -430,7 +430,7 @@ export function openNativeExecutableCache(
         : linker;
     // Linux keeps debug information in the executable; darwin keeps it in a
     // separate dSYM, which the cache stores beside the executable.
-    const debug = platform === "darwin" && options.optimization === "dev" && !options.strip;
+    const debug = platform === "darwin" && (options.optimization === "dev" || options.artifactOrigins === true) && !options.strip;
     const paths = [
       linker,
       effective,

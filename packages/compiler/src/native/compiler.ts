@@ -854,12 +854,12 @@ export class NativeCompiler {
           const refusal = staticExecutableRefusal(target, true, readFileSync(linkMap, "utf8"));
           if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
         }
-        if (target.platform === "darwin" && optimization === "dev" && !options.strip) {
+        if (target.platform === "darwin" && (optimization === "dev" || options.artifactOrigins) && !options.strip) {
           runNativeTool(toolchain.dsymutil, [stagedOutput, "-o", stagedOutput + ".dSYM"]);
         }
         if (cacheable) executableCache?.publish(stagedOutput);
       }
-      if (target.platform === "darwin" && optimization === "dev" && !options.strip) {
+      if (target.platform === "darwin" && (optimization === "dev" || options.artifactOrigins) && !options.strip) {
         rmSync(output + ".dSYM", { recursive: true, force: true });
         renameSync(stagedOutput + ".dSYM", output + ".dSYM");
       }
@@ -879,7 +879,7 @@ export class NativeCompiler {
       // same). Nothing else selects a data artifact, so the pack is asked
       // only for Intl programs.
       if (features.intl === true) installNativeRuntimeData(selectPack(), output);
-      if (target.platform === "darwin" && (optimization !== "dev" || options.strip))
+      if (target.platform === "darwin" && ((optimization !== "dev" && !options.artifactOrigins) || options.strip))
         rmSync(output + ".dSYM", { recursive: true, force: true });
       // A build that found divergence warnings lowers again (their sources
       // are not part of the record), so it records nothing. Neither does a
@@ -902,7 +902,7 @@ export class NativeCompiler {
               )
             : []),
           // Darwin keeps a dev build's debug information beside the executable.
-          ...(target.platform === "darwin" && optimization === "dev" && options.strip !== true
+          ...(target.platform === "darwin" && (optimization === "dev" || options.artifactOrigins) && !options.strip
             ? [output + ".dSYM"]
             : []),
         ];

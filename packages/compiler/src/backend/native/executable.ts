@@ -752,6 +752,7 @@ export async function compileCInternal(
     targetPlatform(driver),
     optimization,
     opts.strip,
+    opts.artifactOrigins,
   );
   if (opts.frameworks?.length && targetPlatform(driver) !== "darwin")
     throw new Error("FFI frameworks require a Darwin target");
@@ -2132,7 +2133,7 @@ export async function compileC(opts: CcOptions): Promise<void> {
   await compileCInternal(opts, false);
   if (
     targetPlatform(resolveCc()) === "darwin" &&
-    !needsDarwinDebugSymbols("darwin", opts.optimization, opts.strip)
+    !needsDarwinDebugSymbols("darwin", opts.optimization, opts.strip, opts.artifactOrigins)
   ) {
     await rm(`${opts.outPath}.dSYM`, { recursive: true, force: true });
   }

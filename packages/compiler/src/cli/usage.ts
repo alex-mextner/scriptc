@@ -522,7 +522,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
     entries: [
       {
         term: "--artifact-origins",
-        help: ["keep TypeScript origins through native LLVM optimization (--emit=llvm only)"],
+        help: ["retain TypeScript origins in LLVM IR or the linked executable's debug information"],
       },
     ],
   },

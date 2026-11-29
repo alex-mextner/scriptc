@@ -10,8 +10,9 @@ export function needsDarwinDebugSymbols(
   platform: string,
   optimization?: string,
   strip = false,
+  artifactOrigins = false,
 ): boolean {
-  return platform === "darwin" && optimization === "dev" && !strip;
+  return platform === "darwin" && (optimization === "dev" || artifactOrigins) && !strip;
 }
 
 /** Run before deleting link inputs: Mach-O executables retain a debug map,

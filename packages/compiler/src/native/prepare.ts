@@ -214,6 +214,7 @@ function equivalentFrontendInput(
   exclusions: FrontendInputExclusions,
 ): { input: NativeExecutableInput; probes: FrontendInputSnapshot } | { reason: string | null } {
   if (options.sanitize === true) return { reason: "a sanitized build runs the frontend" };
+  if (options.artifactOrigins) return { reason: "artifact origins name the exact source bytes" };
   if (options.emitIr === true || stale.ir !== null)
     return { reason: "the serialized IR carries source positions" };
   // An island program's LLVM text carries the bytes of its island modules
@@ -660,6 +661,7 @@ export function prepareNativeExecutable(
             : {}),
           positionSources: prepared.sourceTexts,
           ...(outputKind === "llvm" ? { sourceOrigins: true } : {}),
+          ...(options.artifactOrigins ? { artifactOrigins: outputKind === "exe" ? "linked" : true } : {}),
           ...(options.fromLowered === undefined
             ? {}
             : { positionSourceLoader: sourceTextLoader() }),
