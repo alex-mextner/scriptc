@@ -50,6 +50,34 @@ function quotient(x: bigint, y: bigint): string {
   return hit.found ? hit.value.toString() : "miss";
 }
 
+// The sum is past 64 bits before the division brings it back.
+function half(u: UInt64): Hit {
+  return { found: true, value: BigInt.asUintN(64, (u + 1n) / 2n) };
+}
+function halved(u: UInt64): string {
+  const hit = half(u);
+  return hit.found ? hit.value.toString() : "miss";
+}
+
+// A UInt64 member divided by a plain bigint past 64 bits.
+function scaled(view: DataView, rows: number, want: UInt64, by: bigint): number {
+  const hit = lookup(view, rows, want);
+  return hit.found ? Number(hit.value / by) : -1;
+}
+
+// A result compared by identity is an object, and one compared by value is not.
+function same(view: DataView, rows: number, want: UInt64): string {
+  const a = lookup(view, rows, want);
+  const b = a;
+  const c = lookup(view, rows, want);
+  return [a === b, a === c].join(" ");
+}
+function equal(view: DataView, rows: number, want: UInt64): boolean {
+  const a = lookup(view, rows, want);
+  const c = lookup(view, rows, want);
+  return a.found && c.found && a.value === c.value;
+}
+
 const values = [0n, 9007199254740993n, 9223372036854775808n, 18446744073709551615n];
 const view = new DataView(new ArrayBuffer(16 * values.length));
 for (let i = 0; i < values.length; i++) {
@@ -63,6 +91,9 @@ console.log(
   quotient(18446744073709551616n, 18446744073709551616n),
   quotient(55340232221128654848n, 18446744073709551616n),
 );
+console.log(halved(18446744073709551615n));
+console.log(scaled(view, values.length, 2n, 18446744073709551616n));
+console.log(same(view, values.length, 4n), equal(view, values.length, 4n));
 `;
 
 const expected = [
@@ -73,6 +104,9 @@ const expected = [
   "18446744073709551615",
   "miss",
   "1 3",
+  "9223372036854775808",
+  "0",
+  "true false true",
   "",
 ].join("\n");
 
@@ -124,6 +158,12 @@ test.skipIf(process.platform === "win32")(
     expect(reader).not.toContain("@scr_bigint_release");
     // A stored hit is a heap record, whose field is a BigInt.
     expect(fnBody(ll, "keep")).toContain("@scr_bigint_from_mag64");
+    // A result compared by identity is the heap record; its members compare
+    // as 64-bit words when the result is only read.
+    expect(fnBody(ll, "same")).toContain("@scr_bigint_from_mag64");
+    const compared = fnBody(ll, "equal");
+    expect(compared).not.toContain("@scr_bigint_from_mag64");
+    expect(compared).toMatch(/icmp eq i64 /);
     expect(stdout).toBe(expected);
   },
 );
@@ -164,7 +204,38 @@ const hit = wide(BigInt(process.argv.length));
 console.log(hit.found ? hit.value.toString() : "miss");
 `;
   await expect(build(source, false)).rejects.toThrow(
-    /SC7003: the UInt64 contract on 'value' cannot be checked: this object gives it a value that is not a UInt64/,
+    /SC7003: the UInt64 contract on 'value' cannot be checked: a value stored into it here is not a UInt64/,
+  );
+});
+
+test.each([
+  ["an assignment", "row.value = x;"],
+  ["a compound assignment", "row.value += x;"],
+  ["a spread with an override", "return { ...row, value: x };"],
+])("a plain bigint written into a UInt64 member by %s is refused", async (_, write) => {
+  const source = `
+import type { UInt64 } from "@scriptc/types";
+type Row = { value: UInt64 };
+function widen(x: bigint): Row {
+  const row: Row = { value: 1n };
+  ${write}
+  return row;
+}
+console.log(widen(BigInt(process.argv.length) << 64n).value.toString());
+`;
+  await expect(build(source, false)).rejects.toThrow(
+    /SC7003: the UInt64 contract on 'value' cannot be checked: a value stored into it here is not a UInt64/,
+  );
+});
+
+test("an optional UInt64 member of a type the program never builds is refused", async () => {
+  const source = `
+import type { UInt64 } from "@scriptc/types";
+type Unused = { readonly value?: UInt64 };
+console.log(1);
+`;
+  await expect(build(source, false)).rejects.toThrow(
+    /SC7003: the UInt64 contract on 'value' cannot be checked: the member is not a required plain bigint of a record type/,
   );
 });
 

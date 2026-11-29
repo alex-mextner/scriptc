@@ -14,6 +14,7 @@ import {
   type IrModule,
   type IrType,
 } from "../../ir/ir.js";
+import { bigintLiteralValue, uint64Mode } from "../../ir/uint64-trees.js";
 import { emitCallExpr } from "./expr-calls.js";
 import { noteBytesReceiver } from "./expr-bytes.js";
 import { bytesElementAlias, bytesHeaderAlias } from "./bytes-alias.js";
@@ -138,23 +139,6 @@ function findSingleConstLocalInit(host: LlvmEmitterContext, localId: string): Ir
   return null;
 }
 
-/** Parse a `bigint.parse("...")` literal (including unary negation `-1n`),
- * or null if not a constant literal. */
-export function bigintLiteralValue(e: IrExpr): bigint | null {
-  if (e.kind === "libCall" && e.fn === "bigint.neg" && e.args.length === 1) {
-    const inner = bigintLiteralValue(e.args[0]!);
-    return inner !== null ? -inner : null;
-  }
-  if (e.kind !== "libCall" || e.fn !== "bigint.parse") return null;
-  const text = e.args[0];
-  if (text?.kind !== "strLit") return null;
-  try {
-    return BigInt(text.value);
-  } catch {
-    return null;
-  }
-}
-
 /** Signed LLVM i64 literal spelling of an unsigned 64-bit value. */
 export function u64Const(value: bigint): string {
   return BigInt.asIntN(64, value).toString();
@@ -179,64 +163,29 @@ export function findUInt64Locals(fn: IrFunction, mod: IrModule): Set<string> {
   return result;
 }
 
-/** Whether `e` carries an unboxed UInt64 value (a UInt64 local, a direct call
- * returning UInt64, or a pure UInt64 operator tree). */
-export function isUInt64Expr(host: LlvmEmitterContext, e: IrExpr): boolean {
+/** Whether a variable read, a call or a member read yields an unboxed
+ * UInt64: the leaves of the trees ir/uint64-trees.ts classifies. */
+function uint64Leaf(host: LlvmEmitterContext, e: IrExpr): boolean {
   switch (e.kind) {
     case "varRef":
-      return host.uint64Locals.has(e.localId);
     case "assignExpr":
       return host.uint64Locals.has(e.localId);
     case "recordGet":
       return isUnboxedUInt64Get(host, e);
     case "call":
       return host.int32Abis.get(e.callee)?.uint64Result === true;
-    case "ternary":
-      return (
-        e.type.kind === "bigint" &&
-        (isUInt64Expr(host, e.then) || isUInt64Expr(host, e.else_))
-      );
-    case "libCall": {
-      if (
-        e.fn === "bigint.add" ||
-        e.fn === "bigint.sub" ||
-        e.fn === "bigint.mul" ||
-        e.fn === "bigint.div" ||
-        e.fn === "bigint.mod" ||
-        e.fn === "bigint.and" ||
-        e.fn === "bigint.or" ||
-        e.fn === "bigint.xor" ||
-        e.fn === "bigint.shl" ||
-        e.fn === "bigint.shr"
-      ) {
-        return e.args.some((arg) => isUInt64Expr(host, arg));
-      }
-      if (e.fn === "bigint.asUintN") {
-        const bits = e.args[0]?.kind === "numLit" ? e.args[0].value : null;
-        return bits !== null && Number.isInteger(bits) && bits >= 1 && bits <= 64 && isUInt64Expr(host, e.args[1]!);
-      }
-      return false;
-    }
     default:
       return false;
   }
 }
 
-/** Whether evaluating `e` in 64 bits reads only UInt64 values: a UInt64
- * local or result, a literal in range, or an operator over such operands.
- * isUInt64Expr also answers true for an operator with one plain bigint
- * operand, whose 64-bit evaluation takes that operand's low 64 bits; a
- * plain bigint may be wider (`x / y` with both 2n ** 64n is 1n, and in 64
- * bits it divides by zero), so a caller that must keep the value exact
- * computes any other expression as a BigInt and narrows the result. */
-export function readsOnlyUInt64(host: LlvmEmitterContext, e: IrExpr): boolean {
-  const literal = bigintLiteralValue(e);
-  if (literal !== null) return literal >= 0n && literal <= U64_MAX;
-  if (e.kind === "ternary")
-    return readsOnlyUInt64(host, e.then) && readsOnlyUInt64(host, e.else_);
-  if (e.kind !== "libCall") return isUInt64Expr(host, e);
-  const operands = e.fn === "bigint.asUintN" ? e.args.slice(1) : e.args;
-  return isUInt64Expr(host, e) && operands.every((arg) => readsOnlyUInt64(host, arg));
+/** Whether `e` is evaluated in an `i64` and the result is its value: a
+ * UInt64 local, member or result, or an operator tree over them that
+ * cannot leave 64 bits (ir/uint64-trees.ts, the exact mode). A tree that
+ * may wrap (`u + 1n`) is not one: it is evaluated in 64 bits only where
+ * emitUInt64 stores it into a declared UInt64 or narrows it. */
+export function isUInt64Expr(host: LlvmEmitterContext, e: IrExpr): boolean {
+  return uint64Mode(e, (leaf) => uint64Leaf(host, leaf)) === "exact";
 }
 
 /** Box an unboxed unsigned `i64` into a frame-owned `%ScrBigInt*`. */
@@ -526,9 +475,16 @@ function emitUInt64Arm(host: LlvmEmitterContext, expr: IrExpr): string {
   host.releaseTemps(host.frames.pop()!);
   return value;
 }
-/** Emit any `bigint`-typed IR expression directly to an unboxed LLVM `i64`. */
+/** The low 64 bits of a bigint expression, for a place that holds a UInt64
+ * (a declared UInt64 it is stored into, or a narrowing). A tree the
+ * classifier gives a mode (ir/uint64-trees.ts) is evaluated in an `i64`:
+ * exactly, or mod 2^64, which the place makes the value. Any other is
+ * evaluated as a BigInt and narrowed: `(u + 1n) / 2n` divides the exact
+ * sum, and `x / y` of plain bigints divides them whole. */
 export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
   const B = host.B;
+  if (uint64Mode(e, (leaf) => uint64Leaf(host, leaf)) === null)
+    return unboxUInt64(host, host.emitExpr(e).name);
   switch (e.kind) {
     case "recordGet": {
       if (isUnboxedUInt64Get(host, e)) return emitUnboxedUInt64Get(host, e);

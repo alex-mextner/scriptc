@@ -31,11 +31,19 @@ export type Int32 = number;
  * without heap allocation or reference counting. Crossing into a plain `bigint`
  * boundary boxes once; `Number(u64)` lowers to `uitofp i64 to double`.
  *
+ * An expression keeps the value JavaScript gives it. `+`, `-`, `*`, `~` and a
+ * left shift can leave 64 bits, so they run in 64 bits only where the result
+ * is stored into a `UInt64` or narrowed with `BigInt.asUintN(64, ...)`;
+ * anywhere else, and as an operand of `/`, `%`, `>>`, a comparison or
+ * `Number()`, such a result is computed as a `bigint`. `&`, `|`, `^`, `/`, `%`
+ * and `>>` of `UInt64` operands stay in 64 bits everywhere.
+ *
  * A required `UInt64` member of an object type (`{ found: true; value: UInt64 }
- * | { found: false }`) is checked too: every object of that type must give the
- * member a `UInt64`. A function that returns such a union from object literals
- * returns it in registers, with the member as its 64 bits, to a caller that
- * only reads it; a result that is stored holds a `bigint` as before. */
+ * | { found: false }`) is checked: every value written into the member, by an
+ * object literal, an assignment or a spread, must be a `UInt64` or be narrowed
+ * with `BigInt.asUintN`. A function that returns such a union from object
+ * literals returns it in registers, with the member as its 64 bits, to a
+ * caller that only reads it; a result that is stored holds a `bigint`. */
 export type UInt64 = bigint;
 
 /** Return-type wrapper: the function never throws. scriptc proves that no
