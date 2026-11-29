@@ -15,7 +15,7 @@ import { analyzeIntegerRanges } from "../../ir/integer-ranges.js";
 import { validateModule } from "../../ir/validate.js";
 import { findBytesBounds } from "./bytes-bounds.js";
 import { emitLlvmModule } from "./emitter.js";
-import { computeMayThrow } from "../may-throw.js";
+import { boundedNode, computeMayThrow } from "../may-throw.js";
 
 const loc = { file: "uint64-stencils.ts", start: 0, end: 0 };
 const num = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
@@ -753,6 +753,19 @@ test("USDT probeEnabled & probeFire emit Mach-O __dtrace_*, Linux .note.stapsdt,
   };
   expect(validateModule(mod)).toEqual([]);
   expect(computeMayThrow(mod).fns.has("settleOp")).toBe(false);
+  // A probe site runs no script code, so it puts no reentry edge on its
+  // function: a NoThrow site called from a class method keeps no stack check.
+  for (const name of ["experimental.probeEnabled", "experimental.probeFire"] as const) {
+    expect(
+      boundedNode({
+        kind: "intrinsic",
+        name,
+        args: [str("containium"), str("op_settle")],
+        type: name === "experimental.probeFire" ? VOID : F64,
+        loc,
+      }),
+    ).toBe(true);
+  }
 
   const darwinLl = emitLlvmModule(mod, {
     targetTriple: "arm64-apple-darwin",
@@ -893,5 +906,5 @@ test("a probeFire D prototype carries exact uint8_t/uint32_t/uint64_t/char* wire
     ...mod,
     functions: [{ ...fn, body: [fire("ingress__ring__full(int)", [ref("id")]), fn.body.at(-1)!] }],
   };
-  expect(JSON.stringify(validateModule(unknownType))).toContain("wire type \\\"int\\\"");
+  expect(JSON.stringify(validateModule(unknownType))).toContain('wire type \\"int\\"');
 });

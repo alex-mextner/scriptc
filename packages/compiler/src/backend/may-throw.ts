@@ -1186,8 +1186,14 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
       // the stack check on a recursive writer or hook cycle.
       return rec.fn.startsWith("math.");
     case "intrinsic":
-      // A module binding read before its declaration ran only throws.
-      return rec.name === "module.tdzCheck";
+      // A module binding read before its declaration ran only throws. A USDT
+      // probe site is a linker-patched instruction: it runs no script code,
+      // so it cannot reenter, whatever tracer is attached.
+      return (
+        rec.name === "module.tdzCheck" ||
+        rec.name === "experimental.probeEnabled" ||
+        rec.name === "experimental.probeFire"
+      );
     case "bytesIntrinsic":
       // The scalar access can throw on bounds, but cannot invoke script. Its operands are visited separately.
       return BOUNDED_BYTES_METHODS.has(rec.method) || isDataViewNumberMethod(rec.method);
