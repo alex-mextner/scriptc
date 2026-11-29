@@ -1398,6 +1398,22 @@ async function prepareExecutableInput(
   }
 
   if (outputKind === "llvm" || outputKind === "asm" || outputKind === "obj") {
+    if (
+      opts.exportInit !== undefined &&
+      mod.functions.some((f) => f.name === mod.entry && f.async === true)
+    ) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            "--export-init evaluates the entry module synchronously: a module graph with top-level await has no such initializer",
+            entryPath,
+          ),
+        ],
+        sourceTexts,
+      };
+    }
     let llvm: string | readonly string[];
     try {
       llvm = emitLlvmModuleSource(mod, {
@@ -1414,6 +1430,7 @@ async function prepareExecutableInput(
         runtimeAbiMarker: outputKind === "obj" && opts.keepExports !== true,
         ...(opts.keepExports === true ? { keepExports: true, omitMain: true } : {}),
         ...(opts.ltoExports === true ? { ltoExports: true } : {}),
+        ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
         ...(activeProofCert !== undefined ? { proofCert: activeProofCert } : {}),
         ...(opts.requireProofs === true || activeProofCert !== undefined
           ? { requireProofs: true }
@@ -2082,6 +2099,22 @@ async function compileTracked(
       sourceTexts: new Map(),
     };
   }
+  if (
+    opts.exportInit !== undefined &&
+    (opts.keepExports !== true || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(opts.exportInit))
+  ) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--export-init names the C symbol of a kept-exports module's initializer: it requires --keep-exports or --lto-exports and a C identifier",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
   if (opts.nativeLinkInfo === true && outputKind !== "obj") {
     return {
       ok: false,
@@ -2383,6 +2416,7 @@ async function compileTracked(
       ...(jsIcWays === null ? {} : { jsIcWays }),
       ...(dynIndexFastpath() ? { dynIndexFastpath: true as const } : {}),
       ...(opts.keepExports === true ? { keepExports: true as const } : {}),
+      ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
       ...(opts.artifactOrigins ? { artifactOrigins: true as const } : {}),
       ...(proofsCacheKey !== undefined ? { proofs: proofsCacheKey } : {}),
       ffiProfile:

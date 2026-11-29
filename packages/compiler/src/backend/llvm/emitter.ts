@@ -693,6 +693,9 @@ export interface LlvmTargetOptions {
   /** `--lto-exports`: the kept exports inline into their LTO callers, so no
    * function carries the stencil `no-builtin-*` attributes. */
   ltoExports?: boolean;
+  /** `--export-init`: the symbol of the module initializer emitted in place
+   * of the omitted `@main` (emit-module.ts exportInitDefinition). */
+  exportInit?: string;
   /** Omit `@main` / runtime init glue (used with `--keep-exports` on obj/asm/llvm). */
   omitMain?: boolean;
   /** Verified `scriptc-proof-cert/v1` proof certificate (span-attested bounds,
@@ -1759,6 +1762,7 @@ export class LlEmitter {
   readonly runtimeAbiMarker: boolean;
   readonly keepExports: boolean;
   readonly ltoExports: boolean;
+  readonly exportInit: string | null;
   readonly omitMain: boolean;
   readonly exportedFunctions: ReadonlySet<string>;
   readonly checkFreeFunctions: ReadonlySet<string>;
@@ -2743,6 +2747,7 @@ export class LlEmitter {
     this.runtimeAbiMarker = options.runtimeAbiMarker === true;
     this.keepExports = options.keepExports === true;
     this.ltoExports = options.ltoExports === true;
+    this.exportInit = options.exportInit ?? null;
     this.omitMain = options.omitMain === true;
     this.exportedFunctions = new Set(mod.exportedFunctions ?? []);
     this.checkFreeFunctions = new Set(mod.contracts?.checkFree ?? []);

@@ -151,6 +151,12 @@ export interface CompileBaseOptions {
    * refuses to inline into a caller without them; LLVM may then call
    * `memset`/`memcpy` from them, so they are never copy-and-patch stencils. */
   ltoExports?: boolean;
+  /** `--export-init <symbol>`: with `keepExports`, emit the global function
+   * `i32 <symbol>()` that evaluates the entry module (and so every module it
+   * imports) and returns 1 when that evaluation threw, else 0. A kept export
+   * reads module-level values only after its host called it; a repeat call
+   * evaluates nothing (the module's run-once guard). */
+  exportInit?: string;
   /** Attach declaration and instruction origins to LLVM for an external native object audit. */
   artifactOrigins?: boolean;
   /** `--proofs <path>`: path to an `scriptc-proof-cert/v1` JSON proof certificate.

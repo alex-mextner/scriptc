@@ -1497,6 +1497,33 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     );
   }
   if (emitter.omitMain) {
+    if (emitter.exportInit !== null) {
+      if (asyncEntry) {
+        throw new InternalCompilerError(
+          "llvm emitter bug: --export-init reached a module with top-level await",
+        );
+      }
+      // The kept exports' host has no `main`: this entry is the part of it a
+      // module's values depend on. %main runs the entry's initializer and
+      // through it every imported module's; each returns at once when its
+      // module is loaded, so a repeat call changes nothing. The host learns
+      // of a top-level throw from the result; the exception stays pending
+      // for it to read. The error-class interval stamps stay main's: every
+      // kept-exports object of a host shares the runtime's one table, which
+      // no object may renumber for the others, and an object that names no
+      // runtime symbol links without the runtime.
+      out.push(
+        `define i32 @${emitter.exportInit}() ${FN_ATTRS} {`,
+        `entry:`,
+        `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
+        ...(entryMayThrow
+          ? [`  %exc = call zeroext i1 @scr_exc_pending()`, `  %threw = zext i1 %exc to i32`]
+          : []),
+        `  ret i32 ${entryMayThrow ? "%threw" : "0"}`,
+        `}`,
+        ``,
+      );
+    }
     for (const line of emitter.inlineRcTail(flushedDecls)) out.push(line);
     for (const line of functionAttributes(emitter, hasNoInlineRecordClone)) out.push(line);
     out.push(``);

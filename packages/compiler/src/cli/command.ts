@@ -730,6 +730,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(printLlvmTarget ? { reportLlvmTarget: true } : {}),
       ...(values["keep-exports"] || values["lto-exports"] ? { keepExports: true } : {}),
       ...(values["lto-exports"] ? { ltoExports: true } : {}),
+      ...(values["export-init"] !== undefined ? { exportInit: values["export-init"] } : {}),
       ...(values["artifact-origins"] ? { artifactOrigins: true } : {}),
       ...(values.proofs !== undefined ? { proofsPath: resolve(values.proofs) } : {}),
       ...(values["require-proofs"] || values.proofs !== undefined ? { requireProofs: true } : {}),

@@ -1,0 +1,103 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { compile } from "../src/index.js";
+
+test("--export-init gives a kept-exports module the initializer its exports' module values need", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-export-init-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    await writeFile(
+      entry,
+      `const TABLE = new Int32Array(4);
+export function tableLength(): number {
+  return TABLE.length;
+}
+`,
+    );
+    const build = async (exportInit?: string): Promise<string> => {
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        keepExports: true,
+        ...(exportInit === undefined ? {} : { exportInit }),
+      });
+      if (!res.ok) {
+        throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+      return readFile(llPath, "utf8");
+    };
+
+    // The export reads the module value the entry's initializer stores, and
+    // nothing global reaches that initializer without the entry.
+    const bare = await build();
+    expect(bare).toMatch(/^define double @tableLength\(\)/m);
+    expect(bare).toMatch(/load ptr, ptr @sc_g_e_TABLE/);
+    expect(bare).toMatch(/^define internal void @sc_f__x25_main\(\)/m);
+    expect(bare).not.toContain("call void @sc_f__x25_main()");
+
+    const withInit = await build("main_init");
+    const init = /^define i32 @main_init\(\)[^\n]*\{[\s\S]*?^\}/m.exec(withInit);
+    expect(init).not.toBeNull();
+    // The entry evaluates the module and names nothing else: an object whose
+    // module values need no runtime links without one.
+    expect(init![0].split("\n").slice(2, -1)).toEqual([
+      "  call void @sc_f__x25_main() noinline",
+      "  %exc = call zeroext i1 @scr_exc_pending()",
+      "  %threw = zext i1 %exc to i32",
+      "  ret i32 %threw",
+    ]);
+    // The entry is the only difference.
+    expect(withInit.replace(`${init![0]}\n\n`, "")).toBe(bare);
+
+    // A host that calls the initializer first links against the artifact.
+    const host = join(dir, "host.ll");
+    await writeFile(
+      host,
+      `declare i32 @main_init()
+declare double @tableLength()
+define double @host() {
+  %threw = call i32 @main_init()
+  %n = call double @tableLength()
+  ret double %n
+}
+`,
+    );
+    const bitcode = join(dir, "main.bc");
+    execFileSync("clang", ["-Wno-override-module", "-c", "-emit-llvm", llPath, "-o", bitcode]);
+    execFileSync("clang", [
+      "-Wno-override-module",
+      "-O2",
+      "-S",
+      "-emit-llvm",
+      "-Xclang",
+      "-mlink-bitcode-file",
+      "-Xclang",
+      bitcode,
+      host,
+      "-o",
+      join(dir, "linked.ll"),
+    ]);
+    expect(await readFile(join(dir, "linked.ll"), "utf8")).toMatch(/^define [^\n]*@host\(/m);
+
+    for (const refused of [
+      { exportInit: "main_init" },
+      { exportInit: "not a symbol", keepExports: true },
+    ] as const) {
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        ...refused,
+      });
+      const messages = res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n");
+      expect(messages).toContain("--export-init");
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

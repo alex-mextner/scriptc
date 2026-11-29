@@ -43,6 +43,7 @@ export const CLI_OPTIONS = {
   "shape-overlay": { type: "boolean" },
   "keep-exports": { type: "boolean", default: false },
   "lto-exports": { type: "boolean", default: false },
+  "export-init": { type: "string" },
   "artifact-origins": { type: "boolean", default: false },
   proofs: { type: "string" },
   "require-proofs": { type: "boolean", default: false },
@@ -518,6 +519,19 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  "export-init": {
+    entries: [
+      {
+        term: "--export-init <symbol>",
+        help: [
+          "with --keep-exports or --lto-exports, emit the global function",
+          "i32 <symbol>() that evaluates the entry module's top level:",
+          "the host calls it once before any export that reads a",
+          "module-level value; it returns 1 when the evaluation threw",
+        ],
+      },
+    ],
+  },
   "artifact-origins": {
     entries: [
       {
@@ -805,6 +819,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "shape-overlay",
   "keep-exports",
   "lto-exports",
+  "export-init",
   "artifact-origins",
   "proofs",
   "require-proofs",
