@@ -100,7 +100,7 @@ const callLike = (node: Node): boolean =>
 
 /** The functions that run inside the arenas of `roots`: what they call,
  * transitively, with the closures they pass. */
-export function reachableFrom(mod: IrModule, roots: Iterable<Node>): Set<string> {
+export function reachableFrom(mod: IrModule, roots: readonly Node[]): Set<string> {
   const fns = new Map(mod.functions.map((f) => [f.name, f]));
   const vt = new VirtualTargets(mod.classes ?? []);
   const reachable = new Set<string>();
