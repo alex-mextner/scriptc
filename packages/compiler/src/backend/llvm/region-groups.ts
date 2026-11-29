@@ -40,7 +40,7 @@ import {
   refType,
   type Node,
 } from "./region-ir.js";
-import { VirtualTargets } from "./reference-effects.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
 
 /** The module functions a virtual call can run, or null when unknown (or
  * when `node` is no virtual call). */

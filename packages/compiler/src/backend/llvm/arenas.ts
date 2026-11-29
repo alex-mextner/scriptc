@@ -31,7 +31,7 @@ import {
   type RegionGroups,
 } from "./region-groups.js";
 import { CYC_BUF, CYC_HDR, CYC_TYPE } from "./alloc.js";
-import { VirtualTargets } from "./reference-effects.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
 import { ALLOCATIONS, children, forEachNode, isExpr, type Node } from "./region-ir.js";
 import {
   guardedFunctions,

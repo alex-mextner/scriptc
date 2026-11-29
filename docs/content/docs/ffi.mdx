@@ -225,7 +225,7 @@ A borrowed view, a view taken from it, and a closure that captures it are valid 
 | `SC5009` | live across a `yield` |
 | `SC5010` | captured by a closure that is stored or kept |
 | `SC5011` | used after a call of its `released_by` function, which may release its owner, including through a `finally`, a `catch`, or a `return` that a `finally` follows |
-| `SC5012` | passed where it may be kept: a library function, a function value, an overridable method, a native function that also takes a callback (or any native function, in a program that registers a retained same-thread callback), a checked-dynamic value, a thrown exception, or the result of an async function, a generator, or a function called as a value |
+| `SC5012` | passed where it may be kept: a library function, a function value, a virtual method call whose full set of dispatch targets the compiler can't resolve, a native function that also takes a callback (or any native function, in a program that registers a retained same-thread callback), a checked-dynamic value, a thrown exception, or the result of an async function, a generator, or a function called as a value. A virtual call whose targets are known is checked against every target, as a direct call is against its callee |
 
 To keep the bytes, copy them (`new Uint8Array(view)`) or the numbers you read from them. The compiler doesn't prove two owner values distinct: after any call of a `released_by` function, every view of that release is ended, whatever its owner. A view evaluated as an operand before a later operand's `await` or release counts as used after it. A program that calls a `released_by` function reloads typed-array lengths after every call, because any call can release a view.
 

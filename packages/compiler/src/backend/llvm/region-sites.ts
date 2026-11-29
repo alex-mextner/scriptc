@@ -30,7 +30,7 @@ import { isRefCounted, type IrFunction, type IrModule } from "../../ir/ir.js";
 import { contentOf, source, storeOf, storeTarget, type RegionGroups } from "./region-groups.js";
 import { indexOfNode, same, transparent } from "../../ir/analysis.js";
 import { argsOf, children, forEachNode, isExpr, refType, type Node } from "./region-ir.js";
-import { VirtualTargets } from "./reference-effects.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
 
 export interface RegionSites {
   /** Allocation sites (and calls) whose value the group keeps. */

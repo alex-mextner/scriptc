@@ -10,7 +10,8 @@ import {
   type IrFunction,
   type IrStmt,
 } from "../../ir/ir.js";
-import { ReferenceEffects, VirtualTargets, preservesRegexInputs } from "./reference-effects.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
+import { ReferenceEffects, preservesRegexInputs } from "./reference-effects.js";
 
 const loc = { file: "effects.ts", start: 0, end: 0 };
 const number: IrExpr = { kind: "numLit", value: 1, type: F64, loc };

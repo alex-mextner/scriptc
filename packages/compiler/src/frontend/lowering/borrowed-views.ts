@@ -15,11 +15,11 @@
  * - captured by a closure that is stored or retained (SC5010);
  * - used after a release that may be of their owner (SC5011);
  * - passed where the compiler cannot show the value is not kept (SC5012):
- *   a library function, a function value, a method that may be
- *   overridden, a native function that can call back into script, a
- *   conversion to a checked-dynamic value, a thrown exception, or the
- *   result of an async function, a generator or a function called as a
- *   value.
+ *   a library function, a function value, a method a virtual call
+ *   dispatches to where the compiler cannot see every override, a native
+ *   function that can call back into script, a conversion to a
+ *   checked-dynamic value, a thrown exception, or the result of an async
+ *   function, a generator or a function called as a value.
  *
  * What a scriptc function does with a parameter, and a closure body with a
  * binding it captures, is a fact solved over the whole program,
@@ -27,7 +27,10 @@
  * facts: every parameter keeps nothing until a use shows otherwise. A call
  * passes a view on to a parameter's fact; a function that returns a view
  * (its own borrow or a parameter) makes its direct call a source of that
- * view.
+ * view. A virtual call whose dispatch targets are all scriptc functions
+ * (VirtualTargets, as lowering fills the vtable) is a call of each of them:
+ * it passes a view on to every target's parameter fact and is a source of
+ * every view one of them returns.
  *
  * Liveness across an await, a yield and a release follows the function's
  * control flow, exceptional and abrupt edges included: an event marks the
@@ -59,6 +62,7 @@ import {
 } from "../../ir/ir.js";
 import { indexOfNode, same, transparent } from "../../ir/analysis.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
 import {
   borrowedViewDiag,
   ffiSignatureDiag,
@@ -66,6 +70,8 @@ import {
   type ScrDiagnostic,
 } from "../../diagnostics/diagnostic.js";
 import type { Lowerer } from "./lowerer.js";
+
+type VirtualCall = IrExpr & { kind: "virtualCall" };
 
 /** One borrowing call: the binding and its release. */
 interface Borrow {
@@ -110,8 +116,12 @@ interface Context {
   /** Release bindings, by name. */
   releases: ReadonlySet<string>;
   fns: ReadonlyMap<string, IrFunction>;
+  /** The scriptc functions a virtual call can run, or null when a runtime
+   * class keeps its dispatch out of view. */
+  dispatch: (e: VirtualCall) => readonly string[] | null;
   /** Functions called other than directly: closures, function values and
-   * methods a virtual call may dispatch to. Their callers are not seen. */
+   * methods a virtual call with unseen dispatch may run. Their callers are
+   * not seen. */
   valueFns: ReadonlySet<string>;
   /** The manifest registers a retained script-thread callback: any native
    * call may run it, and script there may release an owner. */
@@ -220,17 +230,36 @@ export function refuseBorrowedViewEscapes(
   }
   if (releases.size === 0) return false;
 
+  // A virtual call runs the implementations its static class admits, as
+  // lowering fills the vtable; one whose body was not lowered has no slot
+  // (moduleArtifacts), so it cannot run.
+  const fns = new Map(functions.map((fn) => [fn.name, fn]));
+  const virtualTargets = new VirtualTargets([...lowerer.classes.values()].map((info) => info.def));
+  const dispatched = new Map<string, readonly string[] | null>();
+  const dispatch = (e: VirtualCall): readonly string[] | null => {
+    const key = `${e.className}\0${e.method}`;
+    let targets = dispatched.get(key);
+    if (targets === undefined) {
+      targets =
+        virtualTargets.targets(e.className, e.method)?.filter((name) => fns.has(name)) ?? null;
+      dispatched.set(key, targets);
+    }
+    return targets;
+  };
+
   // One walk of the program: the functions called other than directly,
   // whether a release is called, and a borrowing call in a program with
-  // worker threads.
+  // worker threads. A virtual call whose dispatch is out of view may run
+  // any method of its name.
   const valueFns = new Set<string>();
   const virtualMethods = new Set<string>();
   let releaseCalled = false;
   let threadRefused = false;
   const visitExpr = (e: IrExpr): boolean => {
     if (e.kind === "closure") valueFns.add(e.fnName);
-    else if (e.kind === "virtualCall") virtualMethods.add(e.method);
-    else if (e.kind === "ffiCall") {
+    else if (e.kind === "virtualCall") {
+      if (dispatch(e) === null) virtualMethods.add(e.method);
+    } else if (e.kind === "ffiCall") {
       if (releases.has(e.import)) releaseCalled = true;
       if (borrowing.has(e.import) && lowerer.usesWorkers && !threadRefused) {
         threadRefused = true;
@@ -258,7 +287,8 @@ export function refuseBorrowedViewEscapes(
     lowerer,
     imports: new Map(lowerer.ffiImports.map((entry) => [entry.name, entry])),
     releases,
-    fns: new Map(functions.map((fn) => [fn.name, fn])),
+    fns,
+    dispatch,
     valueFns,
     reentrant: lowerer.ffiImports.some((entry) =>
       entry.params.some(
@@ -392,17 +422,18 @@ class FunctionCheck {
       case "optChain":
         return this.sourcesOf(e.body);
       case "ffiCall":
-      case "call": {
+      case "call":
+      case "virtualCall": {
         const borrows = this.borrowsOf(e);
-        const passed =
-          e.kind === "call" ? this.context.facts.returnsParams.get(e.callee) : undefined;
-        if (passed === undefined || passed.size === 0) return borrows;
-        const out: Source[] = [...borrows];
-        for (const index of passed) {
-          const arg = e.args[index];
-          if (arg !== undefined) out.push(...this.sourcesOf(arg));
+        if (e.kind === "ffiCall") return borrows;
+        let out: Source[] | null = null;
+        for (const callee of this.callees(e)) {
+          for (const index of this.context.facts.returnsParams.get(callee) ?? []) {
+            const arg = e.args[index];
+            if (arg !== undefined) (out ??= [...borrows]).push(...this.sourcesOf(arg));
+          }
         }
-        return out;
+        return out ?? borrows;
       }
       case "closure": {
         const out: Source[] = [];
@@ -434,10 +465,10 @@ class FunctionCheck {
     }
   }
 
-  /** The borrows a call makes: a borrowed-bytes FFI call's own, or those a
-   * directly called function returns. Made once per node, so a borrow is
-   * one identity throughout this walk. */
-  private borrowsOf(e: IrExpr & { kind: "ffiCall" | "call" }): Source[] {
+  /** The borrows a call makes: a borrowed-bytes FFI call's own, or those
+   * the functions it calls return. Made once per node, so a borrow is one
+   * identity throughout this walk. */
+  private borrowsOf(e: IrExpr & { kind: "ffiCall" | "call" | "virtualCall" }): Source[] {
     const cached = this.borrows.get(e);
     if (cached !== undefined) return cached;
     const made: Source[] = [];
@@ -451,12 +482,22 @@ class FunctionCheck {
         });
       }
     } else {
-      for (const returned of this.context.facts.returnsBorrows.get(e.callee) ?? []) {
-        made.push({ kind: "borrow", borrow: { ...returned, site: e.loc } });
+      for (const callee of this.callees(e)) {
+        for (const returned of this.context.facts.returnsBorrows.get(callee) ?? []) {
+          made.push({ kind: "borrow", borrow: { ...returned, site: e.loc } });
+        }
       }
     }
     this.borrows.set(e, made);
     return made;
+  }
+
+  /** The scriptc functions a call runs: a direct call's callee, a virtual
+   * call's dispatch targets. A virtual call whose dispatch is out of view
+   * runs none this check follows: its targets are value functions, whose
+   * returns and parameters keep every view. */
+  private callees(e: IrExpr & { kind: "call" | "virtualCall" }): readonly string[] {
+    return e.kind === "call" ? [e.callee] : (this.context.dispatch(e) ?? []);
   }
 
   /* ── escapes ─────────────────────────────────────────────────────────── */
@@ -640,11 +681,21 @@ class FunctionCheck {
         return same(parent.callee, child)
           ? null
           : { escape: "retained", what: "passed to a function value, which may keep it" };
-      case "virtualCall":
-        return {
-          escape: "retained",
-          what: `passed to method '${parent.method}', which an override may keep`,
-        };
+      case "virtualCall": {
+        const targets = this.context.dispatch(parent);
+        if (targets === null)
+          return {
+            escape: "retained",
+            what: `passed to method '${parent.method}', which an override may keep`,
+          };
+        // What each method the call can run does with that parameter.
+        const index = indexOfNode(parent.args, child);
+        for (const target of targets) {
+          const finding = this.passed(target, index, parent.method);
+          if (finding !== null) return finding;
+        }
+        return null;
+      }
       case "libCall":
         return {
           escape: "retained",

@@ -56,7 +56,7 @@ import { unshareNodes } from "../ir/unshare.js";
 import { dynamicallyStoredFamilies, functionCallFacts, Int32Slots } from "../ir/int32-slots.js";
 import { provenCharCodeReads } from "../ir/string-index-bounds.js";
 import { computeMayThrow, type MayThrowReason } from "../backend/may-throw.js";
-import { VirtualTargets } from "../backend/llvm/reference-effects.js";
+import { VirtualTargets } from "../ir/virtual-targets.js";
 import {
   computeTraced,
   explainCycle,

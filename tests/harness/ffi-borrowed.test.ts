@@ -78,26 +78,31 @@ function profile(dir: string, libraries: string[], withVisit: boolean): string {
   return path;
 }
 
+/** The native leaf, compiled into `dir`. */
+function nativeObject(dir: string): string {
+  const object = join(dir, "borrowed.o");
+  execFileSync("clang", [
+    "-std=c11",
+    "-O2",
+    ...(sanitize ? ["-fsanitize=address"] : []),
+    "-c",
+    join(fixture, "borrowed.native.c"),
+    "-o",
+    object,
+  ]);
+  return object;
+}
+
 describe("FFI borrowed-bytes views", () => {
   test("read, write, subarray, pass down, return and capture a view; a release detaches it", async () => {
     const outDir = join(cacheRoot, "run");
     mkdirSync(outDir, { recursive: true });
-    const object = join(outDir, "borrowed.o");
-    execFileSync("clang", [
-      "-std=c11",
-      "-O2",
-      ...(sanitize ? ["-fsanitize=address"] : []),
-      "-c",
-      join(fixture, "borrowed.native.c"),
-      "-o",
-      object,
-    ]);
     const entry = join(fixture, "borrowed.ts");
     const result = await compile(entry, {
       sanitize,
       outDir,
       outPath: join(outDir, "program"),
-      ffiProfilePath: profile(outDir, [object], false),
+      ffiProfilePath: profile(outDir, [nativeObject(outDir)], false),
     });
     if (!result.ok)
       throw new Error(
@@ -481,4 +486,159 @@ describe("FFI borrowed-bytes views", () => {
     expect(result.diagnostics[0]?.code).toBe("SC5003");
     expect(result.diagnostics[0]?.message).toContain("declare it as 'Uint8Array | null'");
   });
+
+  // A lending method behind an abstract class: one module declares the
+  // boundary, another the subclass that lends a view, a third one that
+  // copies. Both are constructed, so the call through the boundary stays a
+  // virtual call with two dispatch targets.
+  function writeLeaves(dir: string): void {
+    writeFileSync(
+      join(dir, "leaf.ts"),
+      [
+        "export abstract class Leaf {",
+        "  abstract view(handle: number): Uint8Array | null;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "native-leaf.ts"),
+      [
+        'import { Leaf } from "./leaf.js";',
+        "declare function bvView(handle: number): Uint8Array | null;",
+        "export class NativeLeaf extends Leaf {",
+        "  view(handle: number): Uint8Array | null {",
+        "    return bvView(handle);",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "copy-leaf.ts"),
+      [
+        'import { Leaf } from "./leaf.js";',
+        "export class CopyLeaf extends Leaf {",
+        "  view(handle: number): Uint8Array | null {",
+        "    return new Uint8Array([handle + 7]);",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+    );
+  }
+
+  const leafImports = [
+    'import { Leaf } from "./leaf.js";',
+    'import { NativeLeaf } from "./native-leaf.js";',
+    'import { CopyLeaf } from "./copy-leaf.js";',
+    "declare function bvOpen(fill: number): number;",
+    "declare function bvFree(handle: number): void;",
+    "declare function bvSum(bytes: Uint8Array): number;",
+    "declare function bvFill(bytes: Uint8Array, value: number): void;",
+  ].join("\n");
+
+  test("a view a method lends through a virtual call is read and released", async () => {
+    const outDir = join(cacheRoot, "virtual");
+    mkdirSync(outDir, { recursive: true });
+    writeLeaves(outDir);
+    const entry = join(outDir, "main.ts");
+    writeFileSync(
+      entry,
+      [
+        leafImports,
+        "function first(leaf: Leaf, handle: number): number {",
+        "  const view = leaf.view(handle);",
+        "  const value = view === null ? -1 : view[0]!;",
+        "  bvFree(handle);",
+        "  return value;",
+        "}",
+        "console.log(first(new NativeLeaf(), bvOpen(5)));",
+        "console.log(first(new CopyLeaf(), 0));",
+        "",
+      ].join("\n"),
+    );
+    const result = await compile(entry, {
+      sanitize,
+      outDir,
+      outPath: join(outDir, "program"),
+      ffiProfilePath: profile(outDir, [nativeObject(outDir)], false),
+    });
+    if (!result.ok)
+      throw new Error(
+        result.diagnostics
+          .map((diagnostic) => `${diagnostic.code}: ${diagnostic.message}`)
+          .join("\n"),
+      );
+    const native = spawnSync(result.binaryPath, [], { encoding: "utf8", timeout: 10_000 });
+    expect(native.error).toBeUndefined();
+    expect(native.stderr).toBe("");
+    expect(native.stdout).toBe("5\n7\n");
+    expect(native.status).toBe(0);
+  });
+
+  // Each refusal through the boundary type, and its twin through the
+  // subclass type, where the call is direct: the same code at the same line.
+  // `body` names the parameter type `T`; `virtualOnly` follows it and
+  // constructs the copying subclass only where the boundary type admits it.
+  const virtualRefusals: [string, string, string, string][] = [
+    [
+      "kept in a field",
+      "SC5005",
+      [
+        "class Box { data: Uint8Array | null = null; }",
+        "const box = new Box();",
+        "function keep(leaf: T, handle: number): void { box.data = leaf.view(handle); }",
+        "keep(new NativeLeaf(), bvOpen(1));",
+      ].join("\n"),
+      "keep(new CopyLeaf(), 0);",
+    ],
+    [
+      "read after its owner's release",
+      "SC5011",
+      [
+        "function read(leaf: T, handle: number): number {",
+        "  const view = leaf.view(handle);",
+        "  if (view === null) return 0;",
+        "  bvFree(handle);",
+        "  return view[0]!;",
+        "}",
+        "console.log(read(new NativeLeaf(), bvOpen(1)));",
+      ].join("\n"),
+      "console.log(read(new CopyLeaf(), 0));",
+    ],
+  ];
+
+  test.each(virtualRefusals)(
+    "a view a method lends through a virtual call and %s is refused with %s, as through a direct call",
+    async (name, code, body, virtualOnly) => {
+      const refusal = async (type: string, tail: string): Promise<number> => {
+        const outDir = join(cacheRoot, "virtual-refused", type, name.replaceAll(" ", "-"));
+        mkdirSync(outDir, { recursive: true });
+        writeLeaves(outDir);
+        const entry = join(outDir, "main.ts");
+        const source = `${leafImports}\n${body.replaceAll(": T,", `: ${type},`)}\n${tail}\n`;
+        writeFileSync(entry, source);
+        const result = await compile(entry, {
+          outDir,
+          outPath: join(outDir, "program"),
+          ffiProfilePath: profile(outDir, [], false),
+        });
+        expect(result.ok, `${name} through ${type}`).toBe(false);
+        if (result.ok) return -1;
+        expect(
+          result.diagnostics.map((diagnostic) => diagnostic.code),
+          result.diagnostics.map((diagnostic) => diagnostic.message).join("\n"),
+        ).toEqual([code]);
+        const diagnostic = result.diagnostics[0]!;
+        expect(diagnostic.message).toContain(
+          "the view borrowed from 'bvView(…)' at native-leaf.ts:5",
+        );
+        expect(diagnostic.loc.file).toBe(entry);
+        return source.slice(0, diagnostic.loc.start).split("\n").length;
+      };
+      const direct = await refusal("NativeLeaf", "");
+      expect(await refusal("Leaf", virtualOnly)).toBe(direct);
+    },
+  );
 });
