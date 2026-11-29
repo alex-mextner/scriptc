@@ -885,6 +885,18 @@ describe("K9: library-mode refusals", () => {
     expect(diags[0]!.message).toContain("process.features as a value");
   });
 
+  test("SC4005: asynchronous copy is never available in a library", async () => {
+    for (const source of [
+      'import { cp } from "node:fs/promises"; export function f(): void { void cp("a", "b"); }',
+      'import { cp } from "node:fs"; export function f(): void { cp("a", "b", () => {}); }',
+    ]) {
+      const diags = await refusal(source, {
+        exports: [{ export: "f", symbol: "kx_f", params: [], returns: "void" }],
+      });
+      expect(diags.map((diag) => diag.code)).toContain("SC4005");
+    }
+  });
+
   test("SC4007: a generic export", async () => {
     const diags = await refusal(
       `export function id<T>(x: T): T { return x; }\nconsole.log(id(1));\n`,
