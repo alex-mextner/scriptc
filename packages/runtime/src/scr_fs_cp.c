@@ -467,20 +467,29 @@ static bool cp_filter(const ScrFsCp *job, const ScrStr *src, const ScrStr *dest,
   scr_dyn_release(args[0]);
   scr_dyn_release(args[1]);
   if (!result) return false;
+
+#ifdef SCR_LIB
+  (void)promise_form;
+#endif
   bool ok = true;
   if (result->kind == SCR_DYN_PROMISE) {
-    if (!promise_form) {
+#ifndef SCR_LIB
+    if (promise_form) {
+      if (!scr_promise_settled_now(result->v.promise)) {
+        static const char message[] = "fs.cp filter promises that are still pending have no native lowering";
+        scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+        ok = false;
+      } else if (scr_exc_pending()) {
+        ok = false;
+      } else {
+        *copy = scr_promise_payload_truthy(result->v.promise);
+      }
+    } else
+#endif
+    {
       static const char message[] = "Expected boolean to be returned from the \"filter\" function but got an instance of Promise.";
       scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_RETURN_VALUE");
       ok = false;
-    } else if (!scr_promise_settled_now(result->v.promise)) {
-      static const char message[] = "fs.cp filter promises that are still pending have no native lowering";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-      ok = false;
-    } else if (scr_exc_pending()) {
-      ok = false;
-    } else {
-      *copy = scr_promise_payload_truthy(result->v.promise);
     }
   } else {
     *copy = scr_dyn_truthy(result);
