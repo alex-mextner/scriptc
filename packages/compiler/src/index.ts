@@ -1415,12 +1415,14 @@ async function prepareExecutableInput(
         sourceTexts,
       };
     }
-    if (opts.initBodiesPath !== undefined && opts.exportInit !== undefined) {
-      await writeFile(
-        opts.initBodiesPath,
-        `${JSON.stringify(initBodySymbols(mod, opts.exportInit))}\n`,
-      );
-    }
+    // Published once the artifact is: a build that is refused leaves no list.
+    const publishInitBodies = async (): Promise<void> => {
+      if (opts.initBodiesPath === undefined || opts.exportInit === undefined) return;
+      const pending = `${opts.initBodiesPath}.${process.pid}.tmp`;
+      await mkdir(dirname(opts.initBodiesPath), { recursive: true });
+      await writeFile(pending, `${JSON.stringify(initBodySymbols(mod, opts.exportInit))}\n`);
+      await rename(pending, opts.initBodiesPath);
+    };
     let llvm: string | readonly string[];
     try {
       llvm = emitLlvmModuleSource(mod, {
@@ -1465,6 +1467,7 @@ async function prepareExecutableInput(
       await mkdir(dirname(opts.outPath), { recursive: true });
       await writeTextParts(opts.outPath, llvm);
       timing("llvm-write");
+      await publishInitBodies();
       return {
         ok: true,
         artifact: {
@@ -1497,6 +1500,7 @@ async function prepareExecutableInput(
           sourceTexts,
         };
       }
+      await publishInitBodies();
     }
     if (outputKind === "obj" && opts.nativeLinkInfo === true) {
       const target = nativeCodegenTarget();
@@ -2106,18 +2110,23 @@ async function compileTracked(
       sourceTexts: new Map(),
     };
   }
-  if (opts.initBodiesPath !== undefined && opts.exportInit === undefined) {
-    return {
-      ok: false,
-      diagnostics: [
-        nativeCodegenDiag(
-          "SC3002",
-          "--init-bodies lists the bodies an exported initializer runs: it requires --export-init",
-          entryPath,
-        ),
-      ],
-      sourceTexts: new Map(),
-    };
+  if (opts.initBodiesPath !== undefined) {
+    // The list belongs to an artifact that holds an initializer, and is
+    // written only beside one: no other output may take its path.
+    const refusal =
+      opts.exportInit === undefined ||
+      (outputKind !== "llvm" && outputKind !== "asm" && outputKind !== "obj")
+        ? "--init-bodies lists the bodies an exported initializer runs: it requires --export-init and --emit=llvm, asm or obj"
+        : resolve(opts.initBodiesPath) === resolve(opts.outPath)
+          ? "--init-bodies and -o name the same file: the list is written beside the artifact"
+          : null;
+    if (refusal !== null) {
+      return {
+        ok: false,
+        diagnostics: [nativeCodegenDiag("SC3002", refusal, entryPath)],
+        sourceTexts: new Map(),
+      };
+    }
   }
   if (
     opts.exportInit !== undefined &&

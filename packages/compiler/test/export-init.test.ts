@@ -66,15 +66,33 @@ function _x25_init_user(): number {
     expect(JSON.parse(await readFile(join(dir, "bodies.json"), "utf8"))).toEqual(
       node![1]!.split(", ").map((operand) => operand.slice("ptr @".length)),
     );
-    const alone = await compile(entry, {
+    // It is the list of an artifact that holds an initializer, written beside
+    // it and only once it is: every other request is refused, and writes none.
+    const refused = join(dir, "refused.json");
+    const kept = { keepExports: true, exportInit: "main_init", initBodiesPath: refused } as const;
+    for (const options of [
+      { outPath: llPath, outputKind: "llvm", keepExports: true, initBodiesPath: refused },
+      { outPath: join(dir, "main.ir.json"), outputKind: "ir", ...kept },
+      { outPath: join(dir, "main"), outputKind: "exe", ...kept },
+      { outPath: join(dir, "main"), ...kept },
+      { outPath: refused, outputKind: "llvm", ...kept },
+    ] as const) {
+      const res = await compile(entry, { outDir: dir, ...options });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.diagnostics.map((d) => d.code)).toEqual(["SC3002"]);
+      expect(existsSync(refused)).toBe(false);
+    }
+    // A build the backend refuses publishes no list either.
+    const awaiting = join(dir, "awaiting.ts");
+    await writeFile(awaiting, `await null;\nexport function one(): number {\n  return 1;\n}\n`);
+    const late = await compile(awaiting, {
       outDir: dir,
-      outPath: llPath,
+      outPath: join(dir, "awaiting.ll"),
       outputKind: "llvm",
-      keepExports: true,
-      initBodiesPath: join(dir, "alone.json"),
+      ...kept,
     });
-    expect(alone.ok).toBe(false);
-    expect(existsSync(join(dir, "alone.json"))).toBe(false);
+    expect(late.ok).toBe(false);
+    expect(existsSync(refused)).toBe(false);
     expect(bare).not.toContain("scriptc.init_bodies");
     // The entry evaluates the module and names nothing else: an object whose
     // module values need no runtime links without one.
