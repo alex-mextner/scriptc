@@ -3,6 +3,7 @@
 import type { IrExpr, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
 import { isFfiCallbackParam, MAY_THROW_ARR_METHODS, MAY_THROW_BYTES_METHODS } from "../ir/ir.js";
 import { MAY_THROW_LIB_FNS } from "../ir/builtin-effects.js";
+import type { IrLibFn } from "../ir/builtin-signatures.js";
 import { isDataViewNumberMethod } from "../ir/byte-numbers.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
@@ -1142,6 +1143,40 @@ const BOUNDED_BYTES_METHODS: ReadonlySet<string> = new Set([
   "toArray",
 ]);
 
+/** These typed BigInt operations take already-converted operands. The native
+ * implementation computes on limbs or bytes, or raises a built-in error;
+ * it never calls back into the program. Operand evaluation is a separate node. */
+const BOUNDED_BIGINT_LIB_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+  "bigint.parse",
+  "bigint.fromF64",
+  "bigint.neg",
+  "bigint.not",
+  "bigint.add",
+  "bigint.sub",
+  "bigint.mul",
+  "bigint.div",
+  "bigint.mod",
+  "bigint.pow",
+  "bigint.and",
+  "bigint.or",
+  "bigint.xor",
+  "bigint.shl",
+  "bigint.shr",
+  "bigint.eq",
+  "bigint.eqString",
+  "bigint.cmp",
+  "bigint.cmpNumber",
+  "bigint.truthy",
+  "bigint.toString",
+  "bigint.inspect",
+  "bigint.toF64",
+  "bigint.asUintN",
+  "bigint.asIntN",
+  "bigint.bufferRead",
+  "bigint.bufferWrite",
+  "bigint.dataViewGet",
+  "bigint.dataViewSet",
+]);
 /** Array methods that can call back into scriptc code (a comparator, or
  * element string conversion). */
 const UNBOUNDED_ARR_METHODS: ReadonlySet<string> = new Set(["sortValues", "sortDense", "join"]);
@@ -1184,7 +1219,7 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
       // program (or a dynamically typed alias it passed the stream through)
       // can replace with code that writes again. That re-entry edge keeps
       // the stack check on a recursive writer or hook cycle.
-      return rec.fn.startsWith("math.");
+      return rec.fn.startsWith("math.") || BOUNDED_BIGINT_LIB_CALLS.has(rec.fn);
     case "intrinsic":
       // A module binding read before its declaration ran only throws. A USDT
       // probe site is a linker-patched instruction: it runs no script code,

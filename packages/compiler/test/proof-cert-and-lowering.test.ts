@@ -137,6 +137,53 @@ console.log(words.run(new DataView(new ArrayBuffer(4)), -1929), words.run(new Da
   }
 });
 
+test("a class caller of typed BigInt operations is not a reentry cycle", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-bigint-reentry-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const outPath = join(dir, "main.ll");
+    const source = `import type { CheckFree, NoThrow, UInt64 } from "@scriptc/types";
+function update(view: DataView, word: UInt64): CheckFree<NoThrow<UInt64>> {
+  const shifted = (word ^ 1n) & 0xffffffffffffffffn;
+  view.setBigUint64(0, shifted, true);
+  return view.getBigUint64(0, true);
+}
+class Words {
+  read(view: DataView, word: UInt64): UInt64 { return update(view, word); }
+}
+export function run(view: DataView, word: UInt64): UInt64 { return new Words().read(view, word); }
+`;
+    await writeFile(entry, source);
+    const opts = { outDir: dir, outPath, outputKind: "llvm", keepExports: true } as const;
+    const built = await compile(entry, opts);
+    if (!built.ok) throw new Error(built.diagnostics.map((d) => d.message).join("\n"));
+    // A callback in the offset still executes, and can recurse into its caller.
+    await writeFile(
+      entry,
+      `import type { NoThrow } from "@scriptc/types";
+class Words {
+  read(view: DataView, offset: () => number): NoThrow<bigint> {
+    try { return view.getBigUint64(offset(), true); } catch { return 0n; }
+  }
+}
+const view = new DataView(new ArrayBuffer(8));
+const words = new Words();
+function again(): number { return Number(words.read(view, again)); }
+console.log(again());`,
+    );
+    const refused = await compile(entry, opts);
+    if (refused.ok) throw new Error("accepted reentrant BigInt operand");
+    expect(refused.diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: "SC7001",
+        message: expect.stringMatching(/read.*stack guard may throw RangeError/),
+      }),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 test("NoThrow rejects both an unproved DataView offset and recursion through an offset callback", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-dataview-throws-"));
   try {
