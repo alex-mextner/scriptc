@@ -5,6 +5,7 @@ import * as ts from "../ts7/adapter.js";
 import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import type { Lowerer } from "./lowerer.js";
 import { staticCondition, staticallySelected } from "./static-typeof.js";
+import { isReadonlyUint8ArrayDeclaration } from "../type-mapper.js";
 import { UNSUPPORTED } from "../../diagnostics/diagnostic.js";
 import {
   BOOL,
@@ -4286,13 +4287,16 @@ export function stdlibMemberFence(lowerer: Lowerer, access: ts.PropertyAccessExp
 }
 
 /** True iff the accessed member is declared by the standard library —
- * the same technique as isConsoleLog: trust declarations, not names. */
+ * the same technique as isConsoleLog: trust declarations, not names. A
+ * member of @scriptc/types' ReadonlyUint8Array is the standard library's
+ * Uint8Array member of the value it views. */
 export function isStdlibMember(lowerer: Lowerer, access: ts.PropertyAccessExpression): boolean {
   const direct = lowerer.checker.getSymbolAtLocation(access.name);
   if (direct)
     return (
       lowerer.isStdlibSymbol(direct) ||
-      lowerer.isStdlibSymbol(jsThisAssignedBaseMember(lowerer, direct, access.name.text))
+      lowerer.isStdlibSymbol(jsThisAssignedBaseMember(lowerer, direct, access.name.text)) ||
+      direct.declarations.some(isReadonlyUint8ArrayDeclaration)
     );
   // An IMPLICIT-ANY instance body (the checker sees an `any` receiver —
   // no member symbol resolves) or an ALIASED-TYPEOF narrow (the checker

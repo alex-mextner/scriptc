@@ -36,6 +36,11 @@ Contracts are type aliases imported from `@scriptc/types` with `import type`. Ty
       <td>A module constant built from literals becomes immortal data: never reference counted, never traced by the collector.</td>
     </tr>
     <tr>
+      <td><code>ReadonlyUint8Array</code></td>
+      <td>The declared surface has no member that writes, detaches or resizes the bytes it views.</td>
+      <td>The view is the <code>Uint8Array</code> it views: passing one where a view is expected costs nothing.</td>
+    </tr>
+    <tr>
       <td><code>Acyclic</code></td>
       <td>No chain of references leads from an object of the class or type back to itself.</td>
       <td>Its objects carry no cycle-collector header and are freed by reference counting alone.</td>
@@ -259,6 +264,14 @@ A copy such as `slice()` or a spread is checked as if it were the same array as 
 - a value stored into an `Immutable` slot that another reference can still change.
 
 A value stored into an `Immutable` slot must be fresh: a literal, a `new` expression whose constructor keeps `this` to itself, or a function that returns what it builds. Values that are stored in `any` or `unknown`, or passed to functions scriptc cannot see, are refused.
+
+## ReadonlyUint8Array
+
+`ReadonlyUint8Array` is a `Uint8Array` seen through its readers alone: `length`, `byteLength` and its elements. It declares no `buffer`, `subarray`, `set` or other member that can write, detach or resize the bytes, so TypeScript refuses a write through the view itself. A `Uint8Array` is assignable to it, and it is not assignable back.
+
+It is a view type, not a capability. The value is the `Uint8Array` it views, so a runtime check such as `view instanceof Uint8Array` narrows it back to that writable object, and any other reference to the bytes can still change them. A guarantee that no code changes the bytes needs a check beyond this type, such as the one `Immutable<T>` makes.
+
+The view is not a copy. scriptc represents it as the `Uint8Array` it views, so a function that only reads bytes can take a `ReadonlyUint8Array` and its callers pass any `Uint8Array` at no cost, and a write made through the `Uint8Array` shows through the view. Unlike the contracts above, it is an ordinary type: write it anywhere a type goes, including type aliases, interface members and array element types.
 
 ## Acyclic
 

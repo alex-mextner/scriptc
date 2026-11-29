@@ -5821,6 +5821,12 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // their own `ScriptcBufferView`, so the Node signatures a program never
   // wrote do not change shape with it.
   if (isLibInterface("ArrayBufferView")) return DYN;
+  // ReadonlyUint8Array (@scriptc/types) is a Uint8Array seen through its
+  // readers alone: the value is the Uint8Array it views, so it rides the same
+  // native bytes. Provenance, not the name: a program's own interface of that
+  // name maps as a record like any other.
+  if (psym !== undefined && psym.declarations.some(isReadonlyUint8ArrayDeclaration))
+    return bytesOf("u8");
   if (isStdlibInterface("Uint8Array")) return bytesOf("u8");
   if (isStdlibInterface("Uint32Array")) return bytesOf("u32");
   if (isStdlibInterface("Uint8ClampedArray")) return bytesOf("u8c");
@@ -10988,6 +10994,19 @@ export function noInferSourceType(type: ts.Type): ts.Type | null {
 /** The declaration file of @scriptc/types (installed, pnpm-linked or the
  * workspace package). */
 const CONTRACT_TYPES_FILE = /[\\/](?:@scriptc[\\/]types|packages[\\/]types)[\\/]index\.d\.ts$/;
+
+/** Whether `decl` is @scriptc/types' ReadonlyUint8Array or one of its
+ * members: the view whose value is the Uint8Array it views, so its members
+ * are that Uint8Array's. */
+export function isReadonlyUint8ArrayDeclaration(decl: ts.Node): boolean {
+  const owner = ts.isInterfaceDeclaration(decl) ? decl : decl.parent;
+  return (
+    owner !== undefined &&
+    ts.isInterfaceDeclaration(owner) &&
+    owner.name.text === "ReadonlyUint8Array" &&
+    CONTRACT_TYPES_FILE.test(ts.getSourceFileOfNode(owner).fileName)
+  );
+}
 
 /** `Immutable<T>` over a class, interface or object literal type resolves to
  * a mapped type declared in @scriptc/types; TypeScript drops the alias, but

@@ -106,3 +106,18 @@ export interface AcyclicObject {}
  * Instances can be published to other threads (`@scriptc/threads`) like any
  * other class instance. */
 export interface ProgramLifetime {}
+
+/** A Uint8Array seen through its readers alone: its length, its byte length
+ * and its elements. It declares no `buffer`, `subarray`, setter or other
+ * member that can write, detach or resize the bytes it views, so TypeScript
+ * refuses a write through the view itself. It is a view type, not a
+ * capability: the value is the Uint8Array it views, so a runtime check such
+ * as `view instanceof Uint8Array` recovers that writable object. A
+ * `Uint8Array` is assignable to it; it is not assignable back. scriptc
+ * represents it as the Uint8Array it views, so passing one costs nothing;
+ * under Node.js it is the same object. */
+export interface ReadonlyUint8Array {
+  readonly length: number;
+  readonly byteLength: number;
+  readonly [index: number]: number;
+}

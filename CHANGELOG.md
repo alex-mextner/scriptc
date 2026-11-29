@@ -4,6 +4,11 @@ All notable changes to scriptc will be documented in this file.
 
 ## Unreleased
 
+### Highlights
+
+- **Contract types:**
+  - `@scriptc/types` declares `ReadonlyUint8Array`, a `Uint8Array` seen through its `length`, `byteLength` and elements alone, with no member that writes, detaches or resizes its bytes. A function that only reads bytes can take one, and its callers pass any `Uint8Array` at no cost: scriptc represents the view as the `Uint8Array` it views.
+
 <!-- release:start -->
 
 ## 0.4.17
