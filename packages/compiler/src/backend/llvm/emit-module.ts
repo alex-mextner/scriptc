@@ -32,6 +32,8 @@ import {
 } from "../../ir/ir.js";
 import {
   FN_ATTRS,
+  INIT_BODIES_METADATA,
+  INIT_BODIES_NODE,
   limitInlineReleases,
   releaseSym,
   typedRefConstructor,
@@ -1529,6 +1531,24 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     out.push(``);
     for (const line of emitter.fieldAliasMetadata()) out.push(line);
     for (const line of loopUnrollMetadata(out)) out.push(line);
+    if (emitter.exportInit !== null) {
+      // An audit of the artifact must tell the bodies the initializer runs
+      // from ordinary functions, and after LLVM a symbol name is all a
+      // definition shows: an authored function named `_x25_init_user`
+      // mangles like a module initializer. The compiler names them here, by
+      // names that are its own (no source identifier holds `%`). LLVM keeps
+      // the list and nulls the entry of a body it removes.
+      const bodies = [
+        emitter.exportInit,
+        ...emitter.mod.functions
+          .filter((fn) => fn.name === emitter.mod.entry || /^%init\.\d+$/.test(fn.name))
+          .map((fn) => mangleFunction(fn.name)),
+      ];
+      out.push(
+        `${INIT_BODIES_METADATA} = !{!${INIT_BODIES_NODE}}`,
+        `!${INIT_BODIES_NODE} = !{${bodies.map((symbol) => `ptr @${symbol}`).join(", ")}}`,
+      );
+    }
     if (emitter.locations !== null) out.push(emitter.locations.render());
     return out;
   }

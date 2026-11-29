@@ -74,7 +74,13 @@ import {
 } from "../mangle.js";
 import { InternalCompilerError } from "../../errors.js";
 import { classEnvironmentIndex } from "./classes.js";
-import { FN_ATTRS, boxNewCall, releaseSym, traceArg, vAdapters } from "./shapes.js";
+import {
+  FN_ATTRS,
+  boxNewCall,
+  releaseSym,
+  traceArg,
+  vAdapters,
+} from "./shapes.js";
 import type { LlValue } from "./expr-context.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
 import { findUnboxedRecordUnionLocals } from "./record-union-abi.js";

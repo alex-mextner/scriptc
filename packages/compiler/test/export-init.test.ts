@@ -14,7 +14,11 @@ test("--export-init gives a kept-exports module the initializer its exports' mod
       entry,
       `const TABLE = new Int32Array(4);
 export function tableLength(): number {
-  return TABLE.length;
+  return TABLE.length + _x25_init_user();
+}
+// A name that mangles like a module initializer's is still a function.
+function _x25_init_user(): number {
+  return 0;
 }
 `,
     );
@@ -43,6 +47,19 @@ export function tableLength(): number {
     const withInit = await build("main_init");
     const init = /^define i32 @main_init\(\)[^\n]*\{[\s\S]*?^\}/m.exec(withInit);
     expect(init).not.toBeNull();
+    // The artifact lists the bodies its initializer runs: the initializer, the
+    // entry function and the module's initializer. A function that only
+    // mangles like one is not among them.
+    const listed = /^!scriptc\.init_bodies = !\{!(\d+)\}$/m.exec(withInit);
+    expect(listed).not.toBeNull();
+    const node = new RegExp(`^!${listed![1]} = !\\{(.*)\\}$`, "m").exec(withInit);
+    expect(node![1]!.split(", ").sort()).toEqual([
+      "ptr @main_init",
+      "ptr @sc_f__x25_init_0",
+      "ptr @sc_f__x25_main",
+    ]);
+    expect(withInit).toMatch(/^define internal [^\n]*@sc_f__x25_init_user\(/m);
+    expect(bare).not.toContain("scriptc.init_bodies");
     // The entry evaluates the module and names nothing else: an object whose
     // module values need no runtime links without one.
     expect(init![0].split("\n").slice(2, -1)).toEqual([
@@ -52,7 +69,11 @@ export function tableLength(): number {
       "  ret i32 %threw",
     ]);
     // The entry is the only difference.
-    expect(withInit.replace(`${init![0]}\n\n`, "")).toBe(bare);
+    expect(
+      withInit
+        .replace(`${init![0]}\n\n`, "")
+        .replace(`${listed![0]}\n${node![0]}\n`, ""),
+    ).toBe(bare);
 
     // A host that calls the initializer first links against the artifact.
     const host = join(dir, "host.ll");

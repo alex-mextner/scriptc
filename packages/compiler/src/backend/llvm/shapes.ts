@@ -272,6 +272,15 @@ export interface RegionHooks {
  * target CPU level, and `sanitize_address` in sanitized builds (see
  * emit-module.ts functionAttributes). */
 export const FN_ATTRS = "#0";
+/** The named metadata of a kept-exports artifact with an initializer
+ * (`--export-init`): the bodies that initializer runs, which are the
+ * initializer itself, the entry function and each module's initializer.
+ * They run once, before any export. */
+export const INIT_BODIES_METADATA = "!scriptc.init_bodies";
+/** The node the named metadata lists them in. Module metadata the emitter
+ * numbers itself starts at 0 and grows; this one stands apart, as the loop
+ * IDs do (periodic-guards.ts). */
+export const INIT_BODIES_NODE = 1_000_100;
 
 export { computeCyclic, computeTraced } from "../cycle-analysis.js";
 
