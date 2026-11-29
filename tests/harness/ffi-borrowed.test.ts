@@ -33,17 +33,34 @@ const functions = [
   { name: "bvFill", symbol: "bv_fill", params: ["mutable-bytes", "u8"], returns: "void" },
 ];
 
+// A native function that takes a span and a callback: script can run while
+// it holds the span.
+const visit = {
+  name: "bvVisit",
+  symbol: "bv_visit",
+  params: ["bytes", { callback: { id: "visit", params: [], returns: "void", lifetime: "call" } }],
+  returns: "void",
+};
+
 const declarations = [
   "declare function bvOpen(fill: number): number;",
   "declare function bvView(handle: number): Uint8Array | null;",
   "declare function bvFree(handle: number): void;",
   "declare function bvSum(bytes: Uint8Array): number;",
   "declare function bvFill(bytes: Uint8Array, value: number): void;",
+  "declare function bvVisit(bytes: Uint8Array, visit: () => void): void;",
 ].join("\n");
 
-function profile(dir: string, libraries: string[]): string {
+function profile(dir: string, libraries: string[], withVisit: boolean): string {
   const path = join(dir, "ffi.json");
-  writeFileSync(path, JSON.stringify({ ffi_format: 8, libraries, functions }));
+  writeFileSync(
+    path,
+    JSON.stringify({
+      ffi_format: 8,
+      libraries,
+      functions: withVisit ? [...functions, visit] : functions,
+    }),
+  );
   return path;
 }
 
@@ -66,7 +83,7 @@ describe("FFI borrowed-bytes views", () => {
       sanitize,
       outDir,
       outPath: join(outDir, "program"),
-      ffiProfilePath: profile(outDir, [object]),
+      ffiProfilePath: profile(outDir, [object], false),
     });
     if (!result.ok)
       throw new Error(
@@ -196,6 +213,128 @@ describe("FFI borrowed-bytes views", () => {
       ].join("\n"),
     ],
     [
+      "used in a catch after a release and a throw in its try",
+      "SC5011",
+      [
+        "function read(handle: number): number {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return 0;",
+        "  try {",
+        "    bvFree(handle);",
+        "    throw new Error('stop');",
+        "  } catch {",
+        "    return view.length;",
+        "  }",
+        "}",
+        "console.log(read(bvOpen(1)));",
+      ].join("\n"),
+    ],
+    [
+      "used after a labeled break leaves through a finally that releases it",
+      "SC5011",
+      [
+        "function read(handle: number, stop: boolean): number {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return 0;",
+        "  outer: {",
+        "    try {",
+        "      if (stop) break outer;",
+        "    } finally {",
+        "      bvFree(handle);",
+        "    }",
+        "    return 0;",
+        "  }",
+        "  return view.length;",
+        "}",
+        "console.log(read(bvOpen(1), true));",
+      ].join("\n"),
+    ],
+    [
+      "used on the next loop trip after a continue leaves through a finally that releases it",
+      "SC5011",
+      [
+        "function read(handle: number): number {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return 0;",
+        "  let total = 0;",
+        "  for (let i = 0; i < 2; i++) {",
+        "    total += view.length;",
+        "    try {",
+        "      continue;",
+        "    } finally {",
+        "      bvFree(handle);",
+        "    }",
+        "  }",
+        "  return total;",
+        "}",
+        "console.log(read(bvOpen(1)));",
+      ].join("\n"),
+    ],
+    [
+      "returned from a try whose finally releases it",
+      "SC5011",
+      [
+        "function open(handle: number): Uint8Array | null {",
+        "  try {",
+        "    return bvView(handle);",
+        "  } finally {",
+        "    bvFree(handle);",
+        "  }",
+        "}",
+        "console.log(open(bvOpen(1))?.length);",
+      ].join("\n"),
+    ],
+    [
+      "used after a release of another handle that may name its owner",
+      "SC5011",
+      [
+        "function read(handle: number, other: number): number {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return 0;",
+        "  bvFree(other);",
+        "  return view.length;",
+        "}",
+        "const h = bvOpen(1);",
+        "console.log(read(h, h));",
+      ].join("\n"),
+    ],
+    [
+      "returned from a function called as a value",
+      "SC5012",
+      [
+        "let saved: Uint8Array | null = null;",
+        "function keep(open: (handle: number) => Uint8Array | null, handle: number): void {",
+        "  saved = open(handle);",
+        "}",
+        "keep((handle) => bvView(handle), bvOpen(1));",
+      ].join("\n"),
+    ],
+    [
+      "in flight across an await in a later operand",
+      "SC5008",
+      [
+        "function consume(bytes: Uint8Array, extra: number): number { return bytes.length + extra; }",
+        "async function value(): Promise<number> { return 1; }",
+        "async function read(handle: number): Promise<number> {",
+        "  const view = bvView(handle);",
+        "  if (view === null) return 0;",
+        "  return consume(view, await value());",
+        "}",
+        "read(bvOpen(1)).then((n) => console.log(n));",
+      ].join("\n"),
+    ],
+    [
+      "passed to a native function that can call back into script",
+      "SC5012",
+      [
+        "function run(handle: number): void {",
+        "  const view = bvView(handle);",
+        "  if (view !== null) bvVisit(view, () => bvFree(handle));",
+        "}",
+        "run(bvOpen(1));",
+      ].join("\n"),
+    ],
+    [
       "returned from an async function",
       "SC5012",
       [
@@ -215,14 +354,65 @@ describe("FFI borrowed-bytes views", () => {
     const result = await compile(entry, {
       outDir,
       outPath: join(outDir, "program"),
-      ffiProfilePath: profile(outDir, []),
+      ffiProfilePath: profile(outDir, [], true),
     });
     expect(result.ok, name).toBe(false);
     if (result.ok) return;
-    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([code]);
+    expect(
+      result.diagnostics.map((diagnostic) => diagnostic.code),
+      result.diagnostics.map((diagnostic) => diagnostic.message).join("\n"),
+    ).toEqual([code]);
     expect(result.diagnostics[0]!.message).toContain(
       "the view borrowed from 'bvView(…)' at main.ts:",
     );
+  });
+
+  test("a view passed to native code in a program with a retained callback is refused with SC5012", async () => {
+    const outDir = join(cacheRoot, "reentrant");
+    mkdirSync(outDir, { recursive: true });
+    const entry = join(outDir, "main.ts");
+    writeFileSync(
+      entry,
+      [
+        declarations,
+        "declare function bvOnTick(tick: () => void): void;",
+        "function run(handle: number): number {",
+        "  bvOnTick(() => bvFree(handle));",
+        "  const view = bvView(handle);",
+        "  return view === null ? 0 : bvSum(view);",
+        "}",
+        "console.log(run(bvOpen(1)));",
+        "",
+      ].join("\n"),
+    );
+    const path = join(outDir, "ffi.json");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        ffi_format: 8,
+        functions: [
+          ...functions,
+          visit,
+          {
+            name: "bvOnTick",
+            symbol: "bv_on_tick",
+            params: [
+              { callback: { id: "tick", params: [], returns: "void", lifetime: "retained" } },
+            ],
+            returns: "void",
+          },
+        ],
+      }),
+    );
+    const result = await compile(entry, {
+      outDir,
+      outPath: join(outDir, "program"),
+      ffiProfilePath: path,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["SC5012"]);
+    expect(result.diagnostics[0]!.message).toContain("can run a retained callback into script");
   });
 
   test("a borrowed-bytes binding declared without null is refused with SC5003", async () => {
@@ -236,7 +426,7 @@ describe("FFI borrowed-bytes views", () => {
     const result = await compile(entry, {
       outDir,
       outPath: join(outDir, "program"),
-      ffiProfilePath: profile(outDir, []),
+      ffiProfilePath: profile(outDir, [], true),
     });
     expect(result.ok).toBe(false);
     if (result.ok) return;

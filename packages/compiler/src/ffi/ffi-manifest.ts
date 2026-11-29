@@ -336,7 +336,10 @@ function functionReturn(
 
 /** Format 8: each borrowed-bytes return names an integer or pointer owner
  * parameter, and a `released_by` function of the same manifest, not the
- * borrowing one, whose parameter 0 has the owner's class. */
+ * borrowing one, whose parameter 0 has the owner's class. The release
+ * takes no byte span and no callback: the views it detaches must not
+ * reach the native function that frees their memory as a raw span, and no
+ * script may run while it does. */
 function checkBorrows(functions: readonly FfiFunction[]): void {
   const byName = new Map(functions.map((fn) => [fn.name, fn]));
   for (const [i, fn] of functions.entries()) {
@@ -367,6 +370,15 @@ function checkBorrows(functions: readonly FfiFunction[]): void {
     if (release.params[0] !== ownerClass) {
       throw new FfiProfileError(
         `'${path}.released_by' names '${releasedBy}', whose parameter 0 must have the owner's class '${ownerClass}'`,
+      );
+    }
+    if (
+      release.params.some(
+        (param) => typeof param !== "string" || param === "bytes" || param === "mutable-bytes",
+      )
+    ) {
+      throw new FfiProfileError(
+        `'${path}.released_by' names '${releasedBy}', which must take no bytes, mutable-bytes, callback or context parameter`,
       );
     }
   }

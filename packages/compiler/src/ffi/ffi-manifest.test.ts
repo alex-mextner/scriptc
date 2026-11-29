@@ -251,6 +251,33 @@ test("format 8 borrowed-bytes returns name an integer owner and a release of the
         "parameter 0 must have the owner's class 'i32'",
       ],
       [8, [view({ owner: 0, released_by: "lockedFree", extra: 1 }), free], "unknown field"],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedFree" }), { ...free, params: ["i32", "bytes"] }],
+        "must take no bytes, mutable-bytes, callback or context parameter",
+      ],
+      [
+        8,
+        [
+          view({ owner: 0, released_by: "lockedFree" }),
+          { ...free, params: ["i32", "mutable-bytes"] },
+        ],
+        "must take no bytes, mutable-bytes, callback or context parameter",
+      ],
+      [
+        8,
+        [
+          view({ owner: 0, released_by: "lockedFree" }),
+          {
+            ...free,
+            params: [
+              "i32",
+              { callback: { id: "cb", params: [], returns: "void", lifetime: "call" } },
+            ],
+          },
+        ],
+        "must take no bytes, mutable-bytes, callback or context parameter",
+      ],
       [8, [view({ owner: 0 }), free], "released_by' must be a string"],
       [
         8,

@@ -210,7 +210,7 @@ declare function lockedView(handle: number): Uint8Array | null;
 declare function lockedFree(handle: number): void;
 ```
 
-scriptc appends one `size_t *` parameter to the C signature, where the native function stores the byte length. A `NULL` return is `null`. The owner must be an integer or `pointer` parameter, and parameter 0 of the `released_by` function must have the same class.
+scriptc appends one `size_t *` parameter to the C signature, where the native function stores the byte length. A `NULL` return is `null`. The owner must be an integer or `pointer` parameter. Parameter 0 of the `released_by` function must have the same class, and the release takes no `bytes`, `mutable-bytes` or callback parameter, so no view reaches the function that frees its memory and no script runs while it does. A program with worker threads can't use a borrowed-bytes binding, because a release detaches only the views of the thread that calls it.
 
 The view aliases the native bytes: reads and writes go straight to them, with no copy. It stays valid until `released_by` is called with the same owner value. That call first detaches every view scriptc made for the value, including subarrays and `DataView`s taken from it, so they read as length 0. Only then does the native function run.
 
@@ -224,10 +224,10 @@ A borrowed view, a view taken from it, and a closure that captures it are valid 
 | `SC5008` | live across an `await` |
 | `SC5009` | live across a `yield` |
 | `SC5010` | captured by a closure that is stored or kept |
-| `SC5011` | used after a call of its `released_by` function in the same function |
-| `SC5012` | passed where it may be kept: a library function, a function value, an overridable method, a checked-dynamic value, a thrown exception, or an async function's or generator's result |
+| `SC5011` | used after a call of its `released_by` function, which may release its owner, including through a `finally`, a `catch`, or a `return` that a `finally` follows |
+| `SC5012` | passed where it may be kept: a library function, a function value, an overridable method, a native function that also takes a callback (or any native function, in a program that registers a retained same-thread callback), a checked-dynamic value, a thrown exception, or the result of an async function, a generator, or a function called as a value |
 
-To keep the bytes, copy them (`new Uint8Array(view)`) or the numbers you read from them. A release whose owner the compiler can't tell apart from a view's owner also ends that view. A program that calls a `released_by` function reloads typed-array lengths after every call, because any call can release a view.
+To keep the bytes, copy them (`new Uint8Array(view)`) or the numbers you read from them. The compiler doesn't prove two owner values distinct: after any call of a `released_by` function, every view of that release is ended, whatever its owner. A view evaluated as an operand before a later operand's `await` or release counts as used after it. A program that calls a `released_by` function reloads typed-array lengths after every call, because any call can release a view.
 
 ## Callbacks and context pointers
 

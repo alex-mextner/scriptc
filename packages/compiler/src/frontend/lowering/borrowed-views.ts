@@ -13,28 +13,35 @@
  * - live across an await (SC5008) or a yield (SC5009): a resumable frame
  *   would keep a position in memory the leaf has released;
  * - captured by a closure that is stored or retained (SC5010);
- * - used after the release of their owner in the same function (SC5011);
+ * - used after a release that may be of their owner (SC5011);
  * - passed where the compiler cannot show the value is not kept (SC5012):
  *   a library function, a function value, a method that may be
- *   overridden, a conversion to a checked-dynamic value, a thrown
- *   exception, or the result of an async function or generator.
+ *   overridden, a native function that can call back into script, a
+ *   conversion to a checked-dynamic value, a thrown exception, or the
+ *   result of an async function, a generator or a function called as a
+ *   value.
  *
  * What a scriptc function does with a parameter, and a closure body with a
  * binding it captures, is a fact solved over the whole program,
  * optimistically, as backend/llvm/frame-escapes.ts solves its parameter
  * facts: every parameter keeps nothing until a use shows otherwise. A call
  * passes a view on to a parameter's fact; a function that returns a view
- * (its own borrow or a parameter) makes its call a source of that view.
+ * (its own borrow or a parameter) makes its direct call a source of that
+ * view.
  *
- * Liveness across an await, a yield and a release is the order of the
- * function's statements, walked once with the locals a view reached: an
- * event marks those locals dead, a later read of one is the finding, and a
- * new definition makes the local live again. A release kills the views of
- * its family whose owner argument is the same never-reassigned local or
- * the same literal, and every view whose owner either side cannot name: a
- * release under another owner the check cannot tell apart refuses the use,
- * and the runtime's detach (scr_ffi_borrow_detach) is the backstop for
- * what no single body shows.
+ * Liveness across an await, a yield and a release follows the function's
+ * control flow, exceptional and abrupt edges included: an event marks the
+ * locals holding a view it ends as dead, a later read of one is the
+ * finding, and a new definition makes the local live again. A value
+ * evaluated before a later operand's event and consumed after it (`use(v,
+ * await x)`) is in flight across that event, and so is a value a `return`
+ * hands back before a `finally` runs. A release ends every view of its
+ * family and every view a parameter or capture may hold: the check does
+ * not prove two owner values distinct, and the runtime's detach
+ * (scr_ffi_borrow_detach) is the backstop for what no single body shows.
+ *
+ * The runtime registry that detaches views is per thread, so a borrowing
+ * binding is refused in a program with worker threads (SC5003).
  *
  * The check runs only in a program whose manifest has a borrowed-bytes
  * binding; every other program is untouched. */
@@ -43,7 +50,6 @@ import * as ts from "../ts7/adapter.js";
 import {
   isFfiBorrowedReturn,
   isFfiCallbackParam,
-  isFfiContextParam,
   type IrExpr,
   type IrFfiImport,
   type IrFunction,
@@ -55,18 +61,16 @@ import { indexOfNode, same, transparent } from "../../ir/analysis.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import {
   borrowedViewDiag,
+  ffiSignatureDiag,
   type BorrowedViewEscape,
   type ScrDiagnostic,
 } from "../../diagnostics/diagnostic.js";
 import type { Lowerer } from "./lowerer.js";
 
-/** One borrowing call: the binding, its release, and its owner argument as
- * a key (`l:<local>` for a never-reassigned local, `n:<value>` for a
- * literal), or null when the check cannot name it. */
+/** One borrowing call: the binding and its release. */
 interface Borrow {
   binding: string;
   releasedBy: string;
-  owner: string | null;
   /** The binding's call, which may be inside a function that returns it. */
   loc: SrcLoc;
   /** The call in this body that made the view. */
@@ -86,12 +90,10 @@ interface Finding {
   what: string;
 }
 
-/** A borrow a function returns, re-made at each call: its owner is the
- * call's argument `ownerParam` when the borrow's owner was that parameter. */
+/** A borrow a function returns, re-made at each direct call. */
 interface ReturnedBorrow {
   binding: string;
   releasedBy: string;
-  ownerParam: number | null;
   loc: SrcLoc;
 }
 
@@ -108,28 +110,46 @@ interface Context {
   /** Release bindings, by name. */
   releases: ReadonlySet<string>;
   fns: ReadonlyMap<string, IrFunction>;
+  /** Functions called other than directly: closures, function values and
+   * methods a virtual call may dispatch to. Their callers are not seen. */
+  valueFns: ReadonlySet<string>;
+  /** The manifest registers a retained script-thread callback: any native
+   * call may run it, and script there may release an owner. */
+  reentrant: boolean;
   facts: Facts;
   /** The diagnostics of the reporting walk, by escape site and borrow. */
   report: Map<string, ScrDiagnostic> | null;
   /** Whether a walk changed a fact; the solve repeats until none does. */
   changed: boolean;
-  /** Whether the program calls a release binding. */
-  releaseCalled: boolean;
 }
 
-/** A local a release, an await or a yield made dead, and the sources of the
- * views it held that the event ended. */
+/** A local an event made dead, and the sources of the views it held that
+ * the event ended. */
 interface Dead {
   finding: Finding;
   sources: readonly Source[];
 }
 type State = Map<string, Dead> | null;
 
+/** An await, a yield or a release, in walk order: what it ends and the
+ * finding of a use after it. A release (`release` set) ends the views of
+ * its family and every parameter and capture; the others end every view. */
+interface Event {
+  finding: Finding;
+  release: string | null;
+}
+
 interface Target {
   labels: readonly string[] | undefined;
   kind: "loop" | "switch" | "block";
   breaks: State[];
   continues: State[];
+}
+
+/** A `finally` the walk is inside: the views `return`s hand back before it
+ * runs. */
+interface FinallyFrame {
+  returns: { sources: readonly Source[]; loc: SrcLoc }[];
 }
 
 interface Parent {
@@ -175,6 +195,14 @@ function derivedView(e: IrExpr | IrStmt): IrExpr | null {
   return null;
 }
 
+/** The sources of `sources` an event ends. */
+function endedBy(sources: readonly Source[], release: string | null): readonly Source[] {
+  if (release === null) return sources;
+  return sources.filter(
+    (source) => source.kind !== "borrow" || source.borrow.releasedBy === release,
+  );
+}
+
 /** Refuses each escape of a borrowed view, and answers whether the program
  * calls a release binding: its view headers then change under a call
  * (IrModule.bytesHeadersMutable). */
@@ -183,15 +211,62 @@ export function refuseBorrowedViewEscapes(
   functions: readonly IrFunction[],
 ): boolean {
   const releases = new Set<string>();
+  const borrowing = new Set<string>();
   for (const entry of lowerer.ffiImports) {
-    if (isFfiBorrowedReturn(entry.returns)) releases.add(entry.returns.borrowedBytes.releasedBy);
+    if (!isFfiBorrowedReturn(entry.returns)) continue;
+    borrowing.add(entry.name);
+    releases.add(entry.returns.borrowedBytes.releasedBy);
   }
   if (releases.size === 0) return false;
+
+  // One walk of the program: the functions called other than directly,
+  // whether a release is called, and a borrowing call in a program with
+  // worker threads.
+  const valueFns = new Set<string>();
+  const virtualMethods = new Set<string>();
+  let releaseCalled = false;
+  let threadRefused = false;
+  const visitExpr = (e: IrExpr): boolean => {
+    if (e.kind === "closure") valueFns.add(e.fnName);
+    else if (e.kind === "virtualCall") virtualMethods.add(e.method);
+    else if (e.kind === "ffiCall") {
+      if (releases.has(e.import)) releaseCalled = true;
+      if (borrowing.has(e.import) && lowerer.usesWorkers && !threadRefused) {
+        threadRefused = true;
+        lowerer.pushDiag(
+          ffiSignatureDiag(
+            e.import,
+            "a borrowed-bytes binding cannot be used in a program with worker threads: " +
+              "a release detaches only the views of the thread that calls it",
+            e.loc,
+          ),
+        );
+      }
+    }
+    return everyExprChild(e, visitExpr, visitStmt);
+  };
+  const visitStmt = (s: IrStmt): boolean => everyStmtChild(s, visitExpr, visitStmt);
+  for (const fn of functions) for (const stmt of fn.body) visitStmt(stmt);
+  for (const fn of functions) {
+    if (!fn.name.startsWith("%")) continue;
+    const method = fn.name.slice(fn.name.lastIndexOf(".") + 1);
+    if (virtualMethods.has(method)) valueFns.add(fn.name);
+  }
+
   const context: Context = {
     lowerer,
     imports: new Map(lowerer.ffiImports.map((entry) => [entry.name, entry])),
     releases,
     fns: new Map(functions.map((fn) => [fn.name, fn])),
+    valueFns,
+    reentrant: lowerer.ffiImports.some((entry) =>
+      entry.params.some(
+        (param) =>
+          isFfiCallbackParam(param) &&
+          param.callback.lifetime === "retained" &&
+          param.callback.invoke === "script-thread",
+      ),
+    ),
     facts: {
       params: new Map(),
       captures: new Map(),
@@ -200,7 +275,6 @@ export function refuseBorrowedViewEscapes(
     },
     report: null,
     changed: true,
-    releaseCalled: false,
   };
   while (context.changed) {
     context.changed = false;
@@ -209,17 +283,20 @@ export function refuseBorrowedViewEscapes(
   context.report = new Map();
   for (const fn of functions) new FunctionCheck(context, fn).run();
   for (const diagnostic of context.report.values()) lowerer.pushDiag(diagnostic);
-  return context.releaseCalled;
+  return releaseCalled;
 }
 
 class FunctionCheck {
   private readonly localSources = new Map<string, Source[]>();
   private readonly borrows = new Map<IrExpr, Source[]>();
-  /** Locals and parameters that are bound once and never reassigned. */
-  private readonly stable = new Set<string>();
   private readonly captured: ReadonlySet<string>;
-  private readonly targets: Target[] = [];
   private readonly name: string;
+  private readonly targets: Target[] = [];
+  /** The events of the walk so far, in order. */
+  private readonly events: Event[] = [];
+  /** Per enclosing `try`, the states a throw can leave its body with. */
+  private readonly handlers: State[][] = [];
+  private readonly finallies: FinallyFrame[] = [];
 
   constructor(
     private readonly context: Context,
@@ -249,13 +326,10 @@ class FunctionCheck {
   }
 
   /** Whether the body can produce a view without one reaching a local:
-   * `sink(lockedView(h))` is still a use to check. A body that cannot
-   * still notes its release calls, which the liveness walk notes otherwise. */
+   * `sink(lockedView(h))` is still a use to check. */
   private mayBorrow(): boolean {
     let found = false;
     const visitExpr = (e: IrExpr): boolean => {
-      if (e.kind === "ffiCall" && this.context.releases.has(e.import))
-        this.context.releaseCalled = true;
       if (this.sourcesOf(e).length > 0) found = true;
       return !found && everyExprChild(e, visitExpr, visitStmt);
     };
@@ -268,33 +342,18 @@ class FunctionCheck {
 
   private bindSources(): void {
     const defs: { id: string; value: IrExpr }[] = [];
-    const declared = new Map<string, number>();
-    const assigned = new Set<string>();
     const visitExpr = (e: IrExpr): boolean => {
-      if (e.kind === "assignExpr") {
-        assigned.add(e.localId);
-        defs.push({ id: e.localId, value: e.value });
-      } else if (e.kind === "incDec") assigned.add(e.localId);
+      if (e.kind === "assignExpr") defs.push({ id: e.localId, value: e.value });
+      // An optional chain binds its receiver for the chainRecv reads in its body.
+      else if (e.kind === "optChain") defs.push({ id: `%chain.${e.id}`, value: e.receiver });
       return everyExprChild(e, visitExpr, visitStmt);
     };
     const visitStmt = (s: IrStmt): boolean => {
-      if (s.kind === "varDecl") {
-        declared.set(s.localId, (declared.get(s.localId) ?? 0) + 1);
-        if (s.init !== null) defs.push({ id: s.localId, value: s.init });
-      } else if (s.kind === "assign") {
-        if (s.initializes !== true) assigned.add(s.localId);
-        defs.push({ id: s.localId, value: s.value });
-      }
+      if (s.kind === "varDecl" && s.init !== null) defs.push({ id: s.localId, value: s.init });
+      else if (s.kind === "assign") defs.push({ id: s.localId, value: s.value });
       return everyStmtChild(s, visitExpr, visitStmt);
     };
     for (const stmt of this.fn.body) visitStmt(stmt);
-    for (const local of this.fn.locals) {
-      if (local.boxed !== true && !assigned.has(local.id) && (declared.get(local.id) ?? 0) <= 1)
-        this.stable.add(local.id);
-    }
-    for (const param of this.fn.params) {
-      if (!assigned.has(param.localId)) this.stable.add(param.localId);
-    }
 
     this.fn.params.forEach((param, index) => {
       if (carries(param.type)) this.localSources.set(param.localId, [{ kind: "param", index }]);
@@ -326,6 +385,10 @@ class FunctionCheck {
     switch (e.kind) {
       case "varRef":
         return this.localSources.get(e.localId) ?? NONE;
+      case "chainRecv":
+        return this.localSources.get(`%chain.${e.id}`) ?? NONE;
+      case "optChain":
+        return this.sourcesOf(e.body);
       case "ffiCall":
       case "call": {
         const borrows = this.borrowsOf(e);
@@ -370,43 +433,28 @@ class FunctionCheck {
   }
 
   /** The borrows a call makes: a borrowed-bytes FFI call's own, or those a
-   * called function returns, owned by this call's arguments. Made once per
-   * node, so a borrow is one identity throughout this walk. */
+   * directly called function returns. Made once per node, so a borrow is
+   * one identity throughout this walk. */
   private borrowsOf(e: IrExpr & { kind: "ffiCall" | "call" }): Source[] {
     const cached = this.borrows.get(e);
     if (cached !== undefined) return cached;
     const made: Source[] = [];
-    const borrow = (binding: string, releasedBy: string, arg: IrExpr | undefined, loc: SrcLoc) =>
-      made.push({
-        kind: "borrow",
-        borrow: {
-          binding,
-          releasedBy,
-          owner: arg === undefined ? null : this.ownerKey(arg),
-          loc,
-          site: e.loc,
-        },
-      });
     if (e.kind === "ffiCall") {
       const entry = this.context.imports.get(e.import);
       if (entry !== undefined && isFfiBorrowedReturn(entry.returns)) {
-        const { owner, releasedBy } = entry.returns.borrowedBytes;
-        borrow(entry.name, releasedBy, e.args[sourceIndex(entry, owner)], e.loc);
+        const { releasedBy } = entry.returns.borrowedBytes;
+        made.push({
+          kind: "borrow",
+          borrow: { binding: entry.name, releasedBy, loc: e.loc, site: e.loc },
+        });
       }
     } else {
       for (const returned of this.context.facts.returnsBorrows.get(e.callee) ?? []) {
-        const arg = returned.ownerParam === null ? undefined : e.args[returned.ownerParam];
-        borrow(returned.binding, returned.releasedBy, arg, returned.loc);
+        made.push({ kind: "borrow", borrow: { ...returned, site: e.loc } });
       }
     }
     this.borrows.set(e, made);
     return made;
-  }
-
-  private ownerKey(e: IrExpr): string | null {
-    if (e.kind === "numLit") return `n:${e.value}`;
-    if (e.kind === "varRef" && this.stable.has(e.localId)) return `l:${e.localId}`;
-    return null;
   }
 
   /* ── escapes ─────────────────────────────────────────────────────────── */
@@ -503,7 +551,11 @@ class FunctionCheck {
 
   /** Whether `parent`'s own value is `child`'s view, so its use decides. */
   private passesOn(parent: IrExpr | IrStmt, child: IrExpr): boolean {
-    return transparent(child, parent) || derivedView(parent) === child;
+    return (
+      transparent(child, parent) ||
+      derivedView(parent) === child ||
+      (parent.kind === "optChain" && same(parent.body, child))
+    );
   }
 
   /** How the use of `child` by `parent` keeps the view, or null when it
@@ -581,7 +633,7 @@ class FunctionCheck {
           `new ${parent.className}`,
         );
       case "ffiCall":
-        return this.passedToNative(parent, child);
+        return this.passedToNative(parent);
       case "callValue":
         return same(parent.callee, child)
           ? null
@@ -609,6 +661,8 @@ class FunctionCheck {
           escape: "retained",
           what: "converted to a checked-dynamic value, which may be kept anywhere",
         };
+      // The receiver is bound for the body's chainRecv reads, which decide.
+      case "optChain":
       case "bytesIntrinsic":
       case "bytesSet":
       case "forOf":
@@ -625,7 +679,8 @@ class FunctionCheck {
   }
 
   /** A `return` of a view: the caller's own when this is a plain function
-   * (the owner outlives the call); kept by the promise or the generator
+   * called directly (the owner outlives the call); kept by the promise or
+   * the generator, or out of sight of a caller that calls it as a value,
    * otherwise. */
   private returned(sources: readonly Source[]): Finding | null {
     if (this.fn.async === true)
@@ -638,6 +693,11 @@ class FunctionCheck {
         escape: "retained",
         what: `returned from generator '${this.name}', whose result keeps it`,
       };
+    if (this.context.valueFns.has(this.fn.name))
+      return {
+        escape: "retained",
+        what: `returned from '${this.name}', which is called as a value where the compiler cannot follow the view`,
+      };
     const facts = this.context.facts;
     for (const source of sources) {
       if (source.kind === "param") {
@@ -648,28 +708,11 @@ class FunctionCheck {
           this.context.changed = true;
         }
       } else if (source.kind === "borrow") {
-        const { borrow } = source;
-        const ownerParam =
-          borrow.owner === null
-            ? null
-            : this.fn.params.findIndex((param) => `l:${param.localId}` === borrow.owner);
-        const returned: ReturnedBorrow = {
-          binding: borrow.binding,
-          releasedBy: borrow.releasedBy,
-          ownerParam: ownerParam === null || ownerParam < 0 ? null : ownerParam,
-          loc: borrow.loc,
-        };
+        const { binding, releasedBy, loc } = source.borrow;
         let list = facts.returnsBorrows.get(this.fn.name);
         if (list === undefined) facts.returnsBorrows.set(this.fn.name, (list = []));
-        if (
-          !list.some(
-            (entry) =>
-              entry.loc === returned.loc &&
-              entry.ownerParam === returned.ownerParam &&
-              entry.binding === returned.binding,
-          )
-        ) {
-          list.push(returned);
+        if (!list.some((entry) => entry.loc === loc && entry.binding === binding)) {
+          list.push({ binding, releasedBy, loc });
           this.context.changed = true;
         }
       }
@@ -689,16 +732,25 @@ class FunctionCheck {
     return { escape: finding.escape, what: `passed to '${name}', where it is ${finding.what}` };
   }
 
-  /** An FFI argument: a bytes span is borrowed only for the call, and so is
-   * a callback of lifetime `call`; a retained callback is kept. */
-  private passedToNative(parent: IrExpr & { kind: "ffiCall" }, child: IrExpr): Finding | null {
+  /** An FFI argument: a bytes span is borrowed only for the call. A native
+   * function that takes a callback, or any native function in a program
+   * that registers a retained script-thread callback, can call into script
+   * while it holds the span, and script can release the owner there: the
+   * detach then cannot revoke the raw pointer native code holds. */
+  private passedToNative(parent: IrExpr & { kind: "ffiCall" }): Finding | null {
     const entry = this.context.imports.get(parent.import);
     if (entry === undefined)
       return { escape: "retained", what: `passed to the host callback '${parent.import}'` };
-    const params = entry.params.filter((param) => !isFfiContextParam(param));
-    const param = params[indexOfNode(parent.args, child)];
-    if (param !== undefined && isFfiCallbackParam(param) && param.callback.lifetime === "retained")
-      return { escape: "retained", what: `kept by the native function '${entry.name}'` };
+    if (entry.params.some((param) => isFfiCallbackParam(param)))
+      return {
+        escape: "retained",
+        what: `passed to the native function '${entry.name}', which can call back into script while it holds the bytes`,
+      };
+    if (this.context.reentrant)
+      return {
+        escape: "retained",
+        what: `passed to the native function '${entry.name}', which can run a retained callback into script while it holds the bytes`,
+      };
     return null;
   }
 
@@ -847,40 +899,29 @@ class FunctionCheck {
         const exit = stmt.cases.some((entry) => entry.test === null) ? fall : join(fall, s);
         return joinAll(exit, target.breaks);
       }
-      case "return":
-        if (stmt.value !== null) this.evalExpr(stmt.value, s);
+      case "return": {
+        if (stmt.value === null) return null;
+        s = this.evalExpr(stmt.value, s);
+        // The value is handed back after every enclosing `finally` runs.
+        const sources = this.sourcesOf(stmt.value);
+        if (sources.length > 0)
+          for (const frame of this.finallies) frame.returns.push({ sources, loc: stmt.loc });
         return null;
+      }
       case "throw":
-        this.evalExpr(stmt.value, s);
+        s = this.evalExpr(stmt.value, s);
+        this.raise(s);
         return null;
       case "break": {
-        const target = this.target(stmt.label, false);
-        target?.breaks.push(s);
+        this.target(stmt.label, false)?.breaks.push(s);
         return null;
       }
       case "continue": {
-        const target = this.target(stmt.label, true);
-        target?.continues.push(s);
+        this.target(stmt.label, true)?.continues.push(s);
         return null;
       }
-      case "tryCatch": {
-        const before = new Map(s);
-        const tried = this.runList(stmt.tryBody, s);
-        // A throw can leave the body anywhere: the handler starts from what
-        // held before it or at its end.
-        const thrown = join(before, tried === null ? null : new Map(tried));
-        const caught =
-          stmt.catchBody === null
-            ? null
-            : this.runList(stmt.catchBody, thrown === null ? null : new Map(thrown));
-        const after = stmt.catchBody === null ? tried : join(tried, caught);
-        if (stmt.finallyBody === null) return after;
-        const finished = this.runList(
-          stmt.finallyBody,
-          join(after === null ? null : new Map(after), thrown),
-        );
-        return after === null ? null : finished;
-      }
+      case "tryCatch":
+        return this.runTry(stmt, s);
       case "genBindBarrier":
         return this.event(
           s,
@@ -901,6 +942,74 @@ class FunctionCheck {
         );
         return s;
     }
+  }
+
+  /** A throw may leave the current state to every enclosing handler. */
+  private raise(state: State): void {
+    if (state === null) return;
+    for (const handler of this.handlers) handler.push(new Map(state));
+  }
+
+  /** `try`/`catch`/`finally` with its exceptional and abrupt edges: the
+   * handler starts from every state a throw can leave the body with, and a
+   * `break`, `continue` or `return` that leaves through `finally` runs it
+   * before it reaches its target. */
+  private runTry(stmt: IrStmt & { kind: "tryCatch" }, state: Map<string, Dead>): State {
+    const finallyBody = stmt.finallyBody;
+    const frame: FinallyFrame = { returns: [] };
+    if (finallyBody !== null) this.finallies.push(frame);
+    const marks = this.targets.map((target): [number, number] => [
+      target.breaks.length,
+      target.continues.length,
+    ]);
+    const thrownStates: State[] = [];
+    this.handlers.push(thrownStates);
+    const tried = this.runList(stmt.tryBody, new Map(state));
+    this.handlers.pop();
+    // The body can throw from its entry or after any event in it.
+    const thrown = joinAll(new Map(state), [...thrownStates, tried]);
+    const caught =
+      stmt.catchBody === null || thrown === null
+        ? null
+        : this.runList(stmt.catchBody, new Map(thrown));
+    const after = stmt.catchBody === null ? tried : join(tried, caught);
+    if (finallyBody === null) return after;
+    this.finallies.pop();
+    // Abrupt exits taken inside run the finally on their way out.
+    this.targets.forEach((target, i) => {
+      const [breaks, continues] = marks[i]!;
+      for (let k = breaks; k < target.breaks.length; k++) {
+        const exit = target.breaks[k];
+        target.breaks[k] = exit === null ? null : this.runList(finallyBody, new Map(exit));
+      }
+      for (let k = continues; k < target.continues.length; k++) {
+        const exit = target.continues[k];
+        target.continues[k] = exit === null ? null : this.runList(finallyBody, new Map(exit));
+      }
+    });
+    // The finally runs on the normal exit and on every exceptional one; a
+    // `return` inside hands its value back only once the finally ran.
+    const mark = this.events.length;
+    const finished = this.runList(
+      finallyBody,
+      join(after === null ? null : new Map(after), thrown),
+    );
+    for (let i = mark; i < this.events.length; i++) {
+      const event = this.events[i]!;
+      for (const returned of frame.returns) {
+        const ended = endedBy(returned.sources, event.release);
+        if (ended.length > 0)
+          this.apply(
+            {
+              escape: event.finding.escape,
+              what: `returned before a finally in which it is ${event.finding.what}`,
+            },
+            ended,
+            returned.loc,
+          );
+      }
+    }
+    return after === null ? null : finished;
   }
 
   /** A break's target: the labeled statement, or the innermost loop or
@@ -991,60 +1100,63 @@ class FunctionCheck {
           { escape: "yield", what: `live across the yield at ${this.position(e.loc)}` },
           null,
         );
-      case "ffiCall": {
-        for (const arg of e.args) s = this.evalExpr(arg, s);
+      case "ffiCall":
+        s = this.evalOperands(e, s);
         if (!this.context.releases.has(e.import)) return s;
-        this.context.releaseCalled = true;
-        const owner = e.args[0];
         return this.event(
           s,
           {
             escape: "released",
-            what: `used after '${e.import}(…)' at ${this.position(e.loc)} released its owner`,
+            what: `used after '${e.import}(…)' at ${this.position(e.loc)}, which may release its owner`,
           },
-          { release: e.import, owner: owner === undefined ? null : this.ownerKey(owner) },
+          e.import,
         );
-      }
       default:
-        everyExprChild(
-          e,
-          (child) => {
-            s = this.evalExpr(child, s);
-            return true;
-          },
-          (child) => {
-            s = this.runStmt(child, s);
-            return true;
-          },
-        );
-        return s;
+        return this.evalOperands(e, s);
     }
   }
 
-  /** Marks dead every local holding a view the event ends: all of them at
-   * an await or a yield; at a release, the borrows of that release whose
-   * owner it cannot tell apart from the released one. */
-  private event(
-    state: State,
-    finding: Finding,
-    release: { release: string; owner: string | null } | null,
-  ): State {
+  /** The operands of `e`, in order. An operand's value waits for the later
+   * operands before `e` consumes it, so an event a later operand runs ends
+   * the views it holds. */
+  private evalOperands(e: IrExpr, state: State): State {
+    let s = state;
+    const inFlight: (readonly Source[])[] = [];
+    everyExprChild(
+      e,
+      (child) => {
+        const mark = this.events.length;
+        s = this.evalExpr(child, s);
+        for (let i = mark; i < this.events.length; i++) {
+          const event = this.events[i]!;
+          for (const sources of inFlight) {
+            const ended = endedBy(sources, event.release);
+            if (ended.length > 0) this.apply(event.finding, ended, child.loc);
+          }
+        }
+        const sources = this.sourcesOf(child);
+        if (sources.length > 0) inFlight.push(sources);
+        return true;
+      },
+      (child) => {
+        s = this.runStmt(child, s);
+        return true;
+      },
+    );
+    return s;
+  }
+
+  /** Marks dead every local holding a view the event ends, and lets an
+   * enclosing handler start from the state after it. */
+  private event(state: State, finding: Finding, release: string | null): State {
     if (state === null) return null;
+    this.events.push({ finding, release });
     for (const [id, sources] of this.localSources) {
       if (state.has(id)) continue;
-      const ended =
-        release === null
-          ? sources
-          : sources.filter(
-              (source) =>
-                source.kind === "borrow" &&
-                source.borrow.releasedBy === release.release &&
-                (source.borrow.owner === null ||
-                  release.owner === null ||
-                  source.borrow.owner === release.owner),
-            );
+      const ended = endedBy(sources, release);
       if (ended.length > 0) state.set(id, { finding, sources: ended });
     }
+    this.raise(state);
     return state;
   }
 
@@ -1052,14 +1164,6 @@ class FunctionCheck {
     const dead = state.get(id);
     if (dead !== undefined) this.apply(dead.finding, dead.sources, loc);
   }
-}
-
-/** The source index of manifest parameter `abiIndex`: context entries take
- * no argument. */
-function sourceIndex(entry: IrFfiImport, abiIndex: number): number {
-  let index = 0;
-  for (let i = 0; i < abiIndex; i++) if (!isFfiContextParam(entry.params[i]!)) index++;
-  return index;
 }
 
 function join(a: State, b: State): State {
