@@ -517,7 +517,13 @@ function quietElement(type: IrType): boolean {
  *   reference is the local, and the local is only a receiver of `push`
  *   (typed elements), `length` and `join`. A `string[]` that came from
  *   anywhere else may hold a foreign element, so `join` on it stays
- *   unlisted. */
+ *   unlisted.
+ * - `bytesNew` of a length (an f64 source, `new Int32Array(n)`) lowers to
+ *   `scr_bytes_new` (scr_bytes.c): ToIndex on the double, then zero-filled
+ *   storage, or Node's RangeError for a bad length. It converts no object
+ *   and calls nothing. A dynamic source converts its value, which can run
+ *   a `valueOf` or an iterator, so it stays unlisted; may-throw.ts lists
+ *   the other forms already. */
 function quietOperation(
   node: Node,
   fn: IrFunction | null,
@@ -525,6 +531,7 @@ function quietOperation(
 ): boolean {
   if (node.kind === "recordOvfKeys") return true;
   if (node.kind === "recordKeyGet") return node.overflowOnly === true && node.type.kind !== "dyn";
+  if (node.kind === "bytesNew") return node.source?.type.kind === "f64";
   if (node.kind === "arrIntrinsic" && node.method === "join") {
     const receiver = node.receiver;
     return (

@@ -669,6 +669,53 @@ console.log(total, saved.length);
   for (const fn of entries) expect(groups.leakFree.has(fn.name)).toBe(true);
 });
 
+test("a typed array made by size runs no program code, so its constructor stays leak-free", async () => {
+  const mod = await moduleFor(`
+class Sized {
+  readonly words = new Int32Array(8);
+  readonly block = new Uint8Array(64);
+  constructor() {
+    this.reset();
+  }
+  reset(): void {
+    this.words.fill(0);
+  }
+  sum(): number {
+    return this.words[0]! + this.block[0]!;
+  }
+}
+class Iterated {
+  readonly block: Uint8Array;
+  constructor(src: any) {
+    this.block = new Uint8Array(src);
+  }
+  sum(): number {
+    return this.block[0]!;
+  }
+}
+function sized(): Sized {
+  return new Sized();
+}
+function iterated(src: any): Iterated {
+  return new Iterated(src);
+}
+let total = 0;
+for (let r = 0; r < 3; r++) total += sized().sum() + iterated(JSON.parse("[1, 2]")).sum();
+console.log(total);
+`);
+  const groups = analyzeRegionGroups(mod);
+  // \`new Int32Array(8)\` zero-fills storage or throws a RangeError: it calls
+  // nothing the program wrote, so the object its constructor fills is a
+  // group member and the builder's result a root.
+  expect(groups.leakFree.has("%Sized.constructor")).toBe(true);
+  expect(groups.fresh.has("sized")).toBe(true);
+  expect(callsOf(mod, "sized").some((c) => groups.roots.has(c))).toBe(true);
+  // A typed array built from a dynamic value converts it, which can run a
+  // \`valueOf\` or an iterator the program wrote.
+  expect(groups.leakFree.has("%Iterated.constructor")).toBe(false);
+  expect(callsOf(mod, "iterated").some((c) => groups.roots.has(c))).toBe(false);
+});
+
 test("the source table names the allocation kinds", () => {
   const allocations = Object.entries(SOURCE_KINDS)
     .filter(([, how]) => how === "allocation")
