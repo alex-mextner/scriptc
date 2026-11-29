@@ -69,6 +69,7 @@ export interface ElementContractHost {
   bindingsOf(key: string): { fn: IrFunction | null; id: string }[];
   functionsAt(key: string): readonly IrFunction[];
   classesAt(key: string): readonly IrClassDef[];
+  dispatchTargets(className: string, method: string): readonly string[];
 }
 
 /** An element store into a number array, checked once ranges are known. */
@@ -200,7 +201,6 @@ export class Int32ElementContracts {
   private readonly containedMemo = new Map<string, string[]>();
   private readonly unions: ReadonlyMap<string, IrType[]>;
   private readonly records: ReadonlyMap<string, IrRecordShape>;
-  private readonly methodImpls = new Map<string, string[]>();
   private readonly subclasses = new Map<string, string[]>();
   /** Functions whose callers are not all visible. */
   private valueEscaped: ReadonlySet<string> = new Set();
@@ -210,10 +210,7 @@ export class Int32ElementContracts {
     this.slots = new Int32Slots(c.classes);
     this.unions = new Map((c.mod.unions ?? []).map((u) => [u.id, u.arms]));
     this.records = new Map((c.mod.records ?? []).map((r) => [r.id, r]));
-    for (const cls of c.classes.values()) {
-      for (const m of cls.methods ?? []) push(this.methodImpls, m, `%${cls.name}.${m}`);
-      if (cls.base) push(this.subclasses, cls.base, cls.name);
-    }
+    for (const cls of c.classes.values()) if (cls.base) push(this.subclasses, cls.base, cls.name);
   }
 
   /** Whether any Int32[] annotation exists. */
@@ -780,7 +777,7 @@ export class Int32ElementContracts {
             ? [`r:${e.callee}`]
             : this.opaqueValue(e.type, e.loc, `a call to '${e.callee}'`);
         case "virtualCall": {
-          const impls = this.methodImpls.get(e.method) ?? [];
+          const impls = this.c.dispatchTargets(e.className, e.method);
           return impls.length > 0 ? impls.map((impl) => `r:${impl}`) : unknown(e);
         }
         case "arrayLit":
@@ -889,11 +886,13 @@ export class Int32ElementContracts {
         case "new":
           args(`%${e.className}.constructor`, e.args, 1, e.loc);
           break;
-        case "virtualCall":
-          for (const impl of this.methodImpls.get(e.method) ?? []) args(impl, e.args, 0, e.loc);
-          if (!this.methodImpls.has(e.method))
+        case "virtualCall": {
+          const impls = this.c.dispatchTargets(e.className, e.method);
+          for (const impl of impls) args(impl, e.args, 0, e.loc);
+          if (impls.length === 0)
             for (const a of e.args) escape(a, e.loc, `the method '${e.method}'`);
           break;
+        }
         case "arrayLit": {
           const node = sources(e)[0];
           const spreads = new Set(e.spreads ?? []);

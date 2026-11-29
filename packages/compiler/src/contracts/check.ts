@@ -56,6 +56,7 @@ import { unshareNodes } from "../ir/unshare.js";
 import { dynamicallyStoredFamilies, functionCallFacts, Int32Slots } from "../ir/int32-slots.js";
 import { provenCharCodeReads } from "../ir/string-index-bounds.js";
 import { computeMayThrow, type MayThrowReason } from "../backend/may-throw.js";
+import { VirtualTargets } from "../backend/llvm/reference-effects.js";
 import {
   computeTraced,
   explainCycle,
@@ -231,6 +232,9 @@ class ContractChecker {
   private readonly localsByLoc = new Map<string, { fn: IrFunction; localId: string }[]>();
   private readonly globalsByLoc = new Map<string, string[]>();
   private readonly classesByLoc = new Map<string, IrClassDef[]>();
+  /** Every class's implementation of each method name. */
+  private readonly methodImpls = new Map<string, string[]>();
+  private readonly virtualTargets: VirtualTargets;
   private readonly contracts: IrContracts = {};
   /** Whether any verified fact was recorded. */
   private recorded = false;
@@ -262,7 +266,9 @@ class ContractChecker {
     for (const cls of mod.classes ?? []) {
       this.classes.set(cls.name, cls);
       push(this.classesByLoc, contractLocKey(cls.loc), cls);
+      for (const m of cls.methods ?? []) push(this.methodImpls, m, `%${cls.name}.${m}`);
     }
+    this.virtualTargets = new VirtualTargets(mod.classes ?? []);
   }
 
   /* ── reporting ── */
@@ -285,6 +291,14 @@ class ContractChecker {
     if (this.reported.has(key)) return;
     this.reported.add(key);
     this.diagnostics.push({ code, loc, message, hint });
+  }
+
+  /** The module functions a virtual call can run: the implementations its
+   * receiver's class admits, as lowering dispatches them (VirtualTargets),
+   * or every implementation of the method name when a runtime-provided or
+   * unknown class keeps the dispatch out of view. */
+  dispatchTargets(className: string, method: string): readonly string[] {
+    return this.virtualTargets.targets(className, method) ?? this.methodImpls.get(method) ?? [];
   }
 
   displayName(fnName: string): string {
@@ -1176,9 +1190,6 @@ class Int32Contracts {
 
   private writes(): void {
     const c = this.c;
-    const methodImpls = new Map<string, string[]>();
-    for (const cls of c.classes.values())
-      for (const m of cls.methods ?? []) push(methodImpls, m, `%${cls.name}.${m}`);
     const bindings = findInitializerBindings(c.mod);
     const fail = (note: ContractNote, value: IrExpr | null, at: SrcLoc, what: string): void => {
       const shown = value ? c.text(value.loc) : "";
@@ -1309,7 +1320,8 @@ class Int32Contracts {
           } else if (e.kind === "call") checkArgs(e.callee, e.args, 0, e.loc);
           else if (e.kind === "new") checkArgs(`%${e.className}.constructor`, e.args, 1, e.loc);
           else if (e.kind === "virtualCall")
-            for (const impl of methodImpls.get(e.method) ?? []) checkArgs(impl, e.args, 0, e.loc);
+            for (const impl of c.dispatchTargets(e.className, e.method))
+              checkArgs(impl, e.args, 0, e.loc);
         },
       });
     }
@@ -1598,7 +1610,6 @@ class ImmutableContracts {
   private readonly via = new Map<string, string>();
   /** Functions whose results are fresh (factory functions). */
   private readonly freshFns = new Set<string>();
-  private readonly methodImpls = new Map<string, string[]>();
   private readonly slots: Int32Slots;
   /** freshLocalsOf results, valid once the factory set is final. */
   private readonly freshLocalsCache = new Map<string, Set<string>>();
@@ -1606,8 +1617,6 @@ class ImmutableContracts {
 
   constructor(private readonly c: ContractChecker) {
     this.slots = new Int32Slots(c.classes);
-    for (const cls of c.classes.values())
-      for (const m of cls.methods ?? []) push(this.methodImpls, m, `%${cls.name}.${m}`);
   }
 
   private refuse(note: ContractNote, why: string, hint: string): void {
@@ -2204,7 +2213,8 @@ class ImmutableContracts {
             case "new":
               return args(`%${e.className}.constructor`, e.args, 1, e.loc);
             case "virtualCall":
-              for (const impl of this.methodImpls.get(e.method) ?? []) args(impl, e.args, 0, e.loc);
+              for (const impl of c.dispatchTargets(e.className, e.method))
+                args(impl, e.args, 0, e.loc);
               return;
             case "fieldIncDec":
               return mutate(e.obj, e.loc, `'${c.text(e.loc)}'`);
@@ -2403,7 +2413,9 @@ class ImmutableContracts {
         return this.mayHold.has(`r:${e.callee}`);
       }
       case "virtualCall":
-        return (this.methodImpls.get(e.method) ?? []).some((impl) => this.mayHold.has(`r:${impl}`));
+        return this.c
+          .dispatchTargets(e.className, e.method)
+          .some((impl) => this.mayHold.has(`r:${impl}`));
       case "ternary":
         return derived(e.then) || derived(e.else_);
       case "logical":
