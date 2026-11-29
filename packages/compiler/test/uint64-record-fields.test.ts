@@ -328,3 +328,37 @@ console.log(hit.found ? hit.value.toString() : "miss");
   );
   await build(pick("BigInt.asUintN(64, row.value)"), false);
 });
+
+test.skipIf(process.platform === "win32")(
+  "a left shift by a count proven below 64 stays in 64 bits; an unbounded count stays a BigInt",
+  async () => {
+    const source = `
+import type { UInt64 } from "@scriptc/types";
+
+// A mask of the bits from \`start\` up: the count is a number masked to six bits.
+function above(start: number): UInt64 {
+  return (0xffffffffffffffffn << BigInt((start & 63) >>> 0)) & 0xffffffffffffffffn;
+}
+// The count is any uint32: 2n ** 70n is no UInt64 until it is narrowed.
+function wide(count: number): UInt64 {
+  return BigInt.asUintN(64, 1n << BigInt(count >>> 0));
+}
+
+console.log(above(0).toString(16), above(3).toString(16), above(63).toString(16), above(64).toString(16));
+console.log(wide(3).toString(), wide(63).toString(), wide(64).toString(), wide(70).toString());
+`;
+    const { ll, stdout } = await build(source, true);
+    const bounded = fnBody(ll, "above");
+    expect(bounded).toMatch(/= shl i64 /);
+    expect(bounded).not.toContain("@scr_bigint_shl");
+    expect(bounded).not.toContain("@scr_bigint_from_f64");
+    expect(fnBody(ll, "wide")).toContain("@scr_bigint_shl");
+    expect(stdout).toBe(
+      [
+        "ffffffffffffffff fffffffffffffff8 8000000000000000 ffffffffffffffff",
+        "8 9223372036854775808 0 0",
+        "",
+      ].join("\n"),
+    );
+  },
+);

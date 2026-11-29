@@ -19,9 +19,10 @@
  *   UInt64 is wanted.
  *
  * A right shift only loses bits, so it is exact by any constant and by a
- * UInt64 count. A left shift has a mode only by a constant of fewer than
- * 64 bits: a wider one is a RangeError once the result passes the size a
- * BigInt can have, and a count that is a value is not known to be smaller.
+ * UInt64 count. A left shift has a mode only by fewer than 64 bits: a
+ * constant count, or a count its caller proves in [0, 63] (a number masked
+ * to six bits). A wider one is a RangeError once the result passes the size
+ * a BigInt can have, and any other count is not known to be smaller.
  * A conversion `BigInt(number)` has one only where its caller proves the
  * number a non-negative integer: a fraction throws, and a negative or a
  * wide number is no UInt64.
@@ -37,6 +38,9 @@ export type UInt64Mode = "exact" | "wrap";
  * conversion `BigInt(number)`. A conversion of a proven integer that may be
  * negative is a wrap leaf. */
 export type UInt64Leaf = (e: IrExpr) => UInt64Mode | null;
+
+/** Whether a shift count that is a value is proven an integer in [0, 63]. */
+export type UInt64ShiftCount = (count: IrExpr) => boolean;
 
 const U64_MAX = (1n << 64n) - 1n;
 
@@ -71,8 +75,18 @@ export function isUInt64Value(e: IrExpr, leaf: UInt64Leaf): boolean {
   return narrowedBits(e) !== null || uint64Mode(e, leaf) === "exact";
 }
 
-/** How `e` evaluates in 64 bits (see the head of this file), or null. */
-export function uint64Mode(e: IrExpr, leaf: UInt64Leaf): UInt64Mode | null {
+/** How `e` evaluates in 64 bits (see the head of this file), or null.
+ * Without `below64`, no count that is a value is proven. */
+export function uint64Mode(
+  e: IrExpr,
+  leaf: UInt64Leaf,
+  below64: UInt64ShiftCount = () => false,
+): UInt64Mode | null {
+  return modeOf(e, leaf, below64);
+}
+
+function modeOf(e: IrExpr, leaf: UInt64Leaf, below64: UInt64ShiftCount): UInt64Mode | null {
+  const uint64Mode = (operand: IrExpr): UInt64Mode | null => modeOf(operand, leaf, below64);
   const literal = bigintLiteralValue(e);
   if (literal !== null) return literal >= 0n && literal <= U64_MAX ? "exact" : null;
   switch (e.kind) {
@@ -83,7 +97,7 @@ export function uint64Mode(e: IrExpr, leaf: UInt64Leaf): UInt64Mode | null {
       return leaf(e);
     case "ternary": {
       if (e.type.kind !== "bigint") return null;
-      return both(uint64Mode(e.then, leaf), uint64Mode(e.else_, leaf), true);
+      return both(uint64Mode(e.then), uint64Mode(e.else_), true);
     }
     case "libCall":
       break;
@@ -101,46 +115,48 @@ export function uint64Mode(e: IrExpr, leaf: UInt64Leaf): UInt64Mode | null {
     case "bigint.fromF64":
       return leaf(e);
     case "bigint.asUintN":
-      return narrowedBits(e) !== null && uint64Mode(second!, leaf) !== null ? "exact" : null;
+      return narrowedBits(e) !== null && uint64Mode(second!) !== null ? "exact" : null;
     case "bigint.add":
     case "bigint.sub":
     case "bigint.mul":
       if (e.args.length !== 2) return null;
-      return both(uint64Mode(first!, leaf), uint64Mode(second!, leaf), false);
+      return both(uint64Mode(first!), uint64Mode(second!), false);
     case "bigint.or":
     case "bigint.xor":
       if (e.args.length !== 2) return null;
-      return both(uint64Mode(first!, leaf), uint64Mode(second!, leaf), true);
+      return both(uint64Mode(first!), uint64Mode(second!), true);
     case "bigint.and": {
       if (e.args.length !== 2) return null;
-      const left = uint64Mode(first!, leaf);
-      const right = uint64Mode(second!, leaf);
+      const left = uint64Mode(first!);
+      const right = uint64Mode(second!);
       if (left === null || right === null) return null;
       // The bits of a UInt64 select a UInt64 out of any integer.
       return left === "exact" || right === "exact" ? "exact" : "wrap";
     }
     case "bigint.not":
-      return e.args.length === 1 && uint64Mode(first!, leaf) !== null ? "wrap" : null;
+      return e.args.length === 1 && uint64Mode(first!) !== null ? "wrap" : null;
     case "bigint.div":
     case "bigint.mod":
       if (e.args.length !== 2) return null;
-      return uint64Mode(first!, leaf) === "exact" && uint64Mode(second!, leaf) === "exact"
+      return uint64Mode(first!) === "exact" && uint64Mode(second!) === "exact"
         ? "exact"
         : null;
     case "bigint.shl":
     case "bigint.shr": {
       if (e.args.length !== 2) return null;
-      const value = uint64Mode(first!, leaf);
+      const value = uint64Mode(first!);
       if (value === null) return null;
       // A negative constant shifts the other way.
       const count = bigintLiteralValue(second!);
       const right =
         count === null ? e.fn === "bigint.shr" : (e.fn === "bigint.shr") === count >= 0n;
       if (right) {
-        if (count === null && uint64Mode(second!, leaf) !== "exact") return null;
+        if (count === null && uint64Mode(second!) !== "exact") return null;
         return value === "exact" ? "exact" : null;
       }
-      return count !== null && count > -64n && count < 64n ? "wrap" : null;
+      if (count !== null) return count > -64n && count < 64n ? "wrap" : null;
+      // The count is evaluated in 64 bits too, so it must be exact.
+      return uint64Mode(second!) === "exact" && below64(second!) ? "wrap" : null;
     }
     default:
       return null;

@@ -240,6 +240,24 @@ function conversionMode(host: LlvmEmitterContext, number: IrExpr): UInt64Mode | 
   return range.min >= 0 ? "exact" : "wrap";
 }
 
+/** Whether a shift count `BigInt(number)` is proven an integer in [0, 63]:
+ * a left shift by it stays in 64 bits. */
+function shiftCountBelow64(host: LlvmEmitterContext, count: IrExpr): boolean {
+  const number =
+    count.kind === "libCall" && count.fn === "bigint.fromF64" && count.args.length === 1
+      ? count.args[0]!
+      : count.kind === "call" &&
+          count.callee.startsWith("%bigint.scalar.") &&
+          count.args.length === 1
+        ? matchNanCodedNumberArg(count.args[0]!)
+        : null;
+  if (number === null) return false;
+  if (number.kind === "numLit")
+    return Number.isInteger(number.value) && number.value >= 0 && number.value <= 63;
+  const range = host.integerRanges.get(number);
+  return range != null && range.min >= 0 && range.max <= 63;
+}
+
 /** The mode of a leaf of the trees ir/uint64-trees.ts classifies: a
  * variable read, a member read, a call, or a conversion `BigInt(number)`. */
 function uint64Leaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | null {
@@ -285,7 +303,13 @@ function uint64Leaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | null {
  * may wrap (`u + 1n`) is not one: it is evaluated in 64 bits only where
  * emitUInt64 stores it into a declared UInt64 or narrows it. */
 export function isUInt64Expr(host: LlvmEmitterContext, e: IrExpr): boolean {
-  return uint64Mode(e, (leaf) => uint64Leaf(host, leaf)) === "exact";
+  return (
+    uint64Mode(
+      e,
+      (leaf) => uint64Leaf(host, leaf),
+      (count) => shiftCountBelow64(host, count),
+    ) === "exact"
+  );
 }
 
 /** Box an unboxed unsigned `i64` into a frame-owned `%ScrBigInt*`. */
@@ -594,7 +618,8 @@ export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
     node.kind === "varRef" && host.uint64Globals.has(node.localId)
       ? "exact"
       : uint64Leaf(host, node);
-  if (uint64Mode(e, leaf) === null) return unboxUInt64(host, host.emitExpr(e).name);
+  if (uint64Mode(e, leaf, (count) => shiftCountBelow64(host, count)) === null)
+    return unboxUInt64(host, host.emitExpr(e).name);
   switch (e.kind) {
     case "recordGet": {
       if (isUnboxedUInt64Get(host, e)) return emitUnboxedUInt64Get(host, e);
@@ -708,9 +733,16 @@ export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
           B.line(`${res} = ${left ? "shl" : "lshr"} i64 ${l}, ${bits}`);
           return res;
         }
+        const r = emitUInt64(host, e.args[1]!);
+        if (e.fn === "bigint.shl") {
+          // The classifier admits a left shift by a value only when the
+          // count is proven below 64, so `shl` is defined.
+          const res = B.tmp();
+          B.line(`${res} = shl i64 ${l}, ${r}`);
+          return res;
+        }
         // A right shift by a UInt64 count: `lshr` by 64 or more is poison,
         // and the value is zero.
-        const r = emitUInt64(host, e.args[1]!);
         const masked = B.tmp();
         const shifted = B.tmp();
         const inRange = B.tmp();
