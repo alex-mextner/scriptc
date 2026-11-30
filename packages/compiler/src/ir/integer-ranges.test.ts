@@ -1161,6 +1161,30 @@ test("whole-program slot facts seed parameters, field reads and call results", (
   expect([seeded.get(field), seeded.get(result), seeded.get(param)]).toEqual([INT32, INT32, INT32]);
 });
 
+test("a virtual call's result is the hull of its dispatch targets, and unknown when the dispatch is", () => {
+  const call = (): IrExpr => ({
+    loc,
+    kind: "virtualCall",
+    className: "%A",
+    method: "m",
+    args: [],
+    type: F64,
+  });
+  const every = call();
+  const one = call();
+  const unseen = call();
+  const facts = (targets: readonly string[] | null) => ({
+    call: (callee: string) => (callee === "%A.m" || callee === "%B.m" ? INT32 : null),
+    dispatchTargets: () => targets,
+  });
+  const ret = (value: IrExpr): IrFunction => fn([{ loc, kind: "return", value }]);
+  expect(analyzeIntegerRanges(ret(every), facts(["%A.m", "%B.m"])).get(every)).toEqual(INT32);
+  // One target without a proven result leaves the call unknown.
+  expect(analyzeIntegerRanges(ret(one), facts(["%A.m", "%C.m"])).get(one)).toBe(null);
+  // An unknown dispatch proves nothing, though every same-named function is proven.
+  expect(analyzeIntegerRanges(ret(unseen), facts(null)).get(unseen)).toBe(null);
+});
+
 test("string lengths and found indices are int32, other string reads stay unknown", () => {
   const text: IrExpr = { loc, kind: "strLit", value: "abc", type: STRING };
   const read = (method: "length" | "indexOf" | "charCodeAt", args: IrExpr[] = []): IrExpr => ({

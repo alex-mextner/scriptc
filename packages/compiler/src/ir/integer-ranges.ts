@@ -222,6 +222,10 @@ export interface IntegerSlotFacts {
   params?: ReadonlyMap<string, IntegerRange>;
   field?: (className: string, field: string) => IntegerRange | null;
   call?: (callee: string) => IntegerRange | null;
+  /** The module functions a virtual call can run (ir/virtual-targets.ts),
+   * or null when the receiver's class keeps its dispatch out of view: a
+   * virtual call's result is the hull of what each of them returns. */
+  dispatchTargets?: (className: string, method: string) => readonly string[] | null;
   boxed?: (localId: string) => IntegerRange | null;
   /** Locals and globals an Int32 contract covers (ir/contract-check.ts):
    * every write anywhere is proven int32, so every read is one. */
@@ -396,6 +400,19 @@ export function analyzeIntegerRangeFacts(
     const boxed = eligible.has(localId) ? null : (slots.boxed?.(localId) ?? null);
     return boxed ?? slots.locals?.(localId) ?? null;
   };
+  // A virtual call's result: the hull of every dispatch target's result, or
+  // null when a target has no proven range or the dispatch is out of view.
+  const dispatchedRange = (className: string, method: string): IntegerRange | null => {
+    const targets = slots.dispatchTargets?.(className, method);
+    if (!targets || targets.length === 0 || !slots.call) return null;
+    let hull: IntegerRange | null = null;
+    for (const target of targets) {
+      const range = slots.call(target);
+      if (range === null) return null;
+      hull = hull === null ? range : union(hull, range);
+    }
+    return hull;
+  };
   const slotRange = (e: IrExpr): IntegerRange | null =>
     e.type.kind !== "f64"
       ? null
@@ -403,9 +420,11 @@ export function analyzeIntegerRangeFacts(
         ? (slots.field?.(e.className, e.field) ?? null)
         : e.kind === "call"
           ? (slots.call?.(e.callee) ?? null)
-          : e.kind === "arrayGet" && slots.elements?.(e.arr) === true
-            ? INT32_RANGE
-            : null;
+          : e.kind === "virtualCall"
+            ? dispatchedRange(e.className, e.method)
+            : e.kind === "arrayGet" && slots.elements?.(e.arr) === true
+              ? INT32_RANGE
+              : null;
 
   /** Every write of a local in the given nodes: the written value, or null
    * for writes whose value is not an ordinary expression (++/--, for-of
@@ -556,6 +575,7 @@ export function analyzeIntegerRangeFacts(
           case "fieldGet":
           case "arrayGet":
           case "call":
+          case "virtualCall":
             return slotRange(e);
           default:
             return null;

@@ -294,6 +294,13 @@ class ContractChecker {
     this.diagnostics.push({ code, loc, message, hint });
   }
 
+  /** The implementations a virtual call can run, or null when a
+   * runtime-provided or unknown class keeps the dispatch out of view. A proof
+   * about the call's result rests on this answer alone. */
+  virtualTargetsOf(className: string, method: string): readonly string[] | null {
+    return this.virtualTargets.targets(className, method);
+  }
+
   /** The module functions a virtual call can run: the implementations its
    * receiver's class admits, as lowering dispatches them (VirtualTargets),
    * or every implementation of the method name when a runtime-provided or
@@ -1201,6 +1208,7 @@ class Int32Contracts {
         return family !== null && this.fields.has(family) ? INT32_RANGE : null;
       },
       call: (callee) => (this.returns.has(callee) ? INT32_RANGE : null),
+      dispatchTargets: (className, method) => this.c.virtualTargetsOf(className, method),
       boxed: (localId) => (this.locals.has(`${fnName}\0${localId}`) ? INT32_RANGE : null),
       locals: (localId) =>
         this.locals.has(`${fnName}\0${localId}`) || this.locals.has(`\0${localId}`)

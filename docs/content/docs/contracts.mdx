@@ -183,7 +183,7 @@ Each value stored into an `Int32` slot (initializers, assignments, compound assi
 
 - an integer literal in range;
 - the result of `|`, `&`, `^`, `~`, `<<`, `>>` or `Math.imul`;
-- another `Int32` value;
+- another `Int32` value, including a method call whose every implementation the receiver's class can dispatch to returns `Int32` (a call whose implementations scriptc cannot all see is not one);
 - arithmetic whose range scriptc can bound, such as `i + 1` under a loop condition `i < text.length`.
 
 `x >>> 0` is a uint32 and is not accepted. Anything else needs an explicit `| 0`, which makes Node.js compute the same 32-bit value. Reads keep JavaScript semantics: `a + b` of two `Int32` values is an ordinary number that may exceed the int32 range.

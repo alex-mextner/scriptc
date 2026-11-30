@@ -29,6 +29,7 @@ import {
   int32ArrayStores,
 } from "./int32-arrays.js";
 import { everyExprChild, everyStmtChild, everyStmtList, everyTypeChild } from "./traverse.js";
+import { VirtualTargets } from "./virtual-targets.js";
 
 /** The storage slot an array-valued expression reads, as an
  * IrContracts.int32Elements key: a local or parameter
@@ -135,7 +136,12 @@ export class Int32Slots {
    * a result when x and n are known not to be negative. */
   private readonly nonNegative = new Set<string>();
 
-  constructor(private readonly classes: ReadonlyMap<string, IrClassDef> = new Map()) {}
+  /** The module functions each virtual call can run. */
+  private readonly dispatch: VirtualTargets;
+
+  constructor(private readonly classes: ReadonlyMap<string, IrClassDef> = new Map()) {
+    this.dispatch = new VirtualTargets([...classes.values()]);
+  }
 
   /** The family key of a class field: the topmost class in the base chain
    * that declares a field of that name (all subclasses share its slot). */
@@ -181,6 +187,7 @@ export class Int32Slots {
       field: (className, field) => (this.isField(className, field) ? INT32_RANGE : null),
       call: (callee) =>
         this.returns.has(callee) ? (this.returnRanges.get(callee) ?? level(`ret:${callee}`)) : null,
+      dispatchTargets: (className, method) => this.dispatch.targets(className, method),
       boxed: (localId) => {
         const group = this.boxGroup(fnName, localId);
         return group !== null && this.boxes.has(group) ? level(`box:${group}`) : null;

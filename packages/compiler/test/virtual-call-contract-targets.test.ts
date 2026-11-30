@@ -14,16 +14,24 @@ import { compile } from "../src/index.js";
 const repoRoot = join(import.meta.dirname, "../../..");
 
 /** The contract diagnostics of a program, as `CODE message` lines. */
-async function contractDiagnostics(source: string): Promise<string[]> {
+async function contractDiagnostics(
+  source: string,
+  {
+    modules = {},
+    keepExports = false,
+  }: { modules?: Record<string, string>; keepExports?: boolean } = {},
+): Promise<string[]> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-virtual-call-contracts-"));
   try {
     await symlink(join(repoRoot, "node_modules"), join(dir, "node_modules"));
     const entry = join(dir, "main.ts");
     await writeFile(entry, source);
+    for (const [name, text] of Object.entries(modules)) await writeFile(join(dir, name), text);
     const result = await compile(entry, {
       outDir: dir,
       outPath: join(dir, "main.ir.json"),
       outputKind: "ir",
+      keepExports,
     });
     return result.ok ? [] : result.diagnostics.map((d) => `${d.code} ${d.message}`);
   } finally {
@@ -216,5 +224,64 @@ console.log(grow(new Live()), grow(new Frozen()));
 `);
   expect(diagnostics).toEqual([
     "SC7004 'ys.push(3)' writes to a value that may be Immutable ('ys' may be an Immutable value stored at main.ts:11:45)",
+  ]);
+});
+
+// Kept exports keep calls through an abstract receiver virtual, so the
+// result is known only through the implementations the receiver admits.
+const ABSTRACT_BASE = `
+import type { Int32 } from "@scriptc/types";
+export abstract class Base {
+  abstract alloc(n: Int32): number;
+}
+export abstract class Mid extends Base {
+  readonly page: Int32;
+  constructor(page: Int32) { super(); this.page = page | 0; }
+}
+`;
+
+test("a virtual call returns Int32 when every implementation its receiver admits returns Int32", async () => {
+  const diagnostics = await contractDiagnostics(
+    `
+import type { Int32 } from "@scriptc/types";
+import { Mid } from "./base.ts";
+class Leaf extends Mid {
+  constructor() { super(4096); }
+  override alloc(n: Int32): Int32 { return (n * 3) | 0; }
+}
+function one(leaf: Mid, n: Int32): Int32 {
+  const h: Int32 = leaf.alloc(n);
+  return h;
+}
+export function probe(n: Int32): Int32 { return one(new Leaf(), n); }
+`,
+    { modules: { "base.ts": ABSTRACT_BASE }, keepExports: true },
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("a virtual call whose receiver admits an implementation without an Int32 result is no int32", async () => {
+  const diagnostics = await contractDiagnostics(
+    `
+import type { Int32 } from "@scriptc/types";
+import { Mid } from "./base.ts";
+class Exact extends Mid {
+  constructor() { super(4096); }
+  override alloc(n: Int32): Int32 { return (n * 3) | 0; }
+}
+class Halved extends Mid {
+  constructor() { super(4096); }
+  override alloc(n: Int32): number { return n / 2; }
+}
+function one(leaf: Mid, n: Int32): Int32 {
+  const h: Int32 = leaf.alloc(n);
+  return h;
+}
+export function probe(n: Int32): Int32 { return (one(new Exact(), n) + one(new Halved(), n)) | 0; }
+`,
+    { modules: { "base.ts": ABSTRACT_BASE }, keepExports: true },
+  );
+  expect(diagnostics).toEqual([
+    "SC7002 the value stored into 'h' (Int32) is not provably an int32: 'leaf.alloc(n)'",
   ]);
 });

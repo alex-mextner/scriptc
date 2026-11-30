@@ -8,7 +8,7 @@ import type { IrClassDef } from "./ir.js";
 export class VirtualTargets {
   private readonly classes = new Map<string, IrClassDef>();
   private readonly children = new Map<string, IrClassDef[]>();
-  private readonly cache = new Map<string, readonly string[] | null>();
+  readonly #cache = new Map<string, readonly string[] | null>();
 
   constructor(classes: readonly IrClassDef[]) {
     for (const cls of classes) this.classes.set(cls.name, cls);
@@ -22,10 +22,10 @@ export class VirtualTargets {
 
   targets(className: string, method: string): readonly string[] | null {
     const key = `${className}\0${method}`;
-    const known = this.cache.get(key);
+    const known = this.#cache.get(key);
     if (known !== undefined) return known;
     const result = this.compute(className, method);
-    this.cache.set(key, result);
+    this.#cache.set(key, result);
     return result;
   }
 
