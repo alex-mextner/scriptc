@@ -47,6 +47,7 @@ import { requestGeneralStreamSurface } from "../general-streams.js";
 import { builtRecordResultType } from "../built-record-results.js";
 import { dynamicArrayOperand } from "./array-literals.js";
 import { isOptionalReadlineCursorRead } from "../builtins/readline.js";
+import { pureArraySubinterfaceElement } from "../../type-mapper.js";
 import { literalValues } from "../../literal-values.js";
 import { literalUnionArm } from "../../union-discriminants.js";
 import { checkedArmExtraction } from "../coercions/unions.js";
@@ -194,7 +195,11 @@ export function lowerTernary(
       const t = lowerer.checker.getTypeAtLocation(argIdent);
       const constituents = t.isUnionType() ? ts.constituentTypes(t) : [];
       const nonArray = constituents.filter(
-        (a) => !lowerer.checker.isArrayType(a) && !lowerer.checker.isTupleType(a),
+        (a) =>
+          !lowerer.checker.isArrayType(a) &&
+          !lowerer.checker.isTupleType(a) &&
+          pureArraySubinterfaceElement(a, lowerer.checker, (sf) => lowerer.isStdlibFile(sf)) ===
+            null,
       );
       const mapped = lowerer.mapTypeOf(t);
       const armCount = mapped?.kind === "union" ? lowerer.arrayValueTags(mapped.unionId).length : 0;

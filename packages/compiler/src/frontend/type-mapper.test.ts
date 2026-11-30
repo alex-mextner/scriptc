@@ -1,4 +1,9 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
+import { compile } from "../index.js";
 import {
   F64,
   NULL_T,
@@ -498,5 +503,130 @@ describe("the shape journal", () => {
     // rank would keep the recorded one instead.
     expect(writing.get(id)!.declaredOrder).toEqual(["a", "b"]);
     expect(reading.get(id)!.declaredOrder).toEqual(["a", "b"]);
+  });
+});
+
+describe("pure array-extending interfaces", () => {
+  test("compiles and runs recursive, chained, and generic interfaces extending ReadonlyArray with Array.isArray narrowing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-array-subiface-"));
+    try {
+      const entry = join(dir, "main.ts");
+      const exe = join(dir, "main");
+      writeFileSync(
+        entry,
+        [
+          "class LeafBox {",
+          "  readonly weight: number;",
+          "  constructor(w: number) { this.weight = w; }",
+          "}",
+          "interface NodeList extends ReadonlyArray<NodeValue> {}",
+          "interface ChainedList extends NodeList {}",
+          "interface ReadonlyList<T> extends ReadonlyArray<T> {}",
+          "interface MutList extends Array<number> {}",
+          "type NodeValue = null | boolean | number | bigint | string | Uint8Array | LeafBox | NodeList;",
+          "function total(v: NodeValue): number {",
+          "  if (v === null) return 0;",
+          "  if (typeof v === 'number') return v;",
+          "  if (typeof v === 'boolean') return v ? 1 : 0;",
+          "  if (typeof v === 'bigint') return Number(v);",
+          "  if (typeof v === 'string') return v.length;",
+          "  if (v instanceof Uint8Array) return v.length;",
+          "  if (v instanceof LeafBox) return v.weight;",
+          "  if (Array.isArray(v)) {",
+          "    let acc = 0;",
+          "    for (let i = 0; i < v.length; i++) acc += total(v[i]!);",
+          "    return acc;",
+          "  }",
+          "  return 0;",
+          "}",
+          "function head(xs: ReadonlyList<number>): number {",
+          "  return xs.length > 0 ? xs[0]! : -1;",
+          "}",
+          "function sizeOf(xs: ChainedList): number {",
+          "  return xs.length;",
+          "}",
+          "function narrowFalse(x: MutList | number): number {",
+          "  return Array.isArray(x) ? x.length : x + 10;",
+          "}",
+          "const tree: NodeList = [1, [2, 3], new LeafBox(4), 'hi'];",
+          "const chain: ChainedList = [10, 20];",
+          "const mut: MutList = [1, 2, 3, 4];",
+          "console.log(total(tree), head([42, 7]), sizeOf(chain), narrowFalse(mut), narrowFalse(5));",
+        ].join("\n"),
+      );
+      const res = await compile(entry, { outDir: dir, outPath: exe, tier: "static-only" });
+      expect(
+        res.ok,
+        res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+      if (res.ok) {
+        const stdout = execFileSync(exe, [], { encoding: "utf8" }).trim();
+        expect(stdout).toBe("12 42 2 4 15");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses array-extending interfaces that add own members, multiple bases, or uncompilable elements", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-array-subiface-neg-"));
+    try {
+      const extraMember = join(dir, "extra.ts");
+      writeFileSync(
+        extraMember,
+        [
+          "interface TaggedList extends ReadonlyArray<number> { readonly tag: string; }",
+          "export function f(xs: TaggedList): number { return xs.length; }",
+          "console.log(f);",
+        ].join("\n"),
+      );
+      const extraRes = await compile(extraMember, {
+        outDir: dir,
+        outPath: join(dir, "extra.ll"),
+        outputKind: "llvm",
+        tier: "static-only",
+      });
+      expect(extraRes.ok).toBe(false);
+
+      const multiBase = join(dir, "multi.ts");
+      writeFileSync(
+        multiBase,
+        [
+          "interface Marker { readonly ok: boolean; }",
+          "interface MixedList extends ReadonlyArray<number>, Marker {}",
+          "export function g(xs: MixedList): number { return xs.length; }",
+          "console.log(g);",
+        ].join("\n"),
+      );
+      const multiRes = await compile(multiBase, {
+        outDir: dir,
+        outPath: join(dir, "multi.ll"),
+        outputKind: "llvm",
+        tier: "static-only",
+      });
+      expect(multiRes.ok).toBe(false);
+
+      const badElem = join(dir, "badelem.ts");
+      writeFileSync(
+        badElem,
+        [
+          "interface BadList extends ReadonlyArray<BigInt64Array> {}",
+          "export function h(xs: BadList): number { return xs.length; }",
+          "console.log(h);",
+        ].join("\n"),
+      );
+      const badElemRes = await compile(badElem, {
+        outDir: dir,
+        outPath: join(dir, "badelem.ll"),
+        outputKind: "llvm",
+        tier: "static-only",
+      });
+      expect(badElemRes.ok).toBe(false);
+      if (!badElemRes.ok) {
+        expect(badElemRes.diagnostics.some((d) => d.code === "SC2009")).toBe(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

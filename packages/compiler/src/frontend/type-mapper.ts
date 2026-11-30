@@ -3716,6 +3716,65 @@ function arrayClassBaseType(
   return isJsSourceFile(ts.getSourceFileOfNode(classDecl)) ? { kind: "array", elem: DYN } : null;
 }
 
+/** Element type of a pure user interface that extends `Array<T>` or
+ * `ReadonlyArray<T>` (directly or through a chain of empty interfaces) with
+ * zero own members or extra signatures. Structurally identical to its base
+ * array type — commonly written to give a recursive array a named interface
+ * (`interface NodeList extends ReadonlyArray<Node> {}`). Interfaces that
+ * declare any own member, signature, extra base, or come from stdlib stay
+ * excluded and return null. */
+export function pureArraySubinterfaceElement(
+  type: ts.Type,
+  checker: ts.TypeChecker,
+  isStdlibFile?: (sf: ts.SourceFile) => boolean,
+  seen?: Set<ts.Type>,
+): ts.Type | null {
+  if ((type.flags & ts.TypeFlags.Object) === 0) return null;
+  if (checker.isArrayType(type) || checker.isTupleType(type)) return null;
+  const sym = type.getSymbol();
+  if (
+    sym === undefined ||
+    (sym.flags & ts.SymbolFlags.Interface) === 0 ||
+    (sym.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.TypeLiteral)) !== 0 ||
+    sym.declarations.length === 0
+  ) {
+    return null;
+  }
+  for (const decl of sym.declarations) {
+    if (!ts.isInterfaceDeclaration(decl) || decl.members.nodes.length !== 0) return null;
+    if (isStdlibFile?.(ts.getSourceFileOfNode(decl))) return null;
+  }
+  if (
+    checker.getCallSignatures(type).length > 0 ||
+    checker.getConstructSignatures(type).length > 0
+  ) {
+    return null;
+  }
+  const indexInfos = checker.getIndexInfosOfType(type);
+  if (indexInfos.some((info) => (info.keyType.flags & ts.TypeFlags.Number) === 0)) return null;
+  const visited = seen ?? new Set<ts.Type>();
+  if (visited.has(type)) return null;
+  visited.add(type);
+  const target = type.isTypeReference() ? (type.getTarget() ?? type) : type;
+  const bases = checker.getBaseTypes(target as ts.InterfaceType);
+  if (bases.length !== 1) return null;
+  const base = bases[0]!;
+  const isGenericInstantiation =
+    type.isTypeReference() && checker.getTypeArguments(type as ts.TypeReference).length > 0;
+  if (checker.isArrayType(base)) {
+    if (!isGenericInstantiation) {
+      return checker.getTypeArguments(base as ts.TypeReference)[0] ?? null;
+    }
+    const numInfo = indexInfos.find((info) => (info.keyType.flags & ts.TypeFlags.Number) !== 0);
+    return numInfo?.type ?? null;
+  }
+  const innerElem = pureArraySubinterfaceElement(base, checker, isStdlibFile, visited);
+  if (innerElem === null) return null;
+  if (!isGenericInstantiation) return innerElem;
+  const numInfo = indexInfos.find((info) => (info.keyType.flags & ts.TypeFlags.Number) !== 0);
+  return numInfo?.type ?? null;
+}
+
 export function mapType(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   const shadow = ctx.canonShadow;
   if (shadow === undefined || mapTypeDepth !== 0) return mapTypeEntry(type, ctx);
@@ -4624,8 +4683,14 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // Date (scalar-backed but identity-bearing in JS) and the other opaque
   // handles stay unsupported as array elements; ordinary Date locals,
   // params, fixed record/tuple fields, and promise payloads are supported.
-  if (checker.isArrayType(widened)) {
-    const elemTs = checker.getTypeArguments(widened as ts.TypeReference)[0];
+  const isDirectArray = checker.isArrayType(widened);
+  const subArrayElem = isDirectArray
+    ? null
+    : pureArraySubinterfaceElement(widened, checker, ctx.isStdlibFile);
+  if (isDirectArray || subArrayElem !== null) {
+    const elemTs = isDirectArray
+      ? checker.getTypeArguments(widened as ts.TypeReference)[0]
+      : subArrayElem!;
     if (!elemTs) return null;
     let elem = mapType(elemTs, ctx);
     // `undefined[]` (sparse literals — `[,]` — and explicit annotations):
@@ -8064,7 +8129,12 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           (part.getSymbol()?.declarations.some((d) => ctx.isStdlibFile(d.getSourceFile())) ?? false)
         );
       };
-      const hasArrayPart = parts.some((part) => checker.isArrayType(part) || matchArray(part));
+      const hasArrayPart = parts.some(
+        (part) =>
+          checker.isArrayType(part) ||
+          pureArraySubinterfaceElement(part, checker, ctx.isStdlibFile) !== null ||
+          matchArray(part),
+      );
       // Subtype reduction removes every arm assignable to `{}`, so a union
       // that keeps another non-nullish arm beside an empty literal's `{}`
       // was not reduced: that `{}` arm holds only the literal's objects.
@@ -12884,14 +12954,22 @@ export function describeComponentBlocker(
 
   // Arrays: the element is the failure by construction (a mappable element
   // makes the array map).
-  if (checker.isArrayType(widened)) {
-    const elemTs = checker.getTypeArguments(widened as ts.TypeReference)[0];
-    if (elemTs === undefined) return null;
-    const elem = mapType(elemTs, ctx);
-    if (!elem) {
-      return `the array shape is supported, but its element type '${text(elemTs)}' does not compile${slotReason(elemTs, ctx, depth, seen)}`;
+  {
+    const directArray = checker.isArrayType(widened);
+    const subElem = directArray
+      ? null
+      : pureArraySubinterfaceElement(widened, checker, ctx.isStdlibFile);
+    if (directArray || subElem !== null) {
+      const elemTs = directArray
+        ? checker.getTypeArguments(widened as ts.TypeReference)[0]
+        : subElem!;
+      if (elemTs === undefined) return null;
+      const elem = mapType(elemTs, ctx);
+      if (!elem) {
+        return `the array shape is supported, but its element type '${text(elemTs)}' does not compile${slotReason(elemTs, ctx, depth, seen)}`;
+      }
+      return `the array shape is supported, but '${text(elemTs)}' elements have no array representation yet`;
     }
-    return `the array shape is supported, but '${text(elemTs)}' elements have no array representation yet`;
   }
 
   // Tuples: name the first element whose type does not map. Optional/rest
@@ -13117,6 +13195,10 @@ function innerBlockedMember(
   if (checker.isArrayType(t)) {
     const elem = checker.getTypeArguments(t as ts.TypeReference)[0];
     return elem === undefined ? here : step("[]", elem);
+  }
+  const subElem = pureArraySubinterfaceElement(t, checker, ctx.isStdlibFile);
+  if (subElem !== null) {
+    return step("[]", subElem);
   }
   const symbol = t.getSymbol();
   if (
