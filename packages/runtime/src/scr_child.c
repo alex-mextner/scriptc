@@ -4610,7 +4610,7 @@ static ScrSpawnRes *scr_spawn_sync_core(ScrStr *cmd, ScrArr *args, double timeou
       kill_now = true;
     }
     for (nfds_t i = 0; rc > 0 && !kill_now && i < n; i++) {
-      if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+      if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
       if (out_open && fds[i].fd == outfd[0]) out_open = scr_cap_read(&out, outfd[0]);
       else if (err_open && fds[i].fd == errfd[0]) err_open = scr_cap_read(&err, errfd[0]);
       if (max_buffer > 0 && (double)(out.len + err.len) > max_buffer) {
@@ -5062,7 +5062,7 @@ ScrStr *scr_exec_sync_core(ScrStr *cmd, ScrArr *args, const ScrExecOpts *o) {
     for (nfds_t i = 0; rc > 0 && !kill_now && i < n; i++) {
       if (fds[i].revents == 0) continue;
       if (out_open && fds[i].fd == outfd[0]) {
-        if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+        if (fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
           size_t before = out.len;
           out_open = scr_cap_read(&out, outfd[0]);
           if (scr_exec_capture_over(o, max_buffer, &out, before, &out_text, &err)) {
@@ -5072,7 +5072,7 @@ ScrStr *scr_exec_sync_core(ScrStr *cmd, ScrArr *args, const ScrExecOpts *o) {
           }
         }
       } else if (err_open && fds[i].fd == errfd[0]) {
-        if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+        if (fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
           size_t before = err.len;
           err_open = scr_cap_read(&err, errfd[0]);
           if (scr_exec_capture_over(o, max_buffer, &err, before, &err_text, &out)) {
@@ -5082,7 +5082,7 @@ ScrStr *scr_exec_sync_core(ScrStr *cmd, ScrArr *args, const ScrExecOpts *o) {
           }
         }
       } else if (in_open && fds[i].fd == infd[1]) {
-        if (fds[i].revents & (POLLERR | POLLHUP)) {
+        if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
           close(infd[1]);
           in_open = false; /* child closed stdin early: fine, like Node */
         } else if (fds[i].revents & POLLOUT) {
@@ -8359,11 +8359,11 @@ static ScrSpawnRes *scr_spawn_sync_core_ext(ScrStr *cmd, ScrArr *args, double ti
     for (nfds_t i = 0; rc > 0 && !kill_now && i < n; i++) {
       if (fds[i].revents == 0) continue;
       if (out_open && fds[i].fd == outfd[0]) {
-        if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) out_open = scr_cap_read(&out, outfd[0]);
+        if (fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) out_open = scr_cap_read(&out, outfd[0]);
       } else if (err_open && fds[i].fd == errfd[0]) {
-        if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) err_open = scr_cap_read(&err, errfd[0]);
+        if (fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) err_open = scr_cap_read(&err, errfd[0]);
       } else if (in_open && fds[i].fd == infd[1]) {
-        if (fds[i].revents & (POLLERR | POLLHUP)) {
+        if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
           close(infd[1]);
           in_open = false; /* the child closed stdin early: fine, like Node */
         } else if (fds[i].revents & POLLOUT) {

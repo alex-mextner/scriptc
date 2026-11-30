@@ -6,7 +6,7 @@
  * and when. Node stays the oracle: same program, same stdin script, same
  * stdout bytes and exit code. SCRIPTC_SAN=1 sanitizes the native side like
  * the corpus. */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -83,10 +83,61 @@ async function differential(fixture: string, script: StdinScript): Promise<void>
   expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
 }
 
+function runWithStdio(
+  cmd: string,
+  args: string[],
+  stdinMode: "pipe-closed" | "ignore",
+): Promise<RunResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      stdio: [stdinMode === "ignore" ? "ignore" : "pipe", "pipe", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`${cmd} timed out with stdin=${stdinMode}`));
+    }, 5000);
+    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (signal !== null) {
+        reject(new Error(`${cmd} terminated by ${signal} with stdin=${stdinMode}`));
+        return;
+      }
+      resolve({ stdout: Buffer.concat(chunks).toString("utf8"), exitCode: code ?? 0 });
+    });
+    if (stdinMode === "pipe-closed") child.stdin?.end();
+  });
+}
+
 describe("event loop: piped stdin (differential)", () => {
   // The case table lives in event-loop-cases.ts: the Linux lane runs the
   // identical fixtures with the identical stdin scripts in-container.
   test.for(eventLoopCases.map((c) => [c.title, c] as const))("%s", async ([, c]) => {
     await differential(c.fixture, c.script);
+  });
+
+  test("closed pipe stdin exits promptly without spinning", async () => {
+    const binary = await compileFixture("rl-lines.ts");
+    const [nodeRes, nativeRes] = await Promise.all([
+      runWithStdio("node", [join(fixtureDir, "rl-lines.ts")], "pipe-closed"),
+      runWithStdio(binary, [], "pipe-closed"),
+    ]);
+    expect(nativeRes.stdout).toBe(nodeRes.stdout);
+    expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+  });
+
+  test("ignored (/dev/null) stdin exits promptly without spinning", async () => {
+    const binary = await compileFixture("rl-lines.ts");
+    const [nodeRes, nativeRes] = await Promise.all([
+      runWithStdio("node", [join(fixtureDir, "rl-lines.ts")], "ignore"),
+      runWithStdio(binary, [], "ignore"),
+    ]);
+    expect(nativeRes.stdout).toBe(nodeRes.stdout);
+    expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
   });
 });

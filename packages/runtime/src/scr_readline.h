@@ -185,7 +185,8 @@ void scr_stdin_data_thunk_bytes(ScrClosure *cb, ScrBytes *chunk);
  * scr_async.c so the uncaught/unhandled reporters can note it whether or
  * not the unit is present. */
 void scr_loop_set_events(bool (*pending)(void), bool (*watching)(void),
-                          void (*dispatch)(void), int (*pollfds)(int out[2]));
+                          bool (*ready)(void), void (*dispatch)(void),
+                          int (*pollfds)(int out[2]));
 extern SCR_TL void (*scr_process_exit_hook)(double code);
 extern SCR_TL void (*scr_stdin_destroy_hook)(void);
 void scr_exit_code_note(int code);

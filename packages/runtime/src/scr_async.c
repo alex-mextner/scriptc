@@ -5841,13 +5841,16 @@ void scr_queue_microtask_dyn_als(const ScrDyn *cb) {
 
 static SCR_TL bool (*scr_events_pending_fn)(void) = NULL;  /* keeps the loop alive */
 static SCR_TL bool (*scr_events_watching_fn)(void) = NULL; /* wants the poll sleep */
+static SCR_TL bool (*scr_events_ready_fn)(void) = NULL;    /* userspace work due next turn */
 static SCR_TL void (*scr_events_dispatch_fn)(void) = NULL; /* fire due listeners */
 static SCR_TL int (*scr_events_pollfds_fn)(int out[2]) = NULL;
 
 void scr_loop_set_events(bool (*pending)(void), bool (*watching)(void),
-                          void (*dispatch)(void), int (*pollfds)(int out[2])) {
+                          bool (*ready)(void), void (*dispatch)(void),
+                          int (*pollfds)(int out[2])) {
   scr_events_pending_fn = pending;
   scr_events_watching_fn = watching;
+  scr_events_ready_fn = ready;
   scr_events_dispatch_fn = dispatch;
   scr_events_pollfds_fn = pollfds;
 }
@@ -6802,6 +6805,7 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
 #ifdef SCR_WORKERS
   if (scr_workers_ready_fn && scr_workers_ready_fn()) st->ready = 1;
 #endif
+  if (scr_events_ready_fn != NULL && scr_events_ready_fn()) st->ready = 1;
 #if !defined(_WIN32) && !defined(__wasi__)
   if (evw && scr_events_pollfds_fn != NULL) {
     int evfds[2];
@@ -7399,6 +7403,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
 #ifdef SCR_WORKERS
     if (scr_workers_ready_fn && scr_workers_ready_fn()) due = now;
 #endif
+    if (scr_events_ready_fn != NULL && scr_events_ready_fn()) due = now;
     /* An idle moment: a full pass the death rule deferred runs now. */
     if (due > now && scr_cyc_collect_idle()) now = scr_now_ms();
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -7587,7 +7592,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
          * unchanged: due timers below, the batch at the next turn's net
          * station. */
         scr_net_park_fn((int)(wait + 0.999));
-      } else {
+      } else if (wait > 0) {
         (void)poll(fds, (nfds_t)nfds, (int)(wait + 0.999));
       }
       /* Consume queued child-exit events NOW (zero-timeout drain) — an
