@@ -66,7 +66,7 @@ import {
   type InlineUnionFields,
 } from "./inline-unions.js";
 import { JS_BITS, JS_TAGS } from "./jsval-encoding.js";
-import { lentNewLines } from "./lent-region.js";
+import { lentDisposeLines, lentDisposeSym, lentNewLines } from "./lent-region.js";
 import {
   ARENA_RC,
   arenaDisposeLines,
@@ -2771,6 +2771,8 @@ export function emitRecordShapes(
     }
 
     if (host.lentShapes?.has(shape.id) === true && !shape.indexValue) {
+      const newSym = mangleRecordNew(shape.id);
+      const dispose = refMembers.length > 0 ? lentDisposeSym(newSym) : null;
       // The immortal count: the step region frees nothing singly.
       const init = [`  store ${host.sizeType} -1, ptr %o`];
       if (shapeNumber !== 0)
@@ -2778,7 +2780,22 @@ export function emitRecordShapes(
           `  %shp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${SHAPE_WORD_INDEX}`,
           `  store i32 ${shapeNumber}, ptr %shp ; shape number`,
         );
-      defs.push(...lentNewLines(host, mangleRecordNew(shape.id), sizeOf, init, "%o"));
+      defs.push(...lentNewLines(host, newSym, sizeOf, init, "%o", dispose));
+      if (dispose !== null)
+        defs.push(
+          ...lentDisposeLines(
+            newSym,
+            refMembers.flatMap((m, i) =>
+              disposeFieldLines(
+                i,
+                `getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${m.index}`,
+                plainRefType(m.type),
+                releaseSym(host, m.type),
+                llvmCommentText(m.name),
+              ),
+            ),
+          ),
+        );
     }
 
     if (host.recordCloneShapes.has(shape.id)) {
