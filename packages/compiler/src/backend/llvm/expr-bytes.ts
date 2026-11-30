@@ -154,7 +154,7 @@ export function emitBytesIndex(
     if (skipInvalid) B.br(skipInvalid);
     else {
       host.declare(`declare double @scr_bytes_get(ptr, double)`);
-      B.line(`call double @scr_bytes_get(ptr ${receiver}, double ${index})`);
+      B.line(`call double @scr_bytes_get(ptr ${receiver}, double ${index}) cold`);
       B.terminate("unreachable");
     }
     B.startBlock(valid);

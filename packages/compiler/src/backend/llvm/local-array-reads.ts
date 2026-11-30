@@ -860,13 +860,15 @@ export function emitLocalArrayRead(
       B.startBlock(present);
       const value = B.tmp();
       host.declare("declare ptr @scr_arr_borrow_ref(ptr, double)");
-      B.line(`${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})`);
+      B.line(
+        `${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})${READ_FALLBACK}`,
+      );
       store(value);
     } else {
       host.declare("declare ptr @scr_arr_peek_ref(ptr, double) memory(read)");
       const value = B.tmp(),
         found = B.tmp();
-      B.line(`${value} = call ptr @scr_arr_peek_ref(ptr ${array.name}, double ${index.name})`);
+      B.line(`${value} = call ptr @scr_arr_peek_ref(ptr ${array.name}, double ${index.name}) cold`);
       B.line(`${found} = icmp ne ptr ${value}, null`);
       B.condBr(found, present, no);
       B.startBlock(present);

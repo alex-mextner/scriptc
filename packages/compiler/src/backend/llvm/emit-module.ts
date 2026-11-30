@@ -1171,7 +1171,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
     emitter.declare(`declare ptr @scr_str_new(ptr, ${emitter.sizeType})`);
   }
-  for (const d of emitter.decls) out.push(d);
+  for (const d of emitter.decls) out.push(annotateColdDecl(d));
   out.push(``);
   const flushedDecls = new Set(emitter.decls);
   {
@@ -2122,6 +2122,16 @@ function nodeIslandModulesInstall(
   };
 }
 
+/** Marks runtime trap and exception-throw declarations as cold (and traps
+ * noreturn) so LLVM's branch-probability analysis and shrink-wrapping keep
+ * error paths and callee-saved register spills off hot fast paths. */
+function annotateColdDecl(decl: string): string {
+  if (!decl.endsWith(")")) return decl;
+  if (/^declare\b[^@]*@scr_trap(?:_len|_fmt)?\([^)]*\)$/.test(decl)) return `${decl} cold noreturn`;
+  if (/^declare\b[^@]*@scr_throw_[a-z0-9_]+\([^)]*\)$/.test(decl)) return `${decl} cold`;
+  return decl;
+}
+
 export function helperDefs(emitter: LlEmitter): string[] {
   const defs: string[] = [];
   const msgHelper = (fnName: string, msgSym: string, msg: string): void => {
@@ -2132,7 +2142,7 @@ export function helperDefs(emitter: LlEmitter): string[] {
     emitter.declare(`declare void @scr_trap(ptr)`);
     defs.push(
       `@${msgSym} = internal constant [${bytes + 1} x i8] c"${llStrBytes(msg)}"`,
-      `define internal void @${fnName}() ${FN_ATTRS} {`,
+      `define internal void @${fnName}() noinline cold noreturn ${FN_ATTRS} {`,
       `entry:`,
       `  call void @scr_trap(ptr @${msgSym})`,
       `  unreachable`,

@@ -897,3 +897,20 @@ test("synchronous bodies load the active exception cell once for all pending che
   expect(looped.match(/= load atomic i32, ptr @scr_exc_flag monotonic/g)).toHaveLength(1);
   expect(looped).not.toContain("unordered");
 });
+
+test("trap helpers and exception-throw declarations carry cold attributes", () => {
+  const llvm = emitLlvmModule(sharedFieldModule([[], [BOOL]], STRING));
+  expect(llvm).toContain("declare void @scr_trap(ptr) cold noreturn");
+  expect(llvm).toMatch(/define internal void @sc_oom\(\)[^\n]*noinline cold noreturn/);
+  expect(llvm).toMatch(/define internal void @sc_bad_tag\(\)[^\n]*noinline cold noreturn/);
+  const throwLlvm = emitLlvmModule(
+    moduleFor([
+      {
+        kind: "throw",
+        value: { kind: "strLit", value: "boom", type: STRING, loc },
+        loc,
+      },
+    ]),
+  );
+  expect(throwLlvm).toContain("declare void @scr_throw_str(ptr) cold");
+});
