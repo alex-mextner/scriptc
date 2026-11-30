@@ -235,28 +235,28 @@ test.skipIf(!zigOnPath())(
 );
 
 test.skipIf(!zigOnPath())(
-	"a cross-target support closure accepts a Zig glibc-versioned Linux triple",
-	async () => {
-		vi.stubEnv("SCRIPTC_CC", "zigcc");
-		vi.stubEnv("SCRIPTC_TARGET", "aarch64-linux-gnu.2.28");
-		try {
-			await inDir("scriptc-support-linux-glibc-", async (dir) => {
-				const built = await buildClosure(
-					dir,
-					`export function digits(n: number): number {
+  "a cross-target support closure accepts a Zig glibc-versioned Linux triple",
+  async () => {
+    vi.stubEnv("SCRIPTC_CC", "zigcc");
+    vi.stubEnv("SCRIPTC_TARGET", "aarch64-linux-gnu.2.28");
+    try {
+      await inDir("scriptc-support-linux-glibc-", async (dir) => {
+        const built = await buildClosure(
+          dir,
+          `export function digits(n: number): number {
   return String(n).length;
 }
 `,
-					"llvm",
-				);
-				if (!built.ok) throw new Error(built.messages.join("\n"));
-				const ir = await readFile(built.path, "utf8");
-				expect(ir).toMatch(/^define internal [^@]*@scr_str_\w+\(/m);
-			});
-		} finally {
-			vi.unstubAllEnvs();
-		}
-	},
+          "llvm",
+        );
+        if (!built.ok) throw new Error(built.messages.join("\n"));
+        const ir = await readFile(built.path, "utf8");
+        expect(ir).toMatch(/^define internal [^@]*@scr_str_\w+\(/m);
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
 );
 test("a support closure needs an async_free graph and an exported initializer", async () => {
   await inDir("scriptc-support-refusals-", async (dir) => {
@@ -468,4 +468,56 @@ test("a wasm target refuses --thread-instances", async () => {
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+// A module whose initializer and kept exports cannot throw owns no pending
+// exception state: its support closure omits the exception accessors so no
+// exception or allocator runtime unit joins an otherwise self-contained object.
+test("a non-throwing support closure omits exception accessors and pulls no exception or allocator runtime", async () => {
+  const pure = `export function add(a: number, b: number): number {
+  return a + b;
+}
+`;
+  await inDir("scriptc-support-nothrow-", async (dir) => {
+    for (const options of [{}, { threadInstances: true as const }]) {
+      const ll = await buildClosure(dir, pure, "llvm", options);
+      if (!ll.ok) throw new Error(ll.messages.join("\n"));
+      const ir = await readFile(ll.path, "utf8");
+      expect(ir).not.toContain(`${INIT}.exc_pending`);
+      expect(ir).not.toContain(`${INIT}.exc_clear`);
+      expect(ir).not.toMatch(/@scr_exc_(pending|clear)\b/);
+
+      const obj = await buildClosure(dir, pure, "obj", options);
+      if (!obj.ok) throw new Error(obj.messages.join("\n"));
+      const { stdout: symbols } = await execFileAsync("nm", [obj.path]);
+      expect(symbols).not.toContain(`${INIT}.exc_pending`);
+      expect(symbols).not.toContain(`${INIT}.exc_clear`);
+      expect(symbols).not.toMatch(/\b_?scr_\w+/);
+      expect(symbols).not.toMatch(/\b_?(free|malloc|calloc|realloc)\b/);
+    }
+  });
+});
+
+// When either the initializer or a kept export may throw, the closure defines
+// both exception accessors so the host can observe and clear pending throws.
+test("a throwing support closure exports exception accessors for a throwing entry or kept export", async () => {
+  const throwingEntry = `if (Date.now() < 0) throw new RangeError("clock");
+export function one(): number {
+  return 1;
+}
+`;
+  const throwingExport = `export function fail(n: number): number {
+  if (n < 0) throw new RangeError("neg");
+  return n + 1;
+}
+`;
+  await inDir("scriptc-support-throwing-accessors-", async (dir) => {
+    for (const source of [throwingEntry, throwingExport]) {
+      const ll = await buildClosure(dir, source, "llvm");
+      if (!ll.ok) throw new Error(ll.messages.join("\n"));
+      const ir = await readFile(ll.path, "utf8");
+      expect(ir).toMatch(new RegExp(`^define zeroext i1 @"?${INIT}\\.exc_pending"?\\(`, "m"));
+      expect(ir).toMatch(new RegExp(`^define void @"?${INIT}\\.exc_clear"?\\(`, "m"));
+    }
+  });
 });

@@ -826,6 +826,8 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   const globalReleases = exitReleaseLines("g");
   const asyncEntry = emitter.fnByName.get(emitter.mod.entry)?.async === true;
   const entryMayThrow = emitter.mayThrow.has(emitter.mod.entry);
+  const closureMayThrow =
+    entryMayThrow || [...emitter.exportedFunctions].some((name) => emitter.mayThrow.has(name));
   // The event loop runs when timers appeared, a promise is made (the loop's
   // end reports an unhandled rejection, Node's exit 1), OR any
   // async/generator function exists (the C main's hasAsync ||
@@ -850,9 +852,15 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   // test (pendingTestLines).
   if (entryMayThrow || runsLoop) emitter.declare(`declare zeroext i1 @scr_exc_pending()`);
   // An artifact that carries its support closure owns the runtime's
-  // exception state, internal to it: its host reads and clears a throw
-  // through the initializer's two accessors (emitted with it below).
-  if (emitter.supportClosure && emitter.omitMain && emitter.exportInit !== null) {
+  // exception state, internal to it: when its initializer or a kept export
+  // may throw, its host reads and clears a throw through the initializer's
+  // two accessors (emitted with it below).
+  if (
+    emitter.supportClosure &&
+    emitter.omitMain &&
+    emitter.exportInit !== null &&
+    closureMayThrow
+  ) {
     emitter.declare(`declare zeroext i1 @scr_exc_pending()`);
     emitter.declare(`declare void @scr_exc_clear()`);
   }
@@ -1535,7 +1543,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
         `}`,
         ``,
       );
-      if (emitter.supportClosure) {
+      if (emitter.supportClosure && closureMayThrow) {
         // The exception state the closure keeps internal: a host learns of
         // an export's throw, and clears it, through these, as a host of the
         // process runtime calls scr_exc_pending and scr_exc_clear.
