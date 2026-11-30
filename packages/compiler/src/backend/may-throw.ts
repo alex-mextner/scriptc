@@ -18,6 +18,7 @@ import {
   type IntegerRanges,
 } from "../ir/integer-ranges.js";
 import { Int32Slots } from "../ir/int32-slots.js";
+import { provenNonZeroBigInt } from "../ir/uint64-trees.js";
 import type { ProofCertIndex } from "../contracts/proof-cert.js";
 
 /** The longest typed array every target allocates. The wasm32 runtime (scr_bytes.c) throws a
@@ -224,20 +225,6 @@ export function computeMayThrow(
     if (checkFreeSet.has(name)) return true;
     const stripped = name.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
     return stripped !== name && checkFreeSet.has(stripped);
-  };
-  const nonZeroBigIntLiteral = (e: IrExpr | undefined): boolean => {
-    if (!e) return false;
-    if (e.kind === "libCall" && e.fn === "bigint.neg" && e.args.length === 1) {
-      return nonZeroBigIntLiteral(e.args[0]);
-    }
-    if (e.kind !== "libCall" || e.fn !== "bigint.parse" || e.args[0]?.kind !== "strLit") {
-      return false;
-    }
-    try {
-      return BigInt(e.args[0].value) !== 0n;
-    } catch {
-      return false;
-    }
   };
   // Ranges of the module's constant numeric globals, computed on the first range query.
   let constantGlobals: ReadonlyMap<string, IntegerRange> | null = null;
@@ -504,7 +491,12 @@ export function computeMayThrow(
           if (
             (rec.fn === "bigint.div" || rec.fn === "bigint.mod") &&
             rec.args.length === 2 &&
-            (nonZeroBigIntLiteral(rec.args[1]) || attestedDivs?.has(rec) === true)
+            (provenNonZeroBigInt(
+              rec.args[1]!,
+              fn.body,
+              (id) => fn.locals.find((l) => l.id === id)?.boxed === true,
+            ) ||
+              attestedDivs?.has(rec) === true)
           )
             break;
           // UInt64 shifts (`lshr`/`shl i64`) never throw; arbitrary-precision

@@ -30,7 +30,8 @@
  * The contract checker (contracts/check.ts) and the LLVM backend
  * (backend/llvm/uint64-values.ts) both classify with uint64Mode. They
  * differ only in which leaves they know to be UInt64s. */
-import type { IrExpr } from "./ir.js";
+import type { IrExpr, IrStmt } from "./ir.js";
+import { everyStmtList } from "./traverse.js";
 
 export type UInt64Mode = "exact" | "wrap";
 
@@ -138,9 +139,7 @@ function modeOf(e: IrExpr, leaf: UInt64Leaf, below64: UInt64ShiftCount): UInt64M
     case "bigint.div":
     case "bigint.mod":
       if (e.args.length !== 2) return null;
-      return uint64Mode(first!) === "exact" && uint64Mode(second!) === "exact"
-        ? "exact"
-        : null;
+      return uint64Mode(first!) === "exact" && uint64Mode(second!) === "exact" ? "exact" : null;
     case "bigint.shl":
     case "bigint.shr": {
       if (e.args.length !== 2) return null;
@@ -173,4 +172,54 @@ function both(
 ): UInt64Mode | null {
   if (left === null || right === null) return null;
   return keeps && left === "exact" && right === "exact" ? "exact" : "wrap";
+}
+
+/** The value a local is only ever given: its declaration's initializer, when
+ * no other node of `body` writes it. */
+function onlyWrite(body: readonly IrStmt[], localId: string): IrExpr | null {
+  let init: IrExpr | null = null;
+  let writes = 0;
+  everyStmtList(body as IrStmt[], {
+    stmt: (s) => {
+      if (s.kind === "varDecl" && s.localId === localId) {
+        writes++;
+        init = s.init;
+      } else if ("localId" in s && s.localId === localId) writes++;
+      else if (s.kind === "tryCatch" && s.catchLocalId === localId) writes++;
+      return writes <= 1;
+    },
+    expr: (e) => {
+      if (e.kind !== "varRef" && "localId" in e && e.localId === localId) writes++;
+      return writes <= 1;
+    },
+  });
+  return writes === 1 ? init : null;
+}
+
+/** Whether a bigint divisor excludes zero by its own form: a non-zero
+ * literal, an `x | C` with C a non-zero literal (C's set bit stays set in
+ * the result), or an unboxed local of `body` written once, at its
+ * declaration, from such a form. A literal or `|` the division reads directly
+ * is exact (a UInt64 division of a value past 64 bits takes the full bigint
+ * path), so its full value proves it. A local may be a UInt64 slot, which
+ * stores only the low 64 bits: its initializer must keep those non-zero, so
+ * `2n ** 64n` proves nothing through one. A division by such a divisor needs
+ * no zero check and cannot throw. */
+export function provenNonZeroBigInt(
+  e: IrExpr,
+  body: readonly IrStmt[],
+  boxed: (localId: string) => boolean,
+  depth = 0,
+): boolean {
+  const nonZero = (arg: IrExpr): boolean => {
+    const value = bigintLiteralValue(arg);
+    return value !== null && (depth === 0 ? value !== 0n : BigInt.asUintN(64, value) !== 0n);
+  };
+  if (e.kind === "libCall" && e.fn === "bigint.parse") return nonZero(e);
+  if (e.kind === "libCall" && e.fn === "bigint.neg" && e.args.length === 1) return nonZero(e);
+  if (e.kind === "libCall" && e.fn === "bigint.or" && e.args.length === 2)
+    return e.args.some(nonZero);
+  if (e.kind !== "varRef" || depth > 8 || boxed(e.localId)) return false;
+  const init = onlyWrite(body, e.localId);
+  return init !== null && provenNonZeroBigInt(init, body, boxed, depth + 1);
 }

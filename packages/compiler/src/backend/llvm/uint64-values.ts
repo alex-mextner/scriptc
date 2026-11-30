@@ -16,6 +16,7 @@ import {
 } from "../../ir/ir.js";
 import {
   bigintLiteralValue,
+  provenNonZeroBigInt,
   isUInt64Value,
   uint64Mode,
   type UInt64Mode,
@@ -388,7 +389,14 @@ function numberToUInt64(host: LlvmEmitterContext, val: LlValue, expr: IrExpr): s
       B.line(`${wide} = ${signed ? "sext" : "zext"} i32 ${val.uint32} to i64`);
       return wide;
     }
-    if (expr.kind === "bin" && (expr.op === "|" || expr.op === "&" || expr.op === "^" || expr.op === "<<" || expr.op === ">>")) {
+    if (
+      expr.kind === "bin" &&
+      (expr.op === "|" ||
+        expr.op === "&" ||
+        expr.op === "^" ||
+        expr.op === "<<" ||
+        expr.op === ">>")
+    ) {
       const wide = B.tmp();
       B.line(`${wide} = sext i32 ${val.uint32} to i64`);
       return wide;
@@ -460,11 +468,13 @@ function emitBytesIdxOrToUInt64(
   }
   // Not proven in-bounds: check bounds inline, throw Node's TypeError on OOB.
   const loaded = host.emitBytesGet(elem, recv.name, idx, idxExpr, inBounds, true, owned, scope);
-  const ordered = loaded.ordered ?? (() => {
-    const t = B.tmp();
-    B.line(`${t} = fcmp ord double ${loaded.name}, 0.0`);
-    return t;
-  })();
+  const ordered =
+    loaded.ordered ??
+    (() => {
+      const t = B.tmp();
+      B.line(`${t} = fcmp ord double ${loaded.name}, 0.0`);
+      return t;
+    })();
   if (ordered !== "true") {
     host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
     const exp = B.tmp();
@@ -547,7 +557,8 @@ function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | nu
   }
   if (integer === null) {
     // Non-integer offset: preserve full runtime ToIndex / RangeError semantics.
-    const sym = e.fn === "bigint.dataViewGet" ? "scr_bigint_dataview_get" : "scr_bigint_buffer_read";
+    const sym =
+      e.fn === "bigint.dataViewGet" ? "scr_bigint_dataview_get" : "scr_bigint_buffer_read";
     host.declare(`declare ptr @${sym}(ptr, double, i1 zeroext, i1 zeroext)`);
     const boxed = B.tmp();
     B.line(
@@ -701,11 +712,13 @@ export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
           const int = exactInteger(host, v, nanArg);
           if (int !== null) return numberToUInt64(host, v, nanArg);
           if (v.ordered !== "true") {
-            const ord = v.ordered ?? (() => {
-              const t = B.tmp();
-              B.line(`${t} = fcmp ord double ${v.name}, 0.0`);
-              return t;
-            })();
+            const ord =
+              v.ordered ??
+              (() => {
+                const t = B.tmp();
+                B.line(`${t} = fcmp ord double ${v.name}, 0.0`);
+                return t;
+              })();
             host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
             const exp = B.tmp();
             B.line(`${exp} = call i1 @llvm.expect.i1(i1 ${ord}, i1 true)`);
@@ -796,8 +809,12 @@ export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
       if ((e.fn === "bigint.div" || e.fn === "bigint.mod") && e.args.length === 2) {
         const l = emitUInt64(host, e.args[0]!);
         const r = emitUInt64(host, e.args[1]!);
-        const rLit = bigintLiteralValue(e.args[1]!);
-        if ((rLit === null || rLit === 0n) && !host.attestedNonZeroDivisors.has(e)) {
+        const nonZero = provenNonZeroBigInt(
+          e.args[1]!,
+          host.currentFunctionBody,
+          (id) => host.currentLocals.get(id)?.boxed === true,
+        );
+        if (!nonZero && !host.attestedNonZeroDivisors.has(e)) {
           const isZero = B.tmp();
           B.line(`${isZero} = icmp eq i64 ${r}, 0`);
           host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
@@ -900,7 +917,11 @@ function emitBytesWriteU64(host: LlvmEmitterContext, e: LibCallExpr): LlValue | 
   const offExpr = isDv ? e.args[1]! : e.args[2]!;
   const valExpr = isDv ? e.args[2]! : e.args[1]!;
   const leExpr = isDv ? e.args[3]! : e.args[4]!;
-  if (!isUInt64Expr(host, valExpr) && bigintLiteralValue(valExpr) === null && !host.currentCheckFree)
+  if (
+    !isUInt64Expr(host, valExpr) &&
+    bigintLiteralValue(valExpr) === null &&
+    !host.currentCheckFree
+  )
     return null;
   const B = host.B;
   const size = host.sizeType;
@@ -967,7 +988,9 @@ function emitBytesWriteU64(host: LlvmEmitterContext, e: LibCallExpr): LlValue | 
       host.emitPendingCheck();
       return { name: "", type: e.type };
     }
-    host.declare(`declare double @scr_bigint_buffer_write(ptr, ptr, double, i1 zeroext, i1 zeroext)`);
+    host.declare(
+      `declare double @scr_bigint_buffer_write(ptr, ptr, double, i1 zeroext, i1 zeroext)`,
+    );
     const res = B.tmp();
     B.line(
       `${res} = call double @scr_bigint_buffer_write(ptr ${recv.name}, ptr ${boxed.name}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
@@ -1031,7 +1054,9 @@ function emitBytesWriteU64(host: LlvmEmitterContext, e: LibCallExpr): LlValue | 
     B.line(`call void @scr_bigint_release(ptr ${boxed})`);
     host.emitPendingCheck();
   } else {
-    host.declare(`declare double @scr_bigint_buffer_write(ptr, ptr, double, i1 zeroext, i1 zeroext)`);
+    host.declare(
+      `declare double @scr_bigint_buffer_write(ptr, ptr, double, i1 zeroext, i1 zeroext)`,
+    );
     slowRes = B.tmp();
     B.line(
       `${slowRes} = call double @scr_bigint_buffer_write(ptr ${recv.name}, ptr ${boxed}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
