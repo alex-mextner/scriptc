@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/bytes-loop-wrapping-counters.ts"
+ ],
+ "diags": []
+}

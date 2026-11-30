@@ -1128,11 +1128,16 @@ test("a descending cast index tests the cast at both ends of the counter", () =>
   expect(guard).toMatch(/icmp sle i64 %\S+, 2147483647/);
 });
 
-test("an inner cast keeps its access checked", () => {
+test("an inner cast or a -0 offset keeps its access checked", () => {
   // for (let i = 0; i < n; i = (i + 1) | 0) out[((k + i) | 0) + 1] = 0
   const index = bin("+", bin("|", bin("+", ref("k"), ref("i")), num(0)), num(1));
   const loop = wrapCounted([set(ref("out", f64s), index, num(0))]);
   expect(match(fn([loop]), loop)).toBeNull();
+  // `-0 - i` is -0 at i = 0, a value no int32 range covers, so neither the
+  // cast nor its operand gets one: out[(-0 - i) | 0] = 0
+  const negativeZero = bin("|", bin("-", num(-0), ref("i")), num(0));
+  const signed = wrapCounted([set(ref("out", f64s), negativeZero, num(0))]);
+  expect(match(fn([signed]), signed)).toBeNull();
 });
 
 test("a cast index of a worker program tests shared storage beside its signed range", () => {

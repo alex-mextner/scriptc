@@ -419,9 +419,14 @@ function matchVersion(
     shapes.set(e, result);
     return result;
   };
+  // A literal -0 is no offset: `-0 - i` is -0 at `i = 0`, and the ranges
+  // the fast copy installs on every operand exclude -0 (an int32 range
+  // makes `x | 0` its operand's double, expr-primitives.ts).
   const affineShape = (e: IrExpr): Affine | null => {
     if (e.kind === "numLit")
-      return Number.isSafeInteger(e.value) && Math.abs(e.value) <= MAX_OFFSET
+      return Number.isSafeInteger(e.value) &&
+        !Object.is(e.value, -0) &&
+        Math.abs(e.value) <= MAX_OFFSET
         ? { counter: 0, terms: [], offset: e.value }
         : null;
     if (e.kind === "varRef") {
