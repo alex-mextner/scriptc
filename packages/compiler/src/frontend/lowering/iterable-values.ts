@@ -21,6 +21,7 @@ import {
   type IrExpr,
   type IrStmt,
   type IrType,
+  type SrcLoc,
 } from "../../ir/ir.js";
 import { genResultRecord, iterableUnionType, typeKey } from "../type-mapper.js";
 import { keyedHelperName } from "./stable-names.js";
@@ -268,6 +269,16 @@ export function lowerForOfCollectionCursor(
   }
 }
 
+function narrowForOfArm<T extends IrType>(
+  unionId: string,
+  tag: number,
+  type: T,
+  value: IrExpr,
+  loc: SrcLoc,
+): IrExpr & { type: T } {
+  return { kind: "unionNarrow", unionId, tag, value, type, loc };
+}
+
 /** Evaluate the iterable once, then walk its concrete arm directly. Keep the
  * general protocol for loops that suspend, declare a class, or name a label
  * (the concrete Map/Set loops do not yet support labeled jumps). */
@@ -341,37 +352,49 @@ export function lowerForOfIterable(
         lowerer.scopes.pop();
       }
     })();
-    const narrowed = <T extends IrType>(tag: number, type: T): IrExpr & { type: T } => ({
-      kind: "unionNarrow",
-      unionId: info.unionId,
-      tag,
-      value: srcRef(),
-      type,
-      loc,
-    });
     const gen = info.gen;
     let nonArray: IrStmt[] | null =
       gen === null
         ? null
-        : [lowerForOfGenerator(lowerer, stmt, narrowed(lowerer.armTag(info.unionId, gen), gen))];
+        : [
+            lowerForOfGenerator(
+              lowerer,
+              stmt,
+              narrowForOfArm(info.unionId, lowerer.armTag(info.unionId, gen), gen, srcRef(), loc),
+            ),
+          ];
     for (let tag = info.arms.length - 1; tag >= 0; tag--) {
       const arm = info.arms[tag]!;
       let direct: IrStmt;
       switch (arm.kind) {
         case "map":
-          direct = lowerForOfMap(lowerer, stmt, narrowed(tag, arm), arm);
+          direct = lowerForOfMap(
+            lowerer,
+            stmt,
+            narrowForOfArm(info.unionId, tag, arm, srcRef(), loc),
+            arm,
+          );
           break;
         case "set":
-          direct = lowerForOfSet(lowerer, stmt, narrowed(tag, arm), arm);
+          direct = lowerForOfSet(
+            lowerer,
+            stmt,
+            narrowForOfArm(info.unionId, tag, arm, srcRef(), loc),
+            arm,
+          );
           break;
         case "collectionIterator": {
-          const loop = lowerForOfCollectionCursor(lowerer, stmt, narrowed(tag, arm));
+          const loop = lowerForOfCollectionCursor(
+            lowerer,
+            stmt,
+            narrowForOfArm(info.unionId, tag, arm, srcRef(), loc),
+          );
           if (loop === null) throw new PoisonError();
           direct = loop;
           break;
         }
         case "string":
-          direct = stringLoop(narrowed(tag, arm));
+          direct = stringLoop(narrowForOfArm(info.unionId, tag, arm, srcRef(), loc));
           break;
         default:
           continue;

@@ -149,24 +149,17 @@ export function constructionPrefix(
   return { created, sealed };
 }
 
-/** The names of the getters and setters among a class's own methods. */
-export function accessorNames(methods: Iterable<string>): Set<string> {
-  const names = new Set<string>();
-  for (const name of methods)
-    if (name.startsWith("get:") || name.startsWith("set:")) names.add(name.slice(4));
-  return names;
-}
-
-/** Whether one of `accessors` can intercept an assignment the base
- * constructions make: a base constructor's `this.name = value` runs a
- * subclass accessor of that name instead of creating the field. Only field
- * names can reach the created prefix; any other assignment already ends
- * it. */
-export function accessorInterceptsBase(accessors: ReadonlySet<string>, base: ClassInfo): boolean {
-  for (const name of accessors) if (base.fields.has(name)) return true;
+/** Whether a declared accessor can intercept the creation of an instance field. */
+export function accessorShadowsFields(
+  methods: ClassInfo["methods"],
+  fields: ClassInfo["fields"],
+): boolean {
+  for (const [name] of methods) {
+    if ((name.startsWith("get:") || name.startsWith("set:")) && fields.has(name.slice(4)))
+      return true;
+  }
   return false;
 }
-
 /** Whether an accessor that instances of `info` inherit or declare shares
  * a name with one of their fields. Such a field and accessor disagree on
  * what the instance's property is; any other accessor lives on the
@@ -174,8 +167,7 @@ export function accessorInterceptsBase(accessors: ReadonlySet<string>, base: Cla
 function accessorShadowsField(info: ClassInfo): boolean {
   for (let current: ClassInfo | null = info; current; current = current.base) {
     if (current.def.runtime) break;
-    for (const name of accessorNames(current.methods.keys()))
-      if (info.fields.has(name)) return true;
+    if (accessorShadowsFields(current.methods, info.fields)) return true;
   }
   return false;
 }
@@ -187,7 +179,7 @@ export function construction(info: ClassInfo): Construction | null {
   if (info.base) {
     base = construction(info.base);
     if (!base) return null;
-    if (accessorInterceptsBase(accessorNames(info.methods.keys()), info.base))
+    if (accessorShadowsFields(info.methods, info.base.fields))
       base = { created: base.created, sealed: false };
   }
   return constructionPrefix(info.decl, base, (name) => info.fields.has(name));

@@ -641,7 +641,8 @@ export function borrowFrontend(
       configureTypePatches(entry.fileName, (path, text, kind) => services.parse(path, text, kind));
       resetDeclBoundaryOrigins();
       resetDeclOriginVersions();
-      setNpmStaticPackages([]);
+      const noPackages: string[] = [];
+      setNpmStaticPackages(noPackages);
       setProgramDefines(undefined);
       const release = borrowModuleResolution(program, resolveModule);
       const load: ProgramLoader = () => {

@@ -269,12 +269,7 @@ import { lowerUrlNew } from "./lower-url.js";
 import { lowerDgramSocketNew, lowerDnsResolverNew } from "./lower-dgram.js";
 import { isNativeProxyInitializer, lowerNativeProxy } from "./expressions/native-proxy.js";
 import { classStaticDataFor } from "./class-static-data.js";
-import {
-  accessorInterceptsBase,
-  accessorNames,
-  construction,
-  constructionPrefix,
-} from "./js-class-fields.js";
+import { accessorShadowsFields, construction, constructionPrefix } from "./js-class-fields.js";
 import { lowerObjectFactoryNew, objectReturningConstructorRefusal } from "./object-factory-new.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { lowerInstanceConstructorNew } from "./class-instance-constructor.js";
@@ -5281,9 +5276,7 @@ export function collectClassShapeInner(
       // A subclass field created before anything can observe the instance
       // keeps its type: super() cannot run code that reads it earlier.
       const baseConstruction =
-        base && !accessorInterceptsBase(accessorNames(methods.keys()), base)
-          ? construction(base)
-          : null;
+        base && !accessorShadowsFields(methods, base.fields) ? construction(base) : null;
       const sealedPrefix = baseConstruction
         ? constructionPrefix(
             decl,

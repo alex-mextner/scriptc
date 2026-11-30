@@ -768,10 +768,10 @@ export function recordApplies(host: WaveHost, record: UnitRecord): string[] {
  * adds entries at the end. An entry is found by its key, or by the name its
  * value holds (`valueName`): a unit names the helper it got, not the key it
  * was looked up by. `text` answers undefined for a key the table does not
- * hold. */
+ * hold. `visitKeys` stops after the first key its visitor rejects. */
 function keyedContents(
   size: () => number,
-  keys: () => Iterable<string>,
+  visitKeys: (visit: (key: string) => boolean) => void,
   text: (key: string) => string | number | null | undefined,
   valueName: (key: string) => string | null,
 ): HeldContents {
@@ -783,21 +783,23 @@ function keyedContents(
   const held: HeldContents = {
     extend: () => {
       if (texts.size >= size()) return;
-      for (const key of keys()) {
-        if (texts.has(key)) continue;
-        texts.set(key, text(key) ?? null);
-        order.push(key);
-        const named = valueName(key);
-        if (named !== null) byName.set(named, key);
-      }
+      visitKeys((key) => {
+        if (!texts.has(key)) {
+          texts.set(key, text(key) ?? null);
+          order.push(key);
+          const named = valueName(key);
+          if (named !== null) byName.set(named, key);
+        }
+        return true;
+      });
     },
     changed: () => {
       let index = 0;
-      for (const key of keys()) {
-        if (index >= order.length) break;
-        if (key !== order[index]) return order[index]!;
+      visitKeys((key) => {
+        if (index >= order.length || key !== order[index]) return false;
         index++;
-      }
+        return true;
+      });
       if (index < order.length) return order[index]!;
       for (const key of order) if (differs(key)) return key;
       return null;
@@ -916,7 +918,9 @@ export function codecTable<V>(
     contents: () =>
       keyedContents(
         () => map.size,
-        () => map.keys(),
+        (visit) => {
+          for (const [key] of map) if (!visit(key)) break;
+        },
         (key) => {
           const value = map.get(key);
           return value === undefined ? undefined : content(value);
@@ -947,7 +951,9 @@ export function setTable(name: string, set: Set<string>): JournalTable {
     contents: () =>
       keyedContents(
         () => set.size,
-        () => set.keys(),
+        (visit) => {
+          for (const key of set) if (!visit(key)) break;
+        },
         (key) => (set.has(key) ? "" : undefined),
         () => null,
       ),
