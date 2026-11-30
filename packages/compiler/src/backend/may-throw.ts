@@ -1247,11 +1247,18 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
     case "intrinsic":
       // A module binding read before its declaration ran only throws. A USDT
       // probe site is a linker-patched instruction: it runs no script code,
-      // so it cannot reenter, whatever tracer is attached.
+      // so it cannot reenter, whatever tracer is attached. A hardware bit
+      // intrinsic is a bare `llvm.ctpop`/`llvm.cttz` over an operand the
+      // lowering admits only as a number or a bigint, so it converts nothing
+      // and calls nothing; its operand is visited on its own.
       return (
         rec.name === "module.tdzCheck" ||
         rec.name === "experimental.probeEnabled" ||
-        rec.name === "experimental.probeFire"
+        rec.name === "experimental.probeFire" ||
+        rec.name === "experimental.popcnt32" ||
+        rec.name === "experimental.ctz32" ||
+        rec.name === "experimental.popcnt64" ||
+        rec.name === "experimental.ctz64"
       );
     case "bytesIntrinsic":
       // The scalar access can throw on bounds, but cannot invoke script. Its operands are visited separately.

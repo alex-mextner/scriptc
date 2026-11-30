@@ -184,6 +184,64 @@ console.log(again());`,
     await rm(dir, { recursive: true, force: true });
   }
 });
+test("a class caller of hardware bit intrinsics is not a reentry cycle", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-bit-reentry-"));
+  try {
+    await linkScriptcTypes(dir);
+    await symlink(
+      join(repoRoot, "packages", "experimental"),
+      join(dir, "node_modules", "@scriptc", "experimental"),
+      "dir",
+    );
+    const entry = join(dir, "main.ts");
+    const outPath = join(dir, "main.ll");
+    await writeFile(
+      entry,
+      `import type { NoThrow } from "@scriptc/types";
+import { ctz32, ctz64, popcnt32, popcnt64 } from "@scriptc/experimental";
+function bits(word: number, wide: bigint): NoThrow<number> {
+  return popcnt32(word) + ctz32(word) + popcnt64(wide) + ctz64(wide);
+}
+class Bits {
+  count(word: number, wide: bigint): number { return bits(word, wide); }
+}
+export function run(word: number, wide: bigint): number { return new Bits().count(word, wide); }
+`,
+    );
+    const opts = {
+      outDir: dir,
+      outPath,
+      outputKind: "llvm",
+      keepExports: true,
+    } as const;
+    const built = await compile(entry, opts);
+    if (!built.ok) throw new Error(built.diagnostics.map((d) => d.message).join("\n"));
+    // A callback in the operand still executes, and can recurse into its caller.
+    await writeFile(
+      entry,
+      `import type { NoThrow } from "@scriptc/types";
+import { popcnt32 } from "@scriptc/experimental";
+class Bits {
+  count(word: () => number): NoThrow<number> {
+    try { return popcnt32(word()); } catch { return 0; }
+  }
+}
+const bits = new Bits();
+function again(): number { return bits.count(again); }
+console.log(again());`,
+    );
+    const refused = await compile(entry, opts);
+    if (refused.ok) throw new Error("accepted a reentrant bit-intrinsic operand");
+    expect(refused.diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: "SC7001",
+        message: expect.stringMatching(/count.*stack guard may throw RangeError/),
+      }),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 test("NoThrow rejects both an unproved DataView offset and recursion through an offset callback", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-dataview-throws-"));
   try {
