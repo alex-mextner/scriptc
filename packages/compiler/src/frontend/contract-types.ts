@@ -388,7 +388,7 @@ function contractFiles(
   };
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
-    if (sf.text.includes(PROJECTED_CONTRACT_PREFIX)) {
+    if (ts.sourceTextIncludes(sf, PROJECTED_CONTRACT_PREFIX)) {
       add(sf);
     }
     for (const statement of sf.statements.nodes) {
@@ -525,7 +525,7 @@ export function collectContractAnnotations(
     if (sf.isDeclarationFile) continue;
     // Recognize `/** @checkfree */` JSDoc on function/method declarations even
     // in files that do not import `@scriptc/types`.
-    if (sf.text.includes("@checkfree")) {
+    if (ts.sourceTextIncludes(sf, "@checkfree")) {
       const fnKinds = new Set<ts.SyntaxKind>([
         ts.SyntaxKind.FunctionDeclaration,
         ts.SyntaxKind.MethodDeclaration,
@@ -534,16 +534,16 @@ export function collectContractAnnotations(
         ts.SyntaxKind.GetAccessor,
         ts.SyntaxKind.SetAccessor,
       ]);
+      const checkFreeJsDoc = /\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i;
       const hasCheckFreeJsDoc = (node: ts.Node): boolean => {
-        const leading = sf.text.slice(node.pos, node.getStart(sf));
-        if (/\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i.test(leading)) return true;
+        if (ts.sourceTextRangeMatches(sf, node.pos, node.getStart(sf), checkFreeJsDoc)) return true;
         // `/** @checkfree */ export const f = (...) => ...` attaches JSDoc to the VariableStatement.
         const p1 = node.parent;
         if (p1 !== undefined && ts.isVariableDeclaration(p1) && p1.initializer === node) {
           const stmt = p1.parent?.parent;
           if (stmt !== undefined && ts.isVariableStatement(stmt)) {
-            const stmtLeading = sf.text.slice(stmt.pos, stmt.getStart(sf));
-            if (/\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i.test(stmtLeading)) return true;
+            if (ts.sourceTextRangeMatches(sf, stmt.pos, stmt.getStart(sf), checkFreeJsDoc))
+              return true;
           }
         }
         return false;
@@ -828,10 +828,7 @@ function place(
       parent = parent.parent;
       continue;
     }
-    if (
-      parent.typeArguments?.nodes[0] === node &&
-      isTransparentWrapperAlias(checker, parent)
-    ) {
+    if (parent.typeArguments?.nodes[0] === node && isTransparentWrapperAlias(checker, parent)) {
       node = parent;
       parent = parent.parent;
       continue;

@@ -1156,6 +1156,24 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "the memo key of the shape overlay",
   ),
   scan(
+    "frontend/contract-types.ts#contractFiles",
+    1,
+    "prefilter",
+    "a file with projected contract annotations spells the projected contract prefix",
+  ),
+  scan(
+    "frontend/contract-types.ts#collectContractAnnotations",
+    1,
+    "prefilter",
+    "a file with a @checkfree JSDoc annotation spells @checkfree",
+  ),
+  scan(
+    "frontend/lowering/nan-coded-reads.ts#NanCodedReads",
+    1,
+    "prefilter",
+    "a file with a @checkfree JSDoc annotation spells @checkfree",
+  ),
+  scan(
     "wasm/discover.ts#Discovery",
     4,
     "discovery",

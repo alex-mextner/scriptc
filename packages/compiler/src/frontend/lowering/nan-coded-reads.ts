@@ -490,17 +490,17 @@ export class NanCodedReads {
     if (cached !== undefined) return cached;
     let result = false;
     const sf = ts.getSourceFileOfNode(fn);
-    if (sf.text.includes("@checkfree")) {
-      const leading = sf.text.slice(fn.pos, fn.getStart(sf));
-      if (/\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i.test(leading)) {
+    if (ts.sourceTextIncludes(sf, "@checkfree")) {
+      const checkFreeJsDoc = /\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i;
+      if (ts.sourceTextRangeMatches(sf, fn.pos, fn.getStart(sf), checkFreeJsDoc)) {
         result = true;
       } else {
         const p1 = fn.parent;
         if (p1 !== undefined && ts.isVariableDeclaration(p1) && p1.initializer === fn) {
           const stmt = p1.parent?.parent;
           if (stmt !== undefined && ts.isVariableStatement(stmt)) {
-            const stmtLeading = sf.text.slice(stmt.pos, stmt.getStart(sf));
-            if (/\/\*\*[\s\S]*?@checkfree\b[\s\S]*?\*\//i.test(stmtLeading)) result = true;
+            if (ts.sourceTextRangeMatches(sf, stmt.pos, stmt.getStart(sf), checkFreeJsDoc))
+              result = true;
           }
         }
       }
