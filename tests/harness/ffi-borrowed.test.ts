@@ -9,7 +9,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { compile } from "@scriptc/compiler";
+import { compile, compileLibrary } from "@scriptc/compiler";
 
 const root = join(import.meta.dirname, "../..");
 const fixture = join(root, "tests/ffi");
@@ -94,6 +94,107 @@ function nativeObject(dir: string): string {
 }
 
 describe("FFI borrowed-bytes views", () => {
+  test("a library imports a borrowed span through its final native link", async () => {
+    const outDir = join(cacheRoot, "library");
+    mkdirSync(outDir, { recursive: true });
+    const entry = join(outDir, "entry.ts");
+    writeFileSync(
+      entry,
+      declarations +
+        "\nexport function read(): number {\n" +
+        "  const owner = bvOpen(42);\n" +
+        "  const view = bvView(owner);\n" +
+        "  const answer = view === null ? -1 : view[0]!;\n" +
+        "  bvFree(owner);\n" +
+        "  return answer;\n}\n",
+    );
+    const profilePath = join(outDir, "library.json");
+    writeFileSync(
+      profilePath,
+      JSON.stringify({
+        profile_format: 1,
+        name: "borrowed-native-import",
+        entry: "entry.ts",
+        emission: "llvm",
+        abi: {
+          prefix: "bi_",
+          init_symbol: "bi_init",
+          sink_register_symbol: "bi_sink",
+          collect_symbol: null,
+          result_reset_symbol: null,
+        },
+        exports: [{ export: "read", symbol: "bi_read", params: [], returns: "f64" }],
+      }),
+    );
+    const ffiProfilePath = profile(outDir, [], false);
+    const opts = { profilePath, ffiProfilePath, outDir, sanitize };
+    const main = join(outDir, "main.c");
+    writeFileSync(
+      main,
+      "#include <stdint.h>\nextern int32_t bv_open(uint8_t);\n" +
+        "int32_t bv_open_alt(uint8_t fill) { return bv_open(fill + 1); }\n" +
+        "extern void bi_init(void); extern double bi_read(void);\n" +
+        "int main(int argc, char **argv) { (void)argv; bi_init(); return bi_read() == (argc == 1 ? 42 : 43) ? 0 : 1; }\n",
+    );
+    const buildAndRead = async (expected: string[]) => {
+      const result = await compileLibrary(opts);
+      if (!result.ok) throw new Error(result.diagnostics.map((diag) => diag.message).join("; "));
+      const executable = join(outDir, "library-probe");
+      execFileSync("clang", [
+        ...(sanitize ? ["-fsanitize=address"] : []),
+        main,
+        join(fixture, "borrowed.native.c"),
+        result.archivePath,
+        "-o",
+        executable,
+      ]);
+      const run = spawnSync(executable, expected, { encoding: "utf8", timeout: 10_000 });
+      expect(run.error).toBeUndefined();
+      expect(run.status, run.stderr).toBe(0);
+    };
+    await buildAndRead([]);
+    // Changing only the ABI manifest changes the generated native call.
+    writeFileSync(
+      ffiProfilePath,
+      JSON.stringify({
+        ffi_format: 8,
+        functions: [{ ...functions[0], symbol: "bv_open_alt" }, ...functions.slice(1)],
+      }),
+    );
+    await buildAndRead(["changed"]);
+  });
+
+  test("a native library refuses callback-bearing static imports", async () => {
+    const outDir = join(cacheRoot, "library-refuse");
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, "entry.ts"), "export function read(): number { return 0; }\n");
+    const profilePath = join(outDir, "library.json");
+    writeFileSync(
+      profilePath,
+      JSON.stringify({
+        profile_format: 1,
+        name: "callback-import-refusal",
+        entry: "entry.ts",
+        emission: "llvm",
+        abi: {
+          prefix: "br_",
+          init_symbol: "br_init",
+          sink_register_symbol: "br_sink",
+          collect_symbol: null,
+          result_reset_symbol: null,
+        },
+        exports: [{ export: "read", symbol: "br_read", params: [], returns: "f64" }],
+      }),
+    );
+    const result = await compileLibrary({
+      profilePath,
+      ffiProfilePath: profile(outDir, [], true),
+      outDir,
+      sanitize,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.diagnostics[0]?.message).toContain("direct static functions");
+  });
   test("read, write, subarray, pass down, return and capture a view; a release detaches it", async () => {
     const outDir = join(cacheRoot, "run");
     mkdirSync(outDir, { recursive: true });

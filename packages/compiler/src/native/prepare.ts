@@ -49,7 +49,7 @@ import {
   tokenPositionEquivalentSource,
 } from "../frontend/token-equivalence.js";
 import { llvmBytes, wtf8Bytes } from "../backend/literals.js";
-import { libraryProofOptions, prepareLibrary } from "../library/prepare.js";
+import { libraryProofOptions, libraryStaticImports, prepareLibrary } from "../library/prepare.js";
 import { libnodeCacheKeyFor } from "../node-islands/libnode.js";
 import type { LibraryProfile } from "../library/library-profile.js";
 import { serializeModuleParts } from "../ir/serialize.js";
@@ -744,6 +744,8 @@ export function prepareNativeLibrary(
 ): NativeExecutableInput | CompileFailure {
   const proofOptions = libraryProofOptions(profile, options);
   if (!proofOptions.ok) return proofOptions;
+  const ffi = libraryStaticImports(profile, options.ffiProfilePath, toolchain.target.platform);
+  if (!ffi.ok) return ffi;
   const { proofs } = proofOptions;
   const factory = typeof frontend === "function" ? frontend : frontend.create;
   if (typeof frontend !== "function") {
@@ -793,6 +795,7 @@ export function prepareNativeLibrary(
           profile: profile.profileBytes,
           options,
           ...(proofs === undefined ? {} : { proofHash: proofs.proofCert?.certHash ?? "none" }),
+          ...(ffi.bytes === undefined ? {} : { ffiHash: contentDigest(ffi.bytes) }),
           implementation: implementationIdentity(toolchain),
           target: toolchain.target.name,
           declarations: toolchain.declarationsRoot ?? null,
@@ -828,6 +831,7 @@ export function prepareNativeLibrary(
       factory,
       timing,
       proofs,
+      ffi.imports,
     );
   });
   if (!prepared.ok) return prepared;

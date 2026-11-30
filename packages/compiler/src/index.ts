@@ -33,6 +33,7 @@ import { installNodeIslandBuildHost } from "./node-islands/host-node.js";
 import {
   prepareLibrary,
   libraryProofOptions,
+  libraryStaticImports,
   libraryLocalizeSymbols,
   libraryWasmExports,
   libraryWasmRefusal,
@@ -3261,6 +3262,8 @@ async function compileLibraryTracked(
 
   const proofOptions = libraryProofOptions(profile, opts);
   if (!proofOptions.ok) return proofOptions;
+  const ffi = libraryStaticImports(profile, opts.ffiProfilePath, buildPlatform);
+  if (!ffi.ok) return ffi;
   const { proofs } = proofOptions;
   const cacheRoot =
     provenanceSources() === null ? await prepareBuildCacheRoot(buildCacheRoot()) : null;
@@ -3277,6 +3280,7 @@ async function compileLibraryTracked(
     nodeVersion: process.version,
     implementation: await libraryFrontendImplementationFingerprint(),
     ...(proofs !== undefined ? { proofs: proofs.proofCert?.certHash ?? "none" } : {}),
+    ...(ffi.bytes === undefined ? {} : { ffiProfileBytes: ffi.bytes }),
   };
   const earlyHit = await readEarlyLibraryCache(
     cacheRoot,
@@ -3335,6 +3339,7 @@ async function compileLibraryTracked(
     nodeFrontend,
     timing,
     proofs,
+    ffi.imports,
   );
   if (!prepared.ok) return prepared;
   const { mod, sourceTexts, sidecarJson } = prepared;

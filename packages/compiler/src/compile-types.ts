@@ -274,6 +274,8 @@ export type CompileRequestResult = CompileSourceResult | CompileExecutableResult
 
 export interface CompileLibraryOptions {
   profilePath: string;
+  /** Direct native C imports, resolved by the embedder's final link. */
+  ffiProfilePath?: string;
   /** Where the archive and the kept program TU land. */
   outDir: string;
   /** Artifact path. Default: <stem>.lib.a, or <stem>.wasm for wasm32-wasi. */

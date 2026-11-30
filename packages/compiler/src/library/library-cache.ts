@@ -92,6 +92,7 @@ export interface EarlyLibraryNativeFeatures {
 export interface EarlyLibraryCacheOptions {
   profilePath: string;
   profileBytes: Uint8Array;
+  ffiProfileBytes?: Uint8Array;
   entryPath: string;
   outDir: string;
   outPath?: string;
@@ -176,6 +177,7 @@ function cacheKey(options: EarlyLibraryCacheOptions): string {
     options.nodeVersion,
     options.implementation,
     ...(options.proofs === undefined ? [] : ["proofs", options.proofs]),
+    ...(options.ffiProfileBytes === undefined ? [] : ["static-ffi", options.ffiProfileBytes]),
   ]);
 }
 
