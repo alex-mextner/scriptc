@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "826eaa0d61160dc9";
+export const IR_CODEC_LAYOUT = "37df18ebd3953900";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -25,22 +25,22 @@ export function decodeIrFunction(r: IrReader): IrFunction {
 }
 
 const KEYS0: readonly string[] = ["irVersion","sourceFile","functions","classes","globals","records","unions","entry","workers","declBoundary","inferredFactFiles","declOrigins","writtenSources","lifetimeRegions","foreignElementKeys","recordLinks","recordSourcesFolded","threadSlotKeys","weakKeys","bytesHeadersMutable","bytesViewsRegistry","freezableArrays","sloppyDynWrites","untypedIntegrity","commonJsEntry","nodeIsland","ffiImports","lib","contracts","int32ArrayCandidates","wasmModules","wasmUntranslated","wasmCustomSections","exportedFunctions"];
-const KEYS1: readonly string[] = ["name","sourceName","displayName","sourceText","ownsPrototype","params","returnType","locals","captures","classCaptures","body","loc","jsEntry","boxesSource","tier","speculativeDispatch","fastRead","plainLoops","async","generator","asyncCacheGlobal","asyncCycleCacheGlobal"];
+const KEYS1: readonly string[] = ["name","sourceName","origin","displayName","sourceText","ownsPrototype","params","returnType","locals","captures","classCaptures","body","loc","jsEntry","boxesSource","tier","speculativeDispatch","fastRead","plainLoops","async","generator","asyncCacheGlobal","asyncCycleCacheGlobal"];
 const KEYS2: readonly string[] = ["libnode","nodeVersion","modules"];
 const KEYS3: readonly string[] = ["profileName","prefix","initSymbol","sinkRegisterSymbol","collectSymbol","resultResetSymbol","threadInstances","callbackRegisterSymbol","callbacks","exports","trapOverlays","identity"];
 const KEYS4: readonly string[] = ["int32Fields","int32Params","int32Returns","int32Locals","uint64Params","uint64Returns","uint64Locals","uint64Fields","int32Elements","noThrow","checkFree","acyclic","immortalGlobals","programLifetime","inlineArrays","singleOwner"];
-const KEYS5: readonly string[] = ["kind","elem","optionalElements"];
-const KEYS6: readonly string[] = ["kind"];
+const KEYS5: readonly string[] = ["file","start","end"];
+const KEYS6: readonly string[] = ["kind","elem","optionalElements"];
 const KEYS7: readonly string[] = ["kind"];
 const KEYS8: readonly string[] = ["kind"];
-const KEYS9: readonly string[] = ["kind","elem"];
-const KEYS10: readonly string[] = ["kind"];
+const KEYS9: readonly string[] = ["kind"];
+const KEYS10: readonly string[] = ["kind","elem"];
 const KEYS11: readonly string[] = ["kind"];
 const KEYS12: readonly string[] = ["kind"];
 const KEYS13: readonly string[] = ["kind"];
-const KEYS14: readonly string[] = ["kind","className"];
-const KEYS15: readonly string[] = ["kind","elem"];
-const KEYS16: readonly string[] = ["kind"];
+const KEYS14: readonly string[] = ["kind"];
+const KEYS15: readonly string[] = ["kind","className"];
+const KEYS16: readonly string[] = ["kind","elem"];
 const KEYS17: readonly string[] = ["kind"];
 const KEYS18: readonly string[] = ["kind"];
 const KEYS19: readonly string[] = ["kind"];
@@ -49,40 +49,40 @@ const KEYS21: readonly string[] = ["kind"];
 const KEYS22: readonly string[] = ["kind"];
 const KEYS23: readonly string[] = ["kind"];
 const KEYS24: readonly string[] = ["kind"];
-const KEYS25: readonly string[] = ["kind","params","ret","rest","restAbi","argumentsAll","argumentsPresence"];
-const KEYS26: readonly string[] = ["kind","async","yieldT","retT","nextT"];
-const KEYS27: readonly string[] = ["kind"];
+const KEYS25: readonly string[] = ["kind"];
+const KEYS26: readonly string[] = ["kind","params","ret","rest","restAbi","argumentsAll","argumentsPresence"];
+const KEYS27: readonly string[] = ["kind","async","yieldT","retT","nextT"];
 const KEYS28: readonly string[] = ["kind"];
 const KEYS29: readonly string[] = ["kind"];
 const KEYS30: readonly string[] = ["kind"];
 const KEYS31: readonly string[] = ["kind"];
 const KEYS32: readonly string[] = ["kind"];
-const KEYS33: readonly string[] = ["kind","key","value"];
-const KEYS34: readonly string[] = ["kind"];
-const KEYS35: readonly string[] = ["kind","moduleId"];
-const KEYS36: readonly string[] = ["kind"];
+const KEYS33: readonly string[] = ["kind"];
+const KEYS34: readonly string[] = ["kind","key","value"];
+const KEYS35: readonly string[] = ["kind"];
+const KEYS36: readonly string[] = ["kind","moduleId"];
 const KEYS37: readonly string[] = ["kind"];
 const KEYS38: readonly string[] = ["kind"];
-const KEYS39: readonly string[] = ["kind","className"];
-const KEYS40: readonly string[] = ["kind"];
-const KEYS41: readonly string[] = ["kind","inner"];
-const KEYS42: readonly string[] = ["kind","shapeId"];
-const KEYS43: readonly string[] = ["kind"];
+const KEYS39: readonly string[] = ["kind"];
+const KEYS40: readonly string[] = ["kind","className"];
+const KEYS41: readonly string[] = ["kind"];
+const KEYS42: readonly string[] = ["kind","inner"];
+const KEYS43: readonly string[] = ["kind","shapeId"];
 const KEYS44: readonly string[] = ["kind"];
 const KEYS45: readonly string[] = ["kind"];
-const KEYS46: readonly string[] = ["kind","elem"];
-const KEYS47: readonly string[] = ["kind"];
+const KEYS46: readonly string[] = ["kind"];
+const KEYS47: readonly string[] = ["kind","elem"];
 const KEYS48: readonly string[] = ["kind"];
 const KEYS49: readonly string[] = ["kind"];
 const KEYS50: readonly string[] = ["kind"];
 const KEYS51: readonly string[] = ["kind"];
 const KEYS52: readonly string[] = ["kind"];
 const KEYS53: readonly string[] = ["kind"];
-const KEYS54: readonly string[] = ["kind","unionId"];
-const KEYS55: readonly string[] = ["kind"];
+const KEYS54: readonly string[] = ["kind"];
+const KEYS55: readonly string[] = ["kind","unionId"];
 const KEYS56: readonly string[] = ["kind"];
 const KEYS57: readonly string[] = ["kind"];
-const KEYS58: readonly string[] = ["file","start","end"];
+const KEYS58: readonly string[] = ["kind"];
 const KEYS59: readonly string[] = ["yieldT","nextT","resultType","closesSource","tag","inheritsTag","bindAtCall"];
 const KEYS60: readonly string[] = ["name","localCaptures","localBaseCapture","baseValueGlobal","jsName","jsLength","ownStaticFields","prototypeDataHelper","instancePrototypeHelper","stringTagHelper","viewAccessors","tracksOwnFields","errorNameAfter","errorBagOrder","symbolFields","runtime","arrayElem","arrayFields","arraySpecies","base","fields","methods","prototypeNames","abstract","abstractMethods","genericOf","loc"];
 const KEYS61: readonly string[] = ["id","name","type","mutable","tdz","initFlag","source"];
@@ -459,6 +459,11 @@ function encIrFunction(w: IrWriter, v: IrFunction): void {
     w.byte(1);
     w.str(v.sourceName);
   }
+  if (v.origin === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    encSrcLoc(w, v.origin);
+  }
   if (v.displayName === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -474,20 +479,20 @@ function encIrFunction(w: IrWriter, v: IrFunction): void {
     w.byte(1);
     w.bool(v.ownsPrototype);
   }
-  encT17(w, v.params);
+  encT18(w, v.params);
   encIrType(w, v.returnType);
-  encT19(w, v.locals);
+  encT20(w, v.locals);
   if (v.captures === undefined) w.byte(0);
   else {
     w.byte(1);
-    encT17(w, v.captures);
+    encT18(w, v.captures);
   }
   if (v.classCaptures === undefined) w.byte(0);
   else {
     w.byte(1);
-    encT20(w, v.classCaptures);
+    encT21(w, v.classCaptures);
   }
-  encT21(w, v.body);
+  encT22(w, v.body);
   encSrcLoc(w, v.loc);
   if (v.jsEntry === undefined) w.byte(0);
   else {
@@ -543,27 +548,28 @@ function encIrFunction(w: IrWriter, v: IrFunction): void {
 function decIrFunction(r: IrReader): IrFunction {
   const f0 = r.str();
   const f1 = r.tag(2, "IrFunction.sourceName") === 0 ? undefined : r.str();
-  const f2 = r.tag(2, "IrFunction.displayName") === 0 ? undefined : r.str();
-  const f3 = r.tag(2, "IrFunction.sourceText") === 0 ? undefined : r.str();
-  const f4 = r.tag(2, "IrFunction.ownsPrototype") === 0 ? undefined : (r.bool() as NonNullable<IrFunction["ownsPrototype"]>);
-  const f5 = decT17(r);
-  const f6 = decIrType(r);
-  const f7 = decT19(r);
-  const f8 = r.tag(2, "IrFunction.captures") === 0 ? undefined : decT17(r);
-  const f9 = r.tag(2, "IrFunction.classCaptures") === 0 ? undefined : decT20(r);
-  const f10 = decT21(r);
-  const f11 = decSrcLoc(r);
-  const f12 = r.tag(2, "IrFunction.jsEntry") === 0 ? undefined : r.str();
-  const f13 = r.tag(2, "IrFunction.boxesSource") === 0 ? undefined : (r.bool() as NonNullable<IrFunction["boxesSource"]>);
-  const f14 = r.tag(2, "IrFunction.tier") === 0 ? undefined : (r.str() as NonNullable<IrFunction["tier"]>);
-  const f15 = r.tag(2, "IrFunction.speculativeDispatch") === 0 ? undefined : r.bool();
-  const f16 = r.tag(2, "IrFunction.fastRead") === 0 ? undefined : (r.str() as NonNullable<IrFunction["fastRead"]>);
-  const f17 = r.tag(2, "IrFunction.plainLoops") === 0 ? undefined : (r.bool() as NonNullable<IrFunction["plainLoops"]>);
-  const f18 = r.tag(2, "IrFunction.async") === 0 ? undefined : (r.bool() as NonNullable<IrFunction["async"]>);
-  const f19 = r.tag(2, "IrFunction.generator") === 0 ? undefined : decT23(r);
-  const f20 = r.tag(2, "IrFunction.asyncCacheGlobal") === 0 ? undefined : r.str();
-  const f21 = r.tag(2, "IrFunction.asyncCycleCacheGlobal") === 0 ? undefined : r.str();
-  const o: IrFunction = { name: f0, ...(f1 !== undefined ? { sourceName: f1 } : {}), ...(f2 !== undefined ? { displayName: f2 } : {}), ...(f3 !== undefined ? { sourceText: f3 } : {}), ...(f4 !== undefined ? { ownsPrototype: f4 } : {}), params: f5, returnType: f6, locals: f7, ...(f8 !== undefined ? { captures: f8 } : {}), ...(f9 !== undefined ? { classCaptures: f9 } : {}), body: f10, loc: f11, ...(f12 !== undefined ? { jsEntry: f12 } : {}), ...(f13 !== undefined ? { boxesSource: f13 } : {}), ...(f14 !== undefined ? { tier: f14 } : {}), ...(f15 !== undefined ? { speculativeDispatch: f15 } : {}), ...(f16 !== undefined ? { fastRead: f16 } : {}), ...(f17 !== undefined ? { plainLoops: f17 } : {}), ...(f18 !== undefined ? { async: f18 } : {}), ...(f19 !== undefined ? { generator: f19 } : {}), ...(f20 !== undefined ? { asyncCacheGlobal: f20 } : {}), ...(f21 !== undefined ? { asyncCycleCacheGlobal: f21 } : {}) };
+  const f2 = r.tag(2, "IrFunction.origin") === 0 ? undefined : decSrcLoc(r);
+  const f3 = r.tag(2, "IrFunction.displayName") === 0 ? undefined : r.str();
+  const f4 = r.tag(2, "IrFunction.sourceText") === 0 ? undefined : r.str();
+  const f5 = r.tag(2, "IrFunction.ownsPrototype") === 0 ? undefined : (r.bool() as NonNullable<IrFunction["ownsPrototype"]>);
+  const f6 = decT18(r);
+  const f7 = decIrType(r);
+  const f8 = decT20(r);
+  const f9 = r.tag(2, "IrFunction.captures") === 0 ? undefined : decT18(r);
+  const f10 = r.tag(2, "IrFunction.classCaptures") === 0 ? undefined : decT21(r);
+  const f11 = decT22(r);
+  const f12 = decSrcLoc(r);
+  const f13 = r.tag(2, "IrFunction.jsEntry") === 0 ? undefined : r.str();
+  const f14 = r.tag(2, "IrFunction.boxesSource") === 0 ? undefined : (r.bool() as NonNullable<IrFunction["boxesSource"]>);
+  const f15 = r.tag(2, "IrFunction.tier") === 0 ? undefined : (r.str() as NonNullable<IrFunction["tier"]>);
+  const f16 = r.tag(2, "IrFunction.speculativeDispatch") === 0 ? undefined : r.bool();
+  const f17 = r.tag(2, "IrFunction.fastRead") === 0 ? undefined : (r.str() as NonNullable<IrFunction["fastRead"]>);
+  const f18 = r.tag(2, "IrFunction.plainLoops") === 0 ? undefined : (r.bool() as NonNullable<IrFunction["plainLoops"]>);
+  const f19 = r.tag(2, "IrFunction.async") === 0 ? undefined : (r.bool() as NonNullable<IrFunction["async"]>);
+  const f20 = r.tag(2, "IrFunction.generator") === 0 ? undefined : decT23(r);
+  const f21 = r.tag(2, "IrFunction.asyncCacheGlobal") === 0 ? undefined : r.str();
+  const f22 = r.tag(2, "IrFunction.asyncCycleCacheGlobal") === 0 ? undefined : r.str();
+  const o: IrFunction = { name: f0, ...(f1 !== undefined ? { sourceName: f1 } : {}), ...(f2 !== undefined ? { origin: f2 } : {}), ...(f3 !== undefined ? { displayName: f3 } : {}), ...(f4 !== undefined ? { sourceText: f4 } : {}), ...(f5 !== undefined ? { ownsPrototype: f5 } : {}), params: f6, returnType: f7, locals: f8, ...(f9 !== undefined ? { captures: f9 } : {}), ...(f10 !== undefined ? { classCaptures: f10 } : {}), body: f11, loc: f12, ...(f13 !== undefined ? { jsEntry: f13 } : {}), ...(f14 !== undefined ? { boxesSource: f14 } : {}), ...(f15 !== undefined ? { tier: f15 } : {}), ...(f16 !== undefined ? { speculativeDispatch: f16 } : {}), ...(f17 !== undefined ? { fastRead: f17 } : {}), ...(f18 !== undefined ? { plainLoops: f18 } : {}), ...(f19 !== undefined ? { async: f19 } : {}), ...(f20 !== undefined ? { generator: f20 } : {}), ...(f21 !== undefined ? { asyncCacheGlobal: f21 } : {}), ...(f22 !== undefined ? { asyncCycleCacheGlobal: f22 } : {}) };
   return o;
 }
 
@@ -897,13 +903,27 @@ function decT16(r: IrReader): NonNullable<IrModule["wasmUntranslated"]> {
   return out;
 }
 
-function encT17(w: IrWriter, v: NonNullable<IrFunction["params"]>): void {
+function encSrcLoc(w: IrWriter, v: SrcLoc): void {
+  w.keys(Object.keys(v), KEYS5);
+  w.file(v.file);
+  w.num(v.start);
+  w.num(v.end);
+}
+function decSrcLoc(r: IrReader): SrcLoc {
+  const f0 = r.str();
+  const f1 = r.num();
+  const f2 = r.num();
+  const o: SrcLoc = { file: f0, start: f1, end: f2 };
+  return o;
+}
+
+function encT18(w: IrWriter, v: NonNullable<IrFunction["params"]>): void {
   w.length(v.length);
   for (const item of v) {
     encIrParam(w, item);
   }
 }
-function decT17(r: IrReader): NonNullable<IrFunction["params"]> {
+function decT18(r: IrReader): NonNullable<IrFunction["params"]> {
   const length = r.length();
   const out: NonNullable<IrFunction["params"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decIrParam(r));
@@ -914,7 +934,7 @@ function encIrType(w: IrWriter, v: IrType): void {
   switch (v.kind) {
     case "array": {
       w.length(0);
-      w.keys(Object.keys(v), KEYS5);
+      w.keys(Object.keys(v), KEYS6);
       encIrType(w, v.elem);
       if (v.optionalElements === undefined) w.byte(0);
       else {
@@ -925,105 +945,105 @@ function encIrType(w: IrWriter, v: IrType): void {
     }
     case "bigint": {
       w.length(1);
-      w.keys(Object.keys(v), KEYS6);
+      w.keys(Object.keys(v), KEYS7);
       return;
     }
     case "bigintStats": {
       w.length(2);
-      w.keys(Object.keys(v), KEYS7);
+      w.keys(Object.keys(v), KEYS8);
       return;
     }
     case "bool": {
       w.length(3);
-      w.keys(Object.keys(v), KEYS8);
+      w.keys(Object.keys(v), KEYS9);
       return;
     }
     case "bytes": {
       w.length(4);
-      w.keys(Object.keys(v), KEYS9);
+      w.keys(Object.keys(v), KEYS10);
       w.str(v.elem);
       return;
     }
     case "caught": {
       w.length(5);
-      w.keys(Object.keys(v), KEYS10);
+      w.keys(Object.keys(v), KEYS11);
       return;
     }
     case "child": {
       w.length(6);
-      w.keys(Object.keys(v), KEYS11);
+      w.keys(Object.keys(v), KEYS12);
       return;
     }
     case "childStream": {
       w.length(7);
-      w.keys(Object.keys(v), KEYS12);
+      w.keys(Object.keys(v), KEYS13);
       return;
     }
     case "childWriter": {
       w.length(8);
-      w.keys(Object.keys(v), KEYS13);
+      w.keys(Object.keys(v), KEYS14);
       return;
     }
     case "classval": {
       w.length(9);
-      w.keys(Object.keys(v), KEYS14);
+      w.keys(Object.keys(v), KEYS15);
       w.str(v.className);
       return;
     }
     case "collectionIterator": {
       w.length(10);
-      w.keys(Object.keys(v), KEYS15);
+      w.keys(Object.keys(v), KEYS16);
       w.str(v.elem);
       return;
     }
     case "cryptoHash": {
       w.length(11);
-      w.keys(Object.keys(v), KEYS16);
+      w.keys(Object.keys(v), KEYS17);
       return;
     }
     case "cryptoHmac": {
       w.length(12);
-      w.keys(Object.keys(v), KEYS17);
+      w.keys(Object.keys(v), KEYS18);
       return;
     }
     case "date": {
       w.length(13);
-      w.keys(Object.keys(v), KEYS18);
+      w.keys(Object.keys(v), KEYS19);
       return;
     }
     case "dgramSocket": {
       w.length(14);
-      w.keys(Object.keys(v), KEYS19);
+      w.keys(Object.keys(v), KEYS20);
       return;
     }
     case "dir": {
       w.length(15);
-      w.keys(Object.keys(v), KEYS20);
+      w.keys(Object.keys(v), KEYS21);
       return;
     }
     case "dyn": {
       w.length(16);
-      w.keys(Object.keys(v), KEYS21);
+      w.keys(Object.keys(v), KEYS22);
       return;
     }
     case "f64": {
       w.length(17);
-      w.keys(Object.keys(v), KEYS22);
+      w.keys(Object.keys(v), KEYS23);
       return;
     }
     case "fileHandle": {
       w.length(18);
-      w.keys(Object.keys(v), KEYS23);
+      w.keys(Object.keys(v), KEYS24);
       return;
     }
     case "fsWatcher": {
       w.length(19);
-      w.keys(Object.keys(v), KEYS24);
+      w.keys(Object.keys(v), KEYS25);
       return;
     }
     case "func": {
       w.length(20);
-      w.keys(Object.keys(v), KEYS25);
+      w.keys(Object.keys(v), KEYS26);
       encT40(w, v.params);
       encIrType(w, v.ret);
       if (v.rest === undefined) w.byte(0);
@@ -1050,7 +1070,7 @@ function encIrType(w: IrWriter, v: IrType): void {
     }
     case "generator": {
       w.length(21);
-      w.keys(Object.keys(v), KEYS26);
+      w.keys(Object.keys(v), KEYS27);
       if (v.async === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -1063,165 +1083,165 @@ function encIrType(w: IrWriter, v: IrType): void {
     }
     case "http2Session": {
       w.length(22);
-      w.keys(Object.keys(v), KEYS27);
+      w.keys(Object.keys(v), KEYS28);
       return;
     }
     case "http2Stream": {
       w.length(23);
-      w.keys(Object.keys(v), KEYS28);
+      w.keys(Object.keys(v), KEYS29);
       return;
     }
     case "httpClientReq": {
       w.length(24);
-      w.keys(Object.keys(v), KEYS29);
+      w.keys(Object.keys(v), KEYS30);
       return;
     }
     case "httpReq": {
       w.length(25);
-      w.keys(Object.keys(v), KEYS30);
+      w.keys(Object.keys(v), KEYS31);
       return;
     }
     case "httpRes": {
       w.length(26);
-      w.keys(Object.keys(v), KEYS31);
+      w.keys(Object.keys(v), KEYS32);
       return;
     }
     case "jsval": {
       w.length(27);
-      w.keys(Object.keys(v), KEYS32);
+      w.keys(Object.keys(v), KEYS33);
       return;
     }
     case "map": {
       w.length(28);
-      w.keys(Object.keys(v), KEYS33);
+      w.keys(Object.keys(v), KEYS34);
       encIrType(w, v.key);
       encIrType(w, v.value);
       return;
     }
     case "mkdtempResult": {
       w.length(29);
-      w.keys(Object.keys(v), KEYS34);
+      w.keys(Object.keys(v), KEYS35);
       return;
     }
     case "moduleNs": {
       w.length(30);
-      w.keys(Object.keys(v), KEYS35);
+      w.keys(Object.keys(v), KEYS36);
       w.str(v.moduleId);
       return;
     }
     case "netServer": {
       w.length(31);
-      w.keys(Object.keys(v), KEYS36);
+      w.keys(Object.keys(v), KEYS37);
       return;
     }
     case "netSocket": {
       w.length(32);
-      w.keys(Object.keys(v), KEYS37);
+      w.keys(Object.keys(v), KEYS38);
       return;
     }
     case "nullT": {
       w.length(33);
-      w.keys(Object.keys(v), KEYS38);
+      w.keys(Object.keys(v), KEYS39);
       return;
     }
     case "object": {
       w.length(34);
-      w.keys(Object.keys(v), KEYS39);
+      w.keys(Object.keys(v), KEYS40);
       w.str(v.className);
       return;
     }
     case "procStream": {
       w.length(35);
-      w.keys(Object.keys(v), KEYS40);
+      w.keys(Object.keys(v), KEYS41);
       return;
     }
     case "promise": {
       w.length(36);
-      w.keys(Object.keys(v), KEYS41);
+      w.keys(Object.keys(v), KEYS42);
       encIrType(w, v.inner);
       return;
     }
     case "record": {
       w.length(37);
-      w.keys(Object.keys(v), KEYS42);
+      w.keys(Object.keys(v), KEYS43);
       w.str(v.shapeId);
       return;
     }
     case "regex": {
       w.length(38);
-      w.keys(Object.keys(v), KEYS43);
+      w.keys(Object.keys(v), KEYS44);
       return;
     }
     case "searchParams": {
       w.length(39);
-      w.keys(Object.keys(v), KEYS44);
+      w.keys(Object.keys(v), KEYS45);
       return;
     }
     case "secureCtx": {
       w.length(40);
-      w.keys(Object.keys(v), KEYS45);
+      w.keys(Object.keys(v), KEYS46);
       return;
     }
     case "set": {
       w.length(41);
-      w.keys(Object.keys(v), KEYS46);
+      w.keys(Object.keys(v), KEYS47);
       encIrType(w, v.elem);
       return;
     }
     case "spawnRes": {
       w.length(42);
-      w.keys(Object.keys(v), KEYS47);
+      w.keys(Object.keys(v), KEYS48);
       return;
     }
     case "statWatcher": {
       w.length(43);
-      w.keys(Object.keys(v), KEYS48);
+      w.keys(Object.keys(v), KEYS49);
       return;
     }
     case "stats": {
       w.length(44);
-      w.keys(Object.keys(v), KEYS49);
+      w.keys(Object.keys(v), KEYS50);
       return;
     }
     case "string": {
       w.length(45);
-      w.keys(Object.keys(v), KEYS50);
+      w.keys(Object.keys(v), KEYS51);
       return;
     }
     case "symbol": {
       w.length(46);
-      w.keys(Object.keys(v), KEYS51);
+      w.keys(Object.keys(v), KEYS52);
       return;
     }
     case "testCtx": {
       w.length(47);
-      w.keys(Object.keys(v), KEYS52);
+      w.keys(Object.keys(v), KEYS53);
       return;
     }
     case "undefinedT": {
       w.length(48);
-      w.keys(Object.keys(v), KEYS53);
+      w.keys(Object.keys(v), KEYS54);
       return;
     }
     case "union": {
       w.length(49);
-      w.keys(Object.keys(v), KEYS54);
+      w.keys(Object.keys(v), KEYS55);
       w.str(v.unionId);
       return;
     }
     case "url": {
       w.length(50);
-      w.keys(Object.keys(v), KEYS55);
+      w.keys(Object.keys(v), KEYS56);
       return;
     }
     case "void": {
       w.length(51);
-      w.keys(Object.keys(v), KEYS56);
+      w.keys(Object.keys(v), KEYS57);
       return;
     }
     case "watchEvents": {
       w.length(52);
-      w.keys(Object.keys(v), KEYS57);
+      w.keys(Object.keys(v), KEYS58);
       return;
     }
   }
@@ -1468,57 +1488,43 @@ function decIrType(r: IrReader): IrType {
   throw new Error("IR codec: invalid IrType kind");
 }
 
-function encT19(w: IrWriter, v: NonNullable<IrFunction["locals"]>): void {
+function encT20(w: IrWriter, v: NonNullable<IrFunction["locals"]>): void {
   w.length(v.length);
   for (const item of v) {
     encIrLocal(w, item);
   }
 }
-function decT19(r: IrReader): NonNullable<IrFunction["locals"]> {
+function decT20(r: IrReader): NonNullable<IrFunction["locals"]> {
   const length = r.length();
   const out: NonNullable<IrFunction["locals"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decIrLocal(r));
   return out;
 }
 
-function encT20(w: IrWriter, v: NonNullable<IrFunction["classCaptures"]>): void {
+function encT21(w: IrWriter, v: NonNullable<IrFunction["classCaptures"]>): void {
   w.length(v.length);
   for (const item of v) {
     encT42(w, item);
   }
 }
-function decT20(r: IrReader): NonNullable<IrFunction["classCaptures"]> {
+function decT21(r: IrReader): NonNullable<IrFunction["classCaptures"]> {
   const length = r.length();
   const out: NonNullable<IrFunction["classCaptures"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decT42(r));
   return out;
 }
 
-function encT21(w: IrWriter, v: NonNullable<IrFunction["body"]>): void {
+function encT22(w: IrWriter, v: NonNullable<IrFunction["body"]>): void {
   w.length(v.length);
   for (const item of v) {
     encIrStmt(w, item);
   }
 }
-function decT21(r: IrReader): NonNullable<IrFunction["body"]> {
+function decT22(r: IrReader): NonNullable<IrFunction["body"]> {
   const length = r.length();
   const out: NonNullable<IrFunction["body"]>[number][] = [];
   for (let i = 0; i < length; i++) out.push(decIrStmt(r));
   return out;
-}
-
-function encSrcLoc(w: IrWriter, v: SrcLoc): void {
-  w.keys(Object.keys(v), KEYS58);
-  w.file(v.file);
-  w.num(v.start);
-  w.num(v.end);
-}
-function decSrcLoc(r: IrReader): SrcLoc {
-  const f0 = r.str();
-  const f1 = r.num();
-  const f2 = r.num();
-  const o: SrcLoc = { file: f0, start: f1, end: f2 };
-  return o;
 }
 
 function encT23(w: IrWriter, v: NonNullable<IrFunction["generator"]>): void {
@@ -1565,7 +1571,7 @@ function encIrClassDef(w: IrWriter, v: IrClassDef): void {
   if (v.localCaptures === undefined) w.byte(0);
   else {
     w.byte(1);
-    encT17(w, v.localCaptures);
+    encT18(w, v.localCaptures);
   }
   if (v.localBaseCapture === undefined) w.byte(0);
   else {
@@ -1688,7 +1694,7 @@ function encIrClassDef(w: IrWriter, v: IrClassDef): void {
 }
 function decIrClassDef(r: IrReader): IrClassDef {
   const f0 = r.str();
-  const f1 = r.tag(2, "IrModule.classes[].localCaptures") === 0 ? undefined : decT17(r);
+  const f1 = r.tag(2, "IrModule.classes[].localCaptures") === 0 ? undefined : decT18(r);
   const f2 = r.tag(2, "IrModule.classes[].localBaseCapture") === 0 ? undefined : r.num();
   const f3 = r.tag(2, "IrModule.classes[].baseValueGlobal") === 0 ? undefined : r.str();
   const f4 = r.tag(2, "IrModule.classes[].jsName") === 0 ? undefined : r.str();
@@ -2174,7 +2180,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
         w.byte(1);
         encT8(w, v.labels);
       }
-      encT21(w, v.body);
+      encT22(w, v.body);
       encSrcLoc(w, v.loc);
       return;
     }
@@ -2212,7 +2218,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     case "doWhile": {
       w.length(9);
       w.keys(Object.keys(v), KEYS84);
-      encT21(w, v.body);
+      encT22(w, v.body);
       encIrExpr(w, v.cond);
       if (v.labels === undefined) w.byte(0);
       else {
@@ -2272,7 +2278,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
         w.byte(1);
         encIrStmt(w, v.update);
       }
-      encT21(w, v.body);
+      encT22(w, v.body);
       if (v.labels === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2286,7 +2292,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
       w.keys(Object.keys(v), KEYS88);
       w.str(v.localId);
       encIrExpr(w, v.iterable);
-      encT21(w, v.body);
+      encT22(w, v.body);
       if (v.labels === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2305,11 +2311,11 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
       w.length(15);
       w.keys(Object.keys(v), KEYS90);
       encIrExpr(w, v.cond);
-      encT21(w, v.then);
+      encT22(w, v.then);
       if (v.else_ === null) w.byte(0);
       else {
         w.byte(1);
-        encT21(w, v.else_);
+        encT22(w, v.else_);
       }
       encSrcLoc(w, v.loc);
       return;
@@ -2407,11 +2413,11 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     case "tryCatch": {
       w.length(24);
       w.keys(Object.keys(v), KEYS99);
-      encT21(w, v.tryBody);
+      encT22(w, v.tryBody);
       if (v.catchBody === null) w.byte(0);
       else {
         w.byte(1);
-        encT21(w, v.catchBody);
+        encT22(w, v.catchBody);
       }
       if (v.catchLocalId === null) w.byte(0);
       else {
@@ -2426,7 +2432,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
       if (v.finallyBody === null) w.byte(0);
       else {
         w.byte(1);
-        encT21(w, v.finallyBody);
+        encT22(w, v.finallyBody);
       }
       if (v.suppressFinallyErrors === undefined) w.byte(0);
       else {
@@ -2452,7 +2458,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
       w.length(26);
       w.keys(Object.keys(v), KEYS101);
       encIrExpr(w, v.cond);
-      encT21(w, v.body);
+      encT22(w, v.body);
       if (v.labels === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2507,7 +2513,7 @@ function decIrStmt(r: IrReader): IrStmt {
     }
     case 5: {
       const f0 = r.tag(2, "IrFunction.body[]<block>.labels") === 0 ? undefined : decT8(r);
-      const f1 = decT21(r);
+      const f1 = decT22(r);
       const f2 = decSrcLoc(r);
       const o: Extract<IrStmt, { kind: "block" }> = { kind: "block", ...(f0 !== undefined ? { labels: f0 } : {}), body: f1, loc: f2 };
       return o;
@@ -2533,7 +2539,7 @@ function decIrStmt(r: IrReader): IrStmt {
       return o;
     }
     case 9: {
-      const f0 = decT21(r);
+      const f0 = decT22(r);
       const f1 = decIrExpr(r);
       const f2 = r.tag(2, "IrFunction.body[]<doWhile>.labels") === 0 ? undefined : decT8(r);
       const f3 = decSrcLoc(r);
@@ -2562,7 +2568,7 @@ function decIrStmt(r: IrReader): IrStmt {
       const f0 = r.tag(2, "IrFunction.body[]<for>.init") === 0 ? null : decIrStmt(r);
       const f1 = r.tag(2, "IrFunction.body[]<for>.cond") === 0 ? null : decIrExpr(r);
       const f2 = r.tag(2, "IrFunction.body[]<for>.update") === 0 ? null : decIrStmt(r);
-      const f3 = decT21(r);
+      const f3 = decT22(r);
       const f4 = r.tag(2, "IrFunction.body[]<for>.labels") === 0 ? undefined : decT8(r);
       const f5 = decSrcLoc(r);
       const o: Extract<IrStmt, { kind: "for" }> = { kind: "for", init: f0, cond: f1, update: f2, body: f3, ...(f4 !== undefined ? { labels: f4 } : {}), loc: f5 };
@@ -2571,7 +2577,7 @@ function decIrStmt(r: IrReader): IrStmt {
     case 13: {
       const f0 = r.str();
       const f1 = decIrExpr(r);
-      const f2 = decT21(r);
+      const f2 = decT22(r);
       const f3 = r.tag(2, "IrFunction.body[]<forOf>.labels") === 0 ? undefined : decT8(r);
       const f4 = decSrcLoc(r);
       const o: Extract<IrStmt, { kind: "forOf" }> = { kind: "forOf", localId: f0, iterable: f1, body: f2, ...(f3 !== undefined ? { labels: f3 } : {}), loc: f4 };
@@ -2584,8 +2590,8 @@ function decIrStmt(r: IrReader): IrStmt {
     }
     case 15: {
       const f0 = decIrExpr(r);
-      const f1 = decT21(r);
-      const f2 = r.tag(2, "IrFunction.body[]<if>.else_") === 0 ? null : decT21(r);
+      const f1 = decT22(r);
+      const f2 = r.tag(2, "IrFunction.body[]<if>.else_") === 0 ? null : decT22(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrStmt, { kind: "if" }> = { kind: "if", cond: f0, then: f1, else_: f2, loc: f3 };
       return o;
@@ -2653,11 +2659,11 @@ function decIrStmt(r: IrReader): IrStmt {
       return o;
     }
     case 24: {
-      const f0 = decT21(r);
-      const f1 = r.tag(2, "IrFunction.body[]<tryCatch>.catchBody") === 0 ? null : decT21(r);
+      const f0 = decT22(r);
+      const f1 = r.tag(2, "IrFunction.body[]<tryCatch>.catchBody") === 0 ? null : decT22(r);
       const f2 = r.tag(2, "IrFunction.body[]<tryCatch>.catchLocalId") === 0 ? null : r.str();
       const f3 = r.tag(2, "IrFunction.body[]<tryCatch>.dropFinallyErrors") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrStmt, { kind: "tryCatch" }>["dropFinallyErrors"]>);
-      const f4 = r.tag(2, "IrFunction.body[]<tryCatch>.finallyBody") === 0 ? null : decT21(r);
+      const f4 = r.tag(2, "IrFunction.body[]<tryCatch>.finallyBody") === 0 ? null : decT22(r);
       const f5 = r.tag(2, "IrFunction.body[]<tryCatch>.suppressFinallyErrors") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrStmt, { kind: "tryCatch" }>["suppressFinallyErrors"]>);
       const f6 = decSrcLoc(r);
       const o: Extract<IrStmt, { kind: "tryCatch" }> = { kind: "tryCatch", tryBody: f0, catchBody: f1, catchLocalId: f2, ...(f3 !== undefined ? { dropFinallyErrors: f3 } : {}), finallyBody: f4, ...(f5 !== undefined ? { suppressFinallyErrors: f5 } : {}), loc: f6 };
@@ -2672,7 +2678,7 @@ function decIrStmt(r: IrReader): IrStmt {
     }
     case 26: {
       const f0 = decIrExpr(r);
-      const f1 = decT21(r);
+      const f1 = decT22(r);
       const f2 = r.tag(2, "IrFunction.body[]<while>.labels") === 0 ? undefined : decT8(r);
       const f3 = decSrcLoc(r);
       const o: Extract<IrStmt, { kind: "while" }> = { kind: "while", cond: f0, body: f1, ...(f2 !== undefined ? { labels: f2 } : {}), loc: f3 };
@@ -3845,7 +3851,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     case "seqExpr": {
       w.length(71);
       w.keys(Object.keys(v), KEYS179);
-      encT21(w, v.stmts);
+      encT22(w, v.stmts);
       encIrExpr(w, v.result);
       if (v.generatorDelegate === undefined) w.byte(0);
       else {
@@ -4771,7 +4777,7 @@ function decIrExpr(r: IrReader): IrExpr {
       return o;
     }
     case 71: {
-      const f0 = decT21(r);
+      const f0 = decT22(r);
       const f1 = decIrExpr(r);
       const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<seqExpr>.generatorDelegate") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "seqExpr" }>["generatorDelegate"]>);
       const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<seqExpr>.diverges") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "seqExpr" }>["diverges"]>);
@@ -5333,11 +5339,11 @@ function encT81(w: IrWriter, v: NonNullable<NonNullable<Extract<IrStmt, { kind: 
     w.byte(1);
     encIrExpr(w, v.test);
   }
-  encT21(w, v.body);
+  encT22(w, v.body);
 }
 function decT81(r: IrReader): NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]> {
   const f0 = r.tag(2, "IrFunction.body[]<switch>.cases[].test") === 0 ? null : decIrExpr(r);
-  const f1 = decT21(r);
+  const f1 = decT22(r);
   const o: NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]> = { test: f0, body: f1 };
   return o;
 }

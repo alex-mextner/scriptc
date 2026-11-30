@@ -2404,6 +2404,12 @@ export interface IrFunction {
   name: string;
   /** Source function name for native error stack frames. */
   sourceName?: string;
+  /** The source function whose code a function the compiler made runs,
+   * when that is not the function's own location: a lone array call's loop
+   * stands in its inlined callback. Its artifact origin names this
+   * declaration; `loc`, its debug position and its certificate binding stay
+   * its own. */
+  origin?: SrcLoc;
   /** The function's JavaScript `name` when it differs from sourceName: an
    * object literal's method. Present only in modules that box function
    * values into checked values (function-names.ts). */

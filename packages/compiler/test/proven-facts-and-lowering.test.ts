@@ -1402,6 +1402,36 @@ export function run(text: string): number {
   }
 });
 
+test("a lone array call's loop names its inlined callback's declaration as its origin", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-loop-origin-"));
+  try {
+    const callback = "(x) => x * 2";
+    const call = `xs.map(${callback})`;
+    const source = `export function run(xs: number[]): number[] {\n  return ${call};\n}\n`;
+    const entry = join(dir, "main.ts");
+    await writeFile(entry, source);
+    const output = join(dir, "out.ll");
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: output,
+      outputKind: "llvm",
+      keepExports: true,
+      artifactOrigins: true,
+    });
+    if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
+    const llvm = await readFile(output, "utf8");
+    const prefix = `; scriptc.origin.v1 ${Buffer.from("main.ts").toString("base64url")} ${blake3Hex(source)}`;
+    const span = (text: string) => `${source.indexOf(text)} ${source.indexOf(text) + text.length}`;
+    // The loop runs the callback's code: its origin is the callback's
+    // declaration, never the call expression, which declares nothing.
+    expect(llvm).toMatch(
+      new RegExp(`^${prefix} ${span(callback)}\\ndefine [^\\n]*@sc_b?f__x25_arr_loop_`, "m"),
+    );
+    expect(llvm).not.toContain(`${prefix} ${span(call)}\n`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 test("UInt64 ternary arms release their own boxed inputs before the scalar join", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-u64-ternary-"));
   try {

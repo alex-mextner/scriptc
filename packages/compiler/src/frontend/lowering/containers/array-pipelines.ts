@@ -637,8 +637,9 @@ interface Plan {
   risky: boolean;
   /** How the loop inlines callbacks, when not by their effect summaries. */
   inline?: InlineTarget;
-  /** Stack frame name of the loop: the inlined callback's, for a lone call. */
-  frame?: string;
+  /** The inlined callback of a lone call: the loop stands in its stack frame
+   * (`name`) and names its declaration as the loop's origin. */
+  frame?: { name: string; origin: SrcLoc };
 }
 
 /** Fuse chains of array-HOF helper calls into one loop.
@@ -865,13 +866,16 @@ class PipelineFusion {
     const callbacks = chainCallbacks(chain);
     if (!callbacks) return null;
     const inline = this.stableTarget(fn);
-    let frame: string | undefined;
+    let frame: { name: string; origin: SrcLoc } | undefined;
     for (const stage of callbacks) {
       for (const arg of [stage.slow, stage.fast]) {
         if (!arg) continue;
         const target = inline(arg);
         if (!target) return null;
-        frame ??= target.sourceName;
+        frame ??=
+          target.sourceName === undefined
+            ? undefined
+            : { name: target.sourceName, origin: target.loc };
       }
     }
     return {
@@ -1036,8 +1040,12 @@ class PipelineFusion {
       name = keyedHelperName(this.lowerer, plan.inline ? "%arr.loop" : "%arr.fused", built.key);
       this.helpers.set(built.key, name);
       const helper: IrFunction = { ...built.fn, name };
-      // A lone call's loop stands in the inlined callback's stack frame.
-      if (plan.frame !== undefined) helper.sourceName = plan.frame;
+      // A lone call's loop stands in the inlined callback's stack frame, and
+      // runs that callback's declared code.
+      if (plan.frame !== undefined) {
+        helper.sourceName = plan.frame.name;
+        helper.origin = plan.frame.origin;
+      }
       this.added.push(helper);
     }
     return {

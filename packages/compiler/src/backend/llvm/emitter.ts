@@ -7645,11 +7645,12 @@ export class LlEmitter {
   }
   private sourceOrigin(fn: IrFunction): string | undefined {
     const positions = this.writtenPositions;
-    const source = positions?.text(fn.loc.file);
-    if (positions === null || source === undefined || !fn.sourceName || fn.loc.start < 0) return;
+    const loc = fn.origin ?? fn.loc;
+    const source = positions?.text(loc.file);
+    if (positions === null || source === undefined || !fn.sourceName || loc.start < 0) return;
     // The span as written: the function's own declaration in the file a
     // checker read, whatever the build rewrote inside it.
-    const { file, start, end } = positions.span(fn.loc);
+    const { file, start, end } = positions.span(loc);
     if (start >= end || end > source.length) return;
     let origin = this.originModules.get(file);
     if (origin === undefined) {
