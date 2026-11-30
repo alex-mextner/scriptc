@@ -2315,8 +2315,9 @@ export class LlEmitter {
    * immortal once initialized: their reads need no reference counting. */
   readonly immortalGlobals: ReadonlySet<string>;
   /** Module bindings declared UInt64 (contract types) that hold a UInt64
-   * whenever they hold a value (uint64-values.ts findUInt64Globals). */
-  readonly uint64Globals: ReadonlySet<string>;
+   * whenever they hold a value, each with its literal's word when its one
+   * store is a literal (uint64-values.ts findUInt64Globals). */
+  readonly uint64Globals: ReadonlyMap<string, bigint | null>;
   /** ProgramLifetime hierarchy roots (contract types): their instances are
    * immortal from construction (classes.ts programLifetimeClass). */
   readonly programLifetime: ReadonlySet<string>;
@@ -2736,7 +2737,9 @@ export class LlEmitter {
     this.int32Abis = int32AbisMap;
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.uint64Globals =
-      this.debug === null ? findUInt64Globals(mod, this.nodeIndex) : new Set<string>();
+      this.debug === null
+        ? findUInt64Globals(mod, this.nodeIndex)
+        : new Map<string, bigint | null>();
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
     this.finalFields = analyzeFinalFields(mod, false, dynamicStores, this.nodeIndex);
     this.sizeType = options.pointerBits === 32 ? "i32" : "i64";

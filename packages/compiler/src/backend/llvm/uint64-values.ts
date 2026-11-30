@@ -155,8 +155,13 @@ export function u64Const(value: bigint): string {
  * so the declaration alone proves nothing: it must be immutable, and its one
  * write in the program must store a UInt64 (a literal in range, or a
  * narrowing). Reads that can run before that write carry the frontend's
- * initialization flag or TDZ sentinel, and those bindings are left out. */
-export function findUInt64Globals(mod: IrModule, nodes: IrNodeIndex): Set<string> {
+ * initialization flag or TDZ sentinel, and those bindings are left out.
+ *
+ * Each binding maps to its word when that one write stores a literal: every
+ * read sees that literal, so emitUInt64 uses the word where a word is wanted
+ * instead of loading and unboxing the BigInt. The initializer still stores
+ * the BigInt, and every other read loads it. A narrowing maps to null. */
+export function findUInt64Globals(mod: IrModule, nodes: IrNodeIndex): Map<string, bigint | null> {
   const declared = new Set<string>();
   // The contract records a module binding as `\0<global id>`.
   for (const key of mod.contracts?.uint64Locals ?? [])
@@ -171,13 +176,20 @@ export function findUInt64Globals(mod: IrModule, nodes: IrNodeIndex): Set<string
       g.type.kind === "bigint"
     )
       candidates.add(g.id);
-  if (candidates.size === 0) return candidates;
+  if (candidates.size === 0) return new Map();
   const writes = new Map<string, number>();
-  const held = new Set<string>();
+  const held = new Map<string, bigint | null>();
   const write = (id: string, value: IrExpr | null): void => {
     if (!candidates.has(id)) return;
     writes.set(id, (writes.get(id) ?? 0) + 1);
-    if (value !== null && isUInt64Value(value, () => null)) held.add(id);
+    // A literal is a UInt64 exactly when it is in range (ir/uint64-trees.ts).
+    const word = value === null ? null : bigintLiteralValue(value);
+    if (
+      word !== null
+        ? word >= 0n && word <= U64_MAX
+        : value !== null && isUInt64Value(value, () => null)
+    )
+      held.set(id, word);
     else held.delete(id);
   };
   const scan = nodes.scan(LOCAL_BINDING_KINDS);
@@ -190,8 +202,8 @@ export function findUInt64Globals(mod: IrModule, nodes: IrNodeIndex): Set<string
         write(node.localId, null);
     });
   }
-  for (const id of candidates) if (writes.get(id) !== 1 || !held.has(id)) candidates.delete(id);
-  return candidates;
+  for (const id of held.keys()) if (writes.get(id) !== 1) held.delete(id);
+  return held;
 }
 
 /** Local bindings of `fn` stored as unboxed `i64` slots. */
@@ -611,7 +623,8 @@ function emitUInt64Arm(host: LlvmEmitterContext, expr: IrExpr): string {
  * A module binding that always holds a UInt64 (findUInt64Globals) is a leaf
  * here too. It is stored as a BigInt, so it is no UInt64 expression
  * elsewhere (isUInt64Expr), but its low 64 bits are its value: a tree over
- * it is evaluated in 64 bits and allocates nothing. */
+ * it is evaluated in 64 bits and allocates nothing. One whose one store is a
+ * literal is that literal's word, and its read loads nothing. */
 export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
   const B = host.B;
   const leaf = (node: IrExpr): UInt64Mode | null =>
@@ -631,6 +644,9 @@ export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
         B.line(`${val} = load i64, ptr %${mangleLocal(e.localId)}`);
         return val;
       }
+      // A module constant stored from a literal (findUInt64Globals).
+      const word = host.uint64Globals.get(e.localId);
+      if (typeof word === "bigint") return u64Const(word);
       break;
     }
     case "assignExpr": {

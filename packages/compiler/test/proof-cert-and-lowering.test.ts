@@ -762,7 +762,9 @@ test("UInt64 ternary arms release their own boxed inputs before the scalar join"
     const entry = join(dir, "main.ts");
     await writeFile(
       join(dir, "tag.ts"),
-      'import type { UInt64 } from "@scriptc/types"; export const tag: UInt64 = 0x7ff1000000000000n;',
+      // A narrowed binding holds a UInt64 but has no literal word, so each
+      // arm still reads its BigInt and releases it.
+      'import type { UInt64 } from "@scriptc/types"; export const tag: UInt64 = BigInt.asUintN(64, 0x7ff1000000000000n);',
     );
     await writeFile(
       entry,
@@ -851,6 +853,46 @@ console.log(String(halfMoving()));`,
     const ran = spawnSync(binary, [], { encoding: "utf8" });
     expect(ran.status).toBe(0);
     expect(ran.stdout).toBe(`${0x7ff1000000000000n / 2n} 0\n0\n`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a UInt64 module constant stored once from a literal is its word where a word is wanted", async () => {
+  // The program is the corpus differential (tests/corpus/uint64-literal-module-constants),
+  // which pins that it prints what Node prints; this pins its word reads.
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-u64-literal-word-"));
+  try {
+    const entry = join(repoRoot, "tests", "corpus", "uint64-literal-module-constants", "main.ts");
+    const outPath = join(dir, "main.ll");
+    const ir = await compile(entry, { outDir: dir, outputKind: "llvm", outPath });
+    if (!ir.ok) throw new Error(ir.diagnostics.map((d) => d.message).join("\n"));
+    const ll = await readFile(outPath, "utf8");
+    // Zero and 2^64 - 1 are their words: the word entries load no binding
+    // and retain, unbox and release nothing. The tree over them stays in
+    // 64 bits.
+    const digits = extractFn(ll, "digits\\.i32");
+    const wrap = extractFn(ll, "wrap\\.i32");
+    expect(digits).toContain("mul i64");
+    expect(wrap).toContain("shl i64");
+    for (const fn of [digits, wrap]) {
+      expect(fn).not.toMatch(/@sc_g_\w*U64_(?:ZERO|MASK)\b/);
+      expect(fn).not.toContain("@scr_bigint_retain_v");
+      expect(fn).not.toContain("@scr_bigint_to_u64");
+      expect(fn).not.toContain("@scr_bigint_release");
+    }
+    // A negative or wider literal, a narrowing and a binding assigned again
+    // have no word: each read unboxes the BigInt its binding holds.
+    for (const name of ["halfNeg", "halfWide", "halfNarrow", "halfMoving"])
+      expect(extractFn(ll, `${name}\\.i32`)).toContain("@scr_bigint_to_u64");
+    // The narrowing still holds a UInt64, so its division stays in 64 bits.
+    expect(extractFn(ll, "halfNarrow\\.i32")).toContain("udiv i64");
+    // A read that wants the BigInt loads the one the initializer stored:
+    // the binding keeps its boxed form.
+    const mask = extractFn(ll, "mask");
+    expect(mask).toMatch(/load ptr, ptr @sc_g_\w*U64_MASK\b/);
+    expect(mask).not.toContain("@scr_bigint_from_mag64");
+    expect(ll).toMatch(/store ptr [^,\n]+, ptr @sc_g_\w*U64_MASK\b/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

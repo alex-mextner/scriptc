@@ -908,3 +908,107 @@ test("a probeFire D prototype carries exact uint8_t/uint32_t/uint64_t/char* wire
   };
   expect(JSON.stringify(validateModule(unknownType))).toContain('wire type \\"int\\"');
 });
+
+test("a UInt64 module binding is its literal's word only where its one store is an in-range literal", () => {
+  const neg = (value: IrExpr): IrExpr => ({
+    kind: "libCall",
+    fn: "bigint.neg",
+    args: [value],
+    type: BIGINT_T,
+    loc,
+  });
+  const store = (id: string, value: IrExpr): IrStmt => ({
+    kind: "assign",
+    localId: `%g.${id}`,
+    value,
+    loc,
+  });
+  const call = (callee: string): IrStmt => ({
+    kind: "exprStmt",
+    expr: { kind: "call", callee, args: [], type: BIGINT_T, loc },
+    loc,
+  });
+  const reader = (name: string, id: string): IrFunction => ({
+    name,
+    params: [],
+    locals: [],
+    returnType: BIGINT_T,
+    body: [{ kind: "return", value: ref(`%g.${id}`, BIGINT_T), loc }],
+    loc,
+  });
+  const global = (id: string, extra: object = {}) => ({
+    id: `%g.${id}`,
+    name: id,
+    type: BIGINT_T,
+    mutable: false,
+    ...extra,
+  });
+  const ids = ["ZERO", "MAX", "NEG", "WIDE", "NARROW", "TWICE", "MUT", "LATE", "PLAIN"];
+  const main: IrFunction = {
+    name: "main",
+    params: [],
+    locals: [],
+    returnType: VOID,
+    body: [
+      store("ZERO", bigLit("0")),
+      store("MAX", bigLit("18446744073709551615")),
+      store("NEG", neg(bigLit("1"))),
+      store("WIDE", bigLit("18446744073709551616")),
+      store("NARROW", {
+        kind: "libCall",
+        fn: "bigint.asUintN",
+        args: [num(64), neg(bigLit("1"))],
+        type: BIGINT_T,
+        loc,
+      }),
+      store("TWICE", bigLit("1")),
+      store("TWICE", bigLit("2")),
+      store("MUT", bigLit("3")),
+      { kind: "assign", localId: "%g.LATE", value: bigLit("4"), initializes: true, loc },
+      { kind: "assign", localId: "%g.LATE_SET", value: bool(true), loc },
+      store("PLAIN", bigLit("5")),
+      ...ids.map((id) => call(`word${id}`)),
+      call("show"),
+      { kind: "return", value: null, loc },
+    ],
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [main, reader("show", "MAX"), ...ids.map((id) => reader(`word${id}`, id))],
+    globals: [
+      ...["ZERO", "MAX", "NEG", "WIDE", "NARROW", "TWICE", "PLAIN"].map((id) => global(id)),
+      global("MUT", { mutable: true }),
+      global("LATE", { initFlag: "%g.LATE_SET" }),
+      { id: "%g.LATE_SET", name: "LATE_SET", type: BOOL, mutable: true },
+    ],
+    contracts: {
+      uint64Returns: ids.map((id) => `word${id}`),
+      // PLAIN is a bigint the contract does not declare UInt64.
+      uint64Locals: ids.filter((id) => id !== "PLAIN").map((id) => `\0%g.${id}`),
+    },
+  };
+  expect(validateModule(mod)).toEqual([]);
+  const ll = emitLlvmModule(mod);
+  const wordEntry = (id: string): string => {
+    const start = ll.search(new RegExp(`define internal i64 @sc_b?f_word${id}\\.i32\\(`));
+    expect(start).toBeGreaterThanOrEqual(0);
+    return ll.slice(start, ll.indexOf("\n}\n", start));
+  };
+  // Zero and 2^64 - 1, each stored once into an immutable binding: the word
+  // entry loads no binding and calls no BigInt runtime.
+  for (const id of ["ZERO", "MAX"]) {
+    expect(wordEntry(id)).not.toContain(`@sc_g_${id}`);
+    expect(wordEntry(id)).not.toContain("@scr_bigint_");
+  }
+  // A negative or wider literal, a narrowing, a second store, a mutable
+  // binding, one whose reads may run before its store, and an undeclared
+  // bigint have no word: each read unboxes the BigInt.
+  for (const id of ["NEG", "WIDE", "NARROW", "TWICE", "MUT", "LATE", "PLAIN"])
+    expect(wordEntry(id)).toContain("@scr_bigint_to_u64");
+  // A read that wants the BigInt loads the one the initializer stored.
+  expect(ll).toMatch(/define internal ptr @sc_b?f_show\([^\n]*\{[\s\S]*?load ptr, ptr @sc_g_MAX\b/);
+  expect(ll).toMatch(/store ptr [^,\n]+, ptr @sc_g_MAX\b/);
+});

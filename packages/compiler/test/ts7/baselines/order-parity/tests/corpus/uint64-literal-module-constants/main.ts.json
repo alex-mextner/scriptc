@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/uint64-literal-module-constants/words.ts",
+  "<repo>/tests/corpus/uint64-literal-module-constants/main.ts"
+ ],
+ "diags": []
+}
