@@ -9,8 +9,10 @@
  * one directly or through a binding read from it. The choice never changes
  * behavior. */
 
-import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
+import { unitLoopCounter } from "../../ir/integer-loops.js";
+import type { IrExpr, IrLocal, IrModule, IrStmt } from "../../ir/ir.js";
 import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
+import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
 const APPENDING_METHODS: ReadonlySet<string> = new Set([
   "push",
@@ -121,20 +123,28 @@ export function findAppendedArrayLiterals(
   return result;
 }
 
+/** The capacity an empty literal is constructed with: `length`, evaluated
+ * just before the construction, and the capacity hint the construction
+ * consumes when one gave it. */
+export interface ReservedLength {
+  literal: IrExpr;
+  length: IrExpr;
+  hint: (IrStmt & { kind: "arraySetLength" }) | null;
+}
+
 /** `const xs = []` directly followed by a capacity hint for `xs` (an
  * `arraySetLength` with `reserve`) whose length reads only literals and
  * other locals: the literal can be constructed with that capacity, and the
  * hint then has nothing left to do. */
-export function reservedArrayLength(
-  stmts: readonly IrStmt[],
-  i: number,
-): { literal: IrExpr; hint: IrStmt & { kind: "arraySetLength" } } | null {
+export function reservedArrayLength(stmts: readonly IrStmt[], i: number): ReservedLength | null {
   const decl = stmts[i];
   const next = stmts[i + 1];
   if (decl?.kind !== "varDecl" || decl.init === null || !isEmptyLiteral(decl.init)) return null;
   if (next?.kind !== "arraySetLength" || next.reserve !== true) return null;
   if (next.arr.kind !== "varRef" || next.arr.localId !== decl.localId) return null;
-  return plainLength(next.length, decl.localId) ? { literal: decl.init, hint: next } : null;
+  return plainLength(next.length, decl.localId)
+    ? { literal: decl.init, length: next.length, hint: next }
+    : null;
 }
 
 function plainLength(e: IrExpr, array: string): boolean {
@@ -152,4 +162,102 @@ function plainLength(e: IrExpr, array: string): boolean {
     default:
       return false;
   }
+}
+
+/** `const xs = []` directly followed by a loop that counts `i` from 0 by 1
+ * while `i < n` and appends to `xs` once per iteration: one `xs.push(v)`
+ * among the statements of its body, no other mention of `xs` in the loop,
+ * and no `break` or `continue` that ends the loop or skips the rest of an
+ * iteration. Unless the function returns or throws first, `xs` holds `n`
+ * elements after the loop, so the literal can be constructed with capacity
+ * for them instead of growing at each power of two.
+ *
+ * `n` is a plain length (plainLength) or the `length` of an array or byte
+ * view that a local holds or that field reads reach from one, and names
+ * neither `xs` nor `i`. Reading it once more before the construction has no
+ * effect, and the counter's declaration between the two changes nothing it
+ * reads. The capacity never changes behavior. */
+export function appendingLoopLength(
+  stmts: readonly IrStmt[],
+  i: number,
+  locals: ReadonlyMap<string, IrLocal>,
+): ReservedLength | null {
+  const decl = stmts[i];
+  const loop = stmts[i + 1];
+  if (decl?.kind !== "varDecl" || decl.init === null || !isEmptyLiteral(decl.init)) return null;
+  if (loop?.kind !== "for") return null;
+  const counted = unitLoopCounter(loop, locals);
+  if (counted === null) return null;
+  const xs = decl.localId;
+  const length = counted.limit;
+  const viewLength =
+    (length.kind === "arrIntrinsic" || length.kind === "bytesIntrinsic") &&
+    length.method === "length" &&
+    length.args.length === 0 &&
+    fieldPath(length.receiver);
+  if (!(viewLength || plainLength(length, xs))) return null;
+  if (mentions(length, new Set([xs, counted.localId]), null)) return null;
+  let receiver: IrExpr | null = null;
+  for (const s of loop.body) {
+    if (s.kind !== "exprStmt" || s.expr.kind !== "arrIntrinsic" || s.expr.method !== "push")
+      continue;
+    if (s.expr.receiver.kind !== "varRef" || s.expr.receiver.localId !== xs) continue;
+    if (receiver !== null || s.expr.args.length !== 1) return null;
+    receiver = s.expr.receiver;
+  }
+  if (receiver === null || stmtMentions(loop, new Set([xs]), receiver)) return null;
+  if (loop.body.some((s) => leavesIteration(s, false, false))) return null;
+  return { literal: decl.init, length, hint: null };
+}
+
+/** A local, or a field read from one. */
+function fieldPath(e: IrExpr): boolean {
+  return (
+    e.kind === "varRef" || ((e.kind === "fieldGet" || e.kind === "recordGet") && fieldPath(e.obj))
+  );
+}
+
+/** Whether `e` reads, captures or assigns one of `ids` anywhere but at
+ * `skip`. */
+function mentions(e: IrExpr, ids: ReadonlySet<string>, skip: IrExpr | null): boolean {
+  if (e === skip) return false;
+  if ((e.kind === "varRef" || e.kind === "incDec" || e.kind === "assignExpr") && ids.has(e.localId))
+    return true;
+  if (e.kind === "closure" && e.captures.some((id) => ids.has(id))) return true;
+  return !everyExprChild(
+    e,
+    (x) => !mentions(x, ids, skip),
+    (s) => !stmtMentions(s, ids, skip),
+  );
+}
+
+function stmtMentions(s: IrStmt, ids: ReadonlySet<string>, skip: IrExpr | null): boolean {
+  if ((s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") && ids.has(s.localId))
+    return true;
+  return !everyStmtChild(
+    s,
+    (x) => !mentions(x, ids, skip),
+    (t) => !stmtMentions(t, ids, skip),
+  );
+}
+
+/** Whether a `break` or `continue` in `s` ends the loop whose body holds it
+ * or skips the rest of its iteration: a labeled one anywhere, an unlabeled
+ * `continue` outside nested loops, an unlabeled `break` outside nested
+ * loops and switches. */
+function leavesIteration(s: IrStmt, nestedLoop: boolean, nestedSwitch: boolean): boolean {
+  if (s.kind === "break") return s.label !== undefined || !(nestedLoop || nestedSwitch);
+  if (s.kind === "continue") return s.label !== undefined || !nestedLoop;
+  const loop =
+    nestedLoop ||
+    s.kind === "for" ||
+    s.kind === "forOf" ||
+    s.kind === "while" ||
+    s.kind === "doWhile";
+  const inSwitch = nestedSwitch || s.kind === "switch";
+  return !everyStmtChild(
+    s,
+    () => true,
+    (t) => !leavesIteration(t, loop, inSwitch),
+  );
 }

@@ -1542,11 +1542,11 @@ export function emitContainerExpr(
             : `${arr} = call ptr @scr_arr_new(i32 ${SCR_ELEM_I32}, ${host.sizeType} ${capacity})`,
         );
       } else {
-        const hint = host.reservedArrayLengths.get(e);
-        if (hint !== undefined) {
+        const reserved = host.reservedArrayLengths.get(e);
+        if (reserved !== undefined) {
           host.reservedArrayLengths.delete(e);
-          host.consumedReserves.add(hint);
-          const capacity = reservedCapacity(host, hint.length);
+          if (reserved.hint !== null) host.consumedReserves.add(reserved.hint);
+          const capacity = reservedCapacity(host, reserved.length);
           // The small construction's inline slots hold at least
           // SMALL_ARRAY_SLOTS elements; larger capacities are sized.
           const fits = B.tmp(),

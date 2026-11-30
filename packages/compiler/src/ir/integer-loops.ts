@@ -698,6 +698,30 @@ export function steppedLoopCounter(
   return null;
 }
 
+/** The counter of a `for` loop that declares it as 0 and counts it by 1
+ * (`i++`, `i += 1`, `i = i + 1` or `i = (i + 1) | 0`) while `i < limit`,
+ * when nothing else in the loop writes it and no closure can (it is not
+ * boxed). Each iteration then runs at the next count, and the loop runs
+ * about `limit` times; `limit` itself is re-read on each test and may
+ * change, so the count is a hint, not a proven trip count (the integer
+ * loops' matchers prove one). */
+export function unitLoopCounter(
+  stmt: IrStmt & { kind: "for" },
+  locals: ReadonlyMap<string, IrLocal>,
+): { localId: string; limit: IrExpr } | null {
+  const init = stmt.init;
+  const cond = stmt.cond;
+  if (init?.kind !== "varDecl" || init.init?.kind !== "numLit" || init.init.value !== 0)
+    return null;
+  const id = init.localId;
+  if (locals.get(id)?.boxed === true) return null;
+  if (cond?.kind !== "bin" || cond.op !== "<" || cond.left.kind !== "varRef") return null;
+  if (cond.left.localId !== id) return null;
+  if ((constantStep(stmt.update, id) ?? wrappingStep(stmt.update, id)) !== 1) return null;
+  if (writesLocal(stmt.body, id)) return null;
+  return { localId: id, limit: cond.right };
+}
+
 function isUnitIncrement(update: IrStmt | null, localId: string): boolean {
   // The frontend normally lowers `i++` to `i = i + 1` before backend
   // emission. Accept the incDec form too so this analysis remains valid for
