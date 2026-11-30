@@ -78,6 +78,7 @@ import {
   FN_ATTRS,
   boxNewCall,
   releaseSym,
+  retainSym,
   traceArg,
   vAdapters,
 } from "./shapes.js";
@@ -1227,14 +1228,30 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
             : `${emitter.llType(p.type)} %a${index}`,
       );
       const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
+      // A kept export hands its caller an owned result. A body whose result
+      // is borrowed from an argument (receivers.ts borrowedReturns) returns
+      // +0, so the wrapper takes the caller's reference, as the owning
+      // adapter does for program callers.
       const callLine =
         ret === "void"
           ? `  tail call void @${targetSym}(${extArgs.join(", ")})\n  ret void`
-          : `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})\n  ret ${ret} %r`;
+          : emitter.borrowedReturns.has(fn.name) && isRefCounted(fn.returnType)
+            ? [
+                `  %r = call ptr @${targetSym}(${extArgs.join(", ")})`,
+                `  %some = icmp ne ptr %r, null`,
+                `  br i1 %some, label %own, label %done`,
+                `own:`,
+                `  %owned = call ptr ${retainSym(emitter.shapeHost, fn.returnType)}(ptr %r)`,
+                `  br label %done`,
+                `done:`,
+                `  %v = phi ptr [ %owned, %own ], [ null, %entry ]`,
+                `  ret ptr %v`,
+              ].join("\n")
+            : `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})\n  ret ${ret} %r`;
       body += `\ndefine ${ret} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${callLine}\n}`;
     }
     // An export that returns a program class hands its caller the instance
-    // with the +1 it returns; later exports borrow it (their wrappers call
+    // with its own reference; later exports borrow it (their wrappers call
     // the borrowed body). `<export>.retire` releases that one reference, so
     // the caller ends the instance it holds.
     const returned =
