@@ -415,50 +415,53 @@ export function copyChecked(src: Uint32Array, dst: Uint32Array, n: Int32): Int32
         {
           path: entry,
           text: source,
-          functions: established === null ? [] : [
-            {
-              name: "copyChecked",
-              span: spanOf(source, "export function copyChecked"),
-              checkFree: true,
-              requirements: {
-                established,
-                facts: [
-                  { kind: "nonNeg", paramIndex: 2 },
+          functions:
+            established === null
+              ? []
+              : [
                   {
-                    kind: "leBytesLength",
-                    paramIndex: 2,
-                    offset: 0,
-                    shift: 0,
-                    bytesParamIndex: 0,
-                    byteLength: false,
-                  },
-                  {
-                    kind: "leBytesLength",
-                    paramIndex: 2,
-                    offset: 0,
-                    shift: 0,
-                    bytesParamIndex: 1,
-                    byteLength: false,
+                    name: "copyChecked",
+                    span: spanOf(source, "export function copyChecked"),
+                    checkFree: true,
+                    requirements: {
+                      established,
+                      facts: [
+                        { kind: "nonNeg", paramIndex: 2 },
+                        {
+                          kind: "leBytesLength",
+                          paramIndex: 2,
+                          offset: 0,
+                          shift: 0,
+                          bytesParamIndex: 0,
+                          byteLength: false,
+                        },
+                        {
+                          kind: "leBytesLength",
+                          paramIndex: 2,
+                          offset: 0,
+                          shift: 0,
+                          bytesParamIndex: 1,
+                          byteLength: false,
+                        },
+                      ],
+                    },
+                    disjointParams: [[0, 1]],
+                    accesses: [
+                      {
+                        span: spanOf(source, "src[i]"),
+                        kind: "typedArrayGet",
+                        receiver: "src",
+                        width: 4,
+                      },
+                      {
+                        span: spanOf(source, "dst[i] = v >>> 0"),
+                        kind: "typedArraySet",
+                        receiver: "dst",
+                        width: 4,
+                      },
+                    ],
                   },
                 ],
-              },
-              disjointParams: [[0, 1]],
-              accesses: [
-                {
-                  span: spanOf(source, "src[i]"),
-                  kind: "typedArrayGet",
-                  receiver: "src",
-                  width: 4,
-                },
-                {
-                  span: spanOf(source, "dst[i] = v >>> 0"),
-                  kind: "typedArraySet",
-                  receiver: "dst",
-                  width: 4,
-                },
-              ],
-            },
-          ],
         },
       ]);
       const llPath = join(dir, `${name}.ll`);
@@ -563,7 +566,12 @@ export function loadOne(buf: Uint32Array, i: Int32): CheckFree<NoThrow<Int32>> {
               span: spanOf(source, "export function loadOne"),
               checkFree: true,
               accesses: [
-                { span: spanOf(source, "buf[i]"), kind: "typedArrayGet", receiver: "buf", width: 4 },
+                {
+                  span: spanOf(source, "buf[i]"),
+                  kind: "typedArrayGet",
+                  receiver: "buf",
+                  width: 4,
+                },
               ],
             },
           ],
@@ -2267,15 +2275,65 @@ export function keepRealDataIntersection(v: { x: number } & { extra: number }): 
     const realDataIntersection = extractFn(fullLl, "keepRealDataIntersection");
     expect(realDataIntersection).toContain("fadd double");
 
-    // Prune the 4th access (`dst.setUint32(4, w1, true)`) from the facts ->
-    // EXACTLY 1 bounds check (`bytes.number.slow`) must remain!
+    // Prune the 4th access (`dst.setUint32(4, w1, true)`) from the facts:
+    // under NoThrow, the unattested DataView write must be refused (SC7001);
+    // without NoThrow, compilation succeeds and EXACTLY 1 bounds check
+    // (`bytes.number.slow`) must remain!
+    const llPrunedNoThrowPath = join(dir, "pruned-nothrow.ll");
+    const prunedNoThrowRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPrunedNoThrowPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: copyTwoWords(all4Accesses.slice(0, 3)),
+      requireProofs: true,
+    });
+    expect(prunedNoThrowRes.ok).toBe(false);
+    expect(prunedNoThrowRes.diagnostics.some((d) => d.code === "SC7001")).toBe(true);
+
+    const checkFreeOnlySource = source.replace("CheckFree<NoThrow<Int32>>", "CheckFree<Int32>");
+    const checkFreeEntry = join(dir, "checkfree-only.ts");
+    await writeFile(checkFreeEntry, checkFreeOnlySource);
     const llPrunedPath = join(dir, "pruned.ll");
-    const prunedRes = await compile(entry, {
+    const prunedRes = await compile(checkFreeEntry, {
       outDir: dir,
       outPath: llPrunedPath,
       outputKind: "llvm",
       keepExports: true,
-      facts: copyTwoWords(all4Accesses.slice(0, 3)),
+      facts: literalFacts([
+        {
+          path: checkFreeEntry,
+          text: checkFreeOnlySource,
+          functions: [
+            {
+              name: "copyTwoWords",
+              span: spanOf(checkFreeOnlySource, "export function copyTwoWords"),
+              checkFree: true,
+              disjointParams: [[0, 1]],
+              accesses: [
+                {
+                  span: spanOf(checkFreeOnlySource, "src.getUint32(0, true)"),
+                  kind: "dataViewGet",
+                  width: 4,
+                  receiver: "src",
+                },
+                {
+                  span: spanOf(checkFreeOnlySource, "src.getUint32(4, true)"),
+                  kind: "dataViewGet",
+                  width: 4,
+                  receiver: "src",
+                },
+                {
+                  span: spanOf(checkFreeOnlySource, "dst.setUint32(0, w0, true)"),
+                  kind: "dataViewSet",
+                  width: 4,
+                  receiver: "dst",
+                },
+              ],
+            },
+          ],
+        },
+      ]),
       requireProofs: true,
     });
     if (!prunedRes.ok) {
