@@ -29,6 +29,7 @@
 export * from "./enums.js";
 export * from "./ast.js";
 export * from "./checker.js";
+export * from "./query-transport.js";
 export * from "./program-host.js";
 
 /* 5.9.3-name aliases for the program/checker surface. */

@@ -27,6 +27,7 @@ import type { Diagnostic, SourceFileMetadata } from "./semantic-types.js";
 import type { SourceFile } from "./ast-types.js";
 import {
   Ts7Session,
+  type QueryTransport,
   type Ts7BorrowedQuery,
   type Ts7ProjectCompilerOptions,
   type Ts7ReportedProjectData,
@@ -423,18 +424,46 @@ export class Ts7Host {
   }
 }
 
+/** Construct a `Ts7Host` driven by any pluggable `QueryTransport` factory
+ * without spawning a child server process. */
+export function createTs7Host(
+  createTransport: (options: Ts7ApiOptions) => QueryTransport,
+  options?: Ts7HostOptions,
+): Ts7Host {
+  return new Ts7Host(
+    (connection) =>
+      new Ts7Api(createTransport(connection), connection.fs, connection.collectTiming),
+    options,
+  );
+}
+
 /** Read the caller's exact Program and Checker without opening a project or owning its lease. */
 export function borrowTs7Program(
   snapshotId: number,
   metadata: Ts7ReportedProjectData,
-  query: Ts7BorrowedQuery,
+  transport: QueryTransport | Ts7BorrowedQuery,
 ): Ts7Program {
-  const session = new Ts7Session(query);
-  const snapshot = session.borrowSnapshot(snapshotId, metadata);
-  const project = snapshot.getProject(metadata.configFileName);
-  if (project === undefined)
-    throw new InternalCompilerError("borrowed TypeScript project is absent");
-  return new Ts7Program(project, snapshot, null, true, metadata.configFileName);
+  const session = new Ts7Session(transport, { borrowed: true });
+  try {
+    const snapshot = session.borrowSnapshot(snapshotId, metadata);
+    const project = snapshot.getProject(metadata.configFileName);
+    if (project === undefined) {
+      session.close();
+      throw new InternalCompilerError("borrowed TypeScript project is absent");
+    }
+    return new Ts7Program(
+      project,
+      snapshot,
+      null,
+      true,
+      metadata.configFileName,
+      undefined,
+      session,
+    );
+  } catch (error) {
+    session.close();
+    throw error;
+  }
 }
 
 /** ts.Program-shaped facade over a TS7 Project: same-name query surface plus
@@ -463,6 +492,9 @@ export class Ts7Program {
     /** The load's shared config: a newer program of the lineage may still
      * answer from this project, so disposing one program does not retire it. */
     private readonly lineage?: Ts7ProjectLineage,
+    /** Owned local session created by `borrowTs7Program`; closed on dispose
+     * without releasing the owner's Program or Checker. */
+    private readonly borrowedSession?: Ts7Session,
   ) {
     this.aliasMembers = host?.aliasMembers ?? new Map();
   }
@@ -632,6 +664,7 @@ export class Ts7Program {
       // answer from it. The load's disposeAll retires it.
       if (this.lineage === undefined) this.host?.releaseProgram(this.configPath);
       if (!this.sharedHost) this.host?.close();
+      this.borrowedSession?.close();
     }
   }
 }

@@ -457,6 +457,15 @@ export {
   type ProvenancePackageSource,
   type ProvenanceSources,
 } from "./frontend/provenance-registry.js";
+export {
+  borrowedQueryTransport,
+  type QueryTransport,
+  type Ts7BorrowedQuery,
+} from "./frontend/ts7/query-transport.js";
+export { rpcQueryTransport } from "./frontend/ts7/rpc-client.js";
+export { borrowTs7Program, createTs7Host } from "./frontend/ts7/program-host.js";
+export type { Ts7ReportedProjectData } from "./frontend/ts7/session.js";
+export { borrowFrontend, type BorrowedFrontend } from "./frontend/pipeline.js";
 export * as ir from "./ir/api.js";
 
 /** Clang may print every warning from the generated/runtime translation

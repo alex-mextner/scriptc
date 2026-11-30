@@ -1,3 +1,4 @@
+import type { QueryTransport } from "./query-transport.js";
 import {
   TS7_CALLBACK,
   TS7_CALLBACK_ERROR,
@@ -136,4 +137,14 @@ export class Ts7RpcClient {
   requestText(method: string, payload: string): string {
     return responseText(this.requestBytes(method, Buffer.from(payload, "utf8")));
   }
+}
+
+/** Adapt a MessagePack pipe RPC client (`Ts7RpcClient`) as a `QueryTransport`. */
+export function rpcQueryTransport(rpc: Ts7RpcClient): QueryTransport {
+  return {
+    request: (method, payload) => rpc.requestBytes(method, payload),
+    close: () => rpc.close(),
+    registerCallback: (name, callback) => rpc.registerCallback(name, callback),
+    hasServerTiming: true,
+  };
 }

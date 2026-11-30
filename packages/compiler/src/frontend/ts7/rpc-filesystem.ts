@@ -31,38 +31,50 @@ function reply71(result: unknown): string {
  * supplies a present empty file. Conflating these changes module resolution.
  * `ts71` tells whether the server speaks TypeScript 7.1's protocol, whose
  * replies carry the same three answers as reply71 encodes them. */
-export function registerTs7FileSystem(
-  client: Ts7RpcClient,
+export function registerTs7FileSystemCallbacks(
+  registerCallback: (name: string, callback: (payload: string) => string) => void,
   fs: Ts7FileSystem,
   ts71: () => boolean = () => false,
 ): void {
-  client.registerCallback("readFile", (payload) => {
+  registerCallback("readFile", (payload) => {
     const content = fs.readFile(pathArgument(payload));
     if (ts71()) return reply71(content);
     return content === undefined ? "" : JSON.stringify({ content });
   });
-  client.registerCallback("fileExists", (payload) => {
+  registerCallback("fileExists", (payload) => {
     const result = fs.fileExists(pathArgument(payload));
     if (ts71()) return reply71(result);
     if (result === undefined) return "";
     return result ? "true" : "false";
   });
-  client.registerCallback("directoryExists", (payload) => {
+  registerCallback("directoryExists", (payload) => {
     const result = fs.directoryExists(pathArgument(payload));
     if (ts71()) return reply71(result);
     if (result === undefined) return "";
     return result ? "true" : "false";
   });
-  client.registerCallback("realpath", (payload) => {
+  registerCallback("realpath", (payload) => {
     const result = fs.realpath(pathArgument(payload));
     if (ts71()) return reply71(result);
     if (result === undefined) return "";
     return JSON.stringify(result);
   });
-  client.registerCallback("getAccessibleEntries", (payload) => {
+  registerCallback("getAccessibleEntries", (payload) => {
     const result = fs.getAccessibleEntries(pathArgument(payload));
     if (ts71()) return reply71(result);
     if (result === undefined) return "";
     return JSON.stringify(result!);
   });
+}
+
+export function registerTs7FileSystem(
+  client: Ts7RpcClient,
+  fs: Ts7FileSystem,
+  ts71: () => boolean = () => false,
+): void {
+  registerTs7FileSystemCallbacks(
+    (name, callback) => client.registerCallback(name, callback),
+    fs,
+    ts71,
+  );
 }
