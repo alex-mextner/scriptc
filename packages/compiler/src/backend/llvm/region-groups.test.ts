@@ -917,6 +917,96 @@ console.log(keep([new Uint8Array(1)]));
   ];
   expect(analyzeRegionGroups(mod).loan.get("keep")?.has(0)).toBe(false);
 });
+
+test("loan analysis follows pure return-through helpers and rejects escaping results", async () => {
+  const mod = await moduleFor(`
+const stash: Uint8Array[] = [];
+const closures: (() => number)[] = [];
+function readAt(c: Uint8Array, i: number): number {
+  return i < c.byteLength ? c[i]! : 0;
+}
+function pick(which: number, a: Uint8Array, b: Uint8Array): Uint8Array {
+  return which === 0 ? a : b;
+}
+function pickTwoHop(which: number, a: Uint8Array, b: Uint8Array, c: Uint8Array): Uint8Array {
+  if (which === 2) return c;
+  return pick(which, a, b);
+}
+function pickRec(n: number, a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (n <= 0) return a;
+  return pickRec(n - 1, b, a);
+}
+function stashAndReturn(a: Uint8Array): Uint8Array {
+  stash.push(a);
+  return a;
+}
+function borrowsPicked(cols: readonly Uint8Array[], which: number): number {
+  return readAt(pick(which, cols[0]!, cols[1]!), 0);
+}
+function borrowsTwoHop(cols: readonly Uint8Array[], which: number): number {
+  return readAt(pickTwoHop(which, cols[0]!, cols[1]!, cols[2]!), 0);
+}
+function borrowsRec(cols: readonly Uint8Array[], n: number): number {
+  return readAt(pickRec(n, cols[0]!, cols[1]!), 0);
+}
+function borrowsBound(cols: readonly Uint8Array[], which: number): number {
+  const chosen = pick(which, cols[0]!, cols[1]!);
+  return readAt(chosen, 0);
+}
+function storesPicked(cols: readonly Uint8Array[], which: number): number {
+  stash.push(pick(which, cols[0]!, cols[1]!));
+  return 0;
+}
+function storesBound(cols: readonly Uint8Array[], which: number): number {
+  const chosen = pick(which, cols[0]!, cols[1]!);
+  stash.push(chosen);
+  return 0;
+}
+function capturesBound(cols: readonly Uint8Array[], which: number): number {
+  const chosen = pick(which, cols[0]!, cols[1]!);
+  closures.push(() => readAt(chosen, 0));
+  return 0;
+}
+function returnsPicked(cols: readonly Uint8Array[], which: number): Uint8Array {
+  return pick(which, cols[0]!, cols[1]!);
+}
+function callsStashingSelector(cols: readonly Uint8Array[]): number {
+  return readAt(stashAndReturn(cols[0]!), 0);
+}
+const cols = [new Uint8Array(2), new Uint8Array(2), new Uint8Array(2)];
+console.log(
+  borrowsPicked(cols, 0) +
+    borrowsTwoHop(cols, 1) +
+    borrowsRec(cols, 2) +
+    borrowsBound(cols, 0) +
+    storesPicked(cols, 0) +
+    storesBound(cols, 0) +
+    capturesBound(cols, 0) +
+    returnsPicked(cols, 0).byteLength +
+    callsStashingSelector(cols),
+);
+`);
+  const groups = analyzeRegionGroups(mod);
+  const lent = (fn: string, param = 0): boolean => groups.loan.get(fn)?.has(param) === true;
+  expect(
+    ["borrowsPicked", "borrowsTwoHop", "borrowsRec", "borrowsBound"].filter((f) => !lent(f)),
+  ).toEqual([]);
+  // The selector helpers themselves return their arguments, so they are not loans directly.
+  expect(lent("pick", 1)).toBe(false);
+  expect(lent("pick", 2)).toBe(false);
+  expect(lent("pickTwoHop", 1)).toBe(false);
+  expect(lent("pickRec", 1)).toBe(false);
+  expect(
+    [
+      "storesPicked",
+      "storesBound",
+      "capturesBound",
+      "returnsPicked",
+      "callsStashingSelector",
+    ].filter((f) => lent(f)),
+  ).toEqual([]);
+});
+
 test("the source table names the allocation kinds", () => {
   const allocations = Object.entries(SOURCE_KINDS)
     .filter(([, how]) => how === "allocation")

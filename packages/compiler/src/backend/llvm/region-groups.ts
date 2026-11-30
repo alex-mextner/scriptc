@@ -714,6 +714,10 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
   // Deep summaries, and the loans solved the same way with loanCarries.
   const deep = new Map<string, Set<number>>();
   const loan = new Map<string, Set<number>>();
+  // Loan-through parameters: non-suspending parameters that a function only
+  // borrows or returns (never stores, throws, captures, or otherwise escapes),
+  // so a caller that only borrows the call's result still lends its argument.
+  const loanThrough = new Map<string, Set<number>>();
   // Internal parameters: ones a leak-free function only borrows, returns, or
   // stores into the graphs of values it allocates (so an argument a caller
   // allocated stays inside the caller's group). Optimistic, refined below.
@@ -811,14 +815,17 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
       const i = indexOfNode(p.args, value) >= 0 ? paramIndex(current, p.callee) : -1;
       if (i >= 0 && callbacks.get(current.name)!.has(i)) return "kept";
     }
-    // `internal` follows the arena's references only, so a loan does not
-    // spend it.
-    if (p.kind === "call" && !loanMode) {
+    if (p.kind === "call") {
       const c = p;
       const i = indexOfNode(c.args, value);
-      // The callee may hand the value to the callbacks it is passed, which
-      // must keep it too.
-      if (
+      if (loanMode) {
+        if (i >= 0 && loanThrough.get(c.callee)?.has(i) === true) {
+          out.at = at;
+          return "internal";
+        }
+      } else if (
+        // The callee may hand the value to the callbacks it is passed, which
+        // must keep it too.
         i >= 0 &&
         internal.get(c.callee)?.has(i) === true &&
         [...(callbacks.get(c.callee) ?? new Set<number>())].every((j) => callbackClean(c.args[j]))
@@ -901,6 +908,7 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
     fn: IrFunction,
     members: Set<string> | null,
     classes?: Map<string, string>,
+    allowReturn = false,
   ): Set<string> => {
     const out = new Set<string>();
     const add = (id: string): void => {
@@ -972,11 +980,13 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
         const r = resultUse(info.at!, parents, true, result);
         if (r === "bound" && own.has(result.bound!)) {
           if (own.has(id)) unite(id, result.bound!);
-        } else if (r !== "kept") add(id);
+        } else if (r !== "kept" && !(allowReturn && r === "returned")) add(id);
       } else if (use === "thrown") {
         // A thrown value leaves the frame and outlives the group.
         add(id);
-      } else if (use === "returned" || use === "content" || use === "internal") {
+      } else if (use === "returned") {
+        if (members === null && !allowReturn) add(id);
+      } else if (use === "content" || use === "internal") {
         if (members === null) add(id);
       } else if (use === "stored") {
         if (members?.has(id) && info.target) filled.add(info.target);
@@ -1046,10 +1056,47 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
       return changed;
     });
   };
+  const solveLoan = (): void => {
+    for (const fn of mod.functions) {
+      const safe = new Set<number>();
+      if (!suspends(fn))
+        fn.params.forEach((param, i) => {
+          const local = fn.locals.find((l) => l.id === param.localId);
+          if ((loanCarries(param.type) || param.type.kind === "string") && local?.boxed !== true)
+            safe.add(i);
+        });
+      loan.set(fn.name, safe);
+      loanThrough.set(fn.name, new Set(safe));
+    }
+    solve(allNames(), referrers, (fn) => {
+      const safe = loan.get(fn.name)!;
+      const through = loanThrough.get(fn.name)!;
+      let changed = false;
+      if (safe.size > 0) {
+        const esc = escapingLocals(fn, null);
+        fn.params.forEach((param, i) => {
+          if (safe.has(i) && esc.has(param.localId)) {
+            safe.delete(i);
+            changed = true;
+          }
+        });
+      }
+      if (through.size > 0) {
+        const esc = escapingLocals(fn, null, undefined, true);
+        fn.params.forEach((param, i) => {
+          if (through.has(i) && esc.has(param.localId)) {
+            through.delete(i);
+            changed = true;
+          }
+        });
+      }
+      return changed;
+    });
+  };
   solveDeep();
   // Loans read no arena summary, so they are solved once, here.
   loanMode = true;
-  solveDeep();
+  solveLoan();
   loanMode = false;
 
   // Leak-free and fresh functions, optimistic.
