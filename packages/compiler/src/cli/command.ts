@@ -735,6 +735,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
         ? { initBodiesPath: resolve(values["init-bodies"]) }
         : {}),
       ...(values["artifact-origins"] ? { artifactOrigins: true } : {}),
+      ...(values["support-closure"] ? { supportClosure: true } : {}),
       ...(values.proofs !== undefined ? { proofsPath: resolve(values.proofs) } : {}),
       ...(values["require-proofs"] || values.proofs !== undefined ? { requireProofs: true } : {}),
       ...(tier !== undefined ? { tier } : {}),

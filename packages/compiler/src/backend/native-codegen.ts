@@ -446,6 +446,41 @@ export async function readProfileFunctionNames(profilePath: string): Promise<str
   }
 }
 
+/** Links into a kept-export program the runtime bodies it reaches, from the
+ * library flavor's unit bitcode (the helper's `link-support`), and answers
+ * the linked module's text: the artifact's whole code, which its object
+ * compile and its audit read. `scratchDir` is the caller's private directory. */
+export async function linkNativeSupport(
+  llvm: LlvmInput,
+  bitcode: readonly string[],
+  scratchDir: string,
+): Promise<string> {
+  const target = nativeCodegenTarget();
+  if (target === null) {
+    throw new NativeCodegenError(
+      "SC3002",
+      nativeCodegenTargetRefusal() ?? "kept-export objects are unsupported for this target",
+      "unsupported_target",
+    );
+  }
+  const helper = await resolveHelper(target);
+  const input = join(scratchDir, "program.ll");
+  const output = join(scratchDir, "support.ll");
+  if (isLlvmFile(llvm)) await copyFile(llvm.file, input);
+  else await writeLlvmSource(input, llvm, 0o600);
+  await invoke(helper.binaryPath, [
+    "link-support",
+    "--input",
+    input,
+    "--output",
+    output,
+    "--target",
+    target.llvmTriple,
+    ...bitcode.flatMap((unit) => ["--bitcode", unit]),
+  ]);
+  return readFile(output, "utf8");
+}
+
 export async function emitNativeArtifact(
   options: NativeCodegenOptions,
 ): Promise<NativeCodegenArtifact> {

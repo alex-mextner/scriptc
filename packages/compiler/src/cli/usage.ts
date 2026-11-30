@@ -45,6 +45,7 @@ export const CLI_OPTIONS = {
   "lto-exports": { type: "boolean", default: false },
   "export-init": { type: "string" },
   "init-bodies": { type: "string" },
+  "support-closure": { type: "boolean", default: false },
   "artifact-origins": { type: "boolean", default: false },
   proofs: { type: "string" },
   "require-proofs": { type: "boolean", default: false },
@@ -545,6 +546,18 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  "support-closure": {
+    entries: [
+      {
+        term: "--support-closure",
+        help: [
+          "with --keep-exports, link the runtime bodies the exports and",
+          "the initializer reach into the artifact, internal to it, so it",
+          "links no scriptc runtime (--emit=llvm or obj; async_free graphs)",
+        ],
+      },
+    ],
+  },
   "artifact-origins": {
     entries: [
       {
@@ -834,6 +847,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "lto-exports",
   "export-init",
   "init-bodies",
+  "support-closure",
   "artifact-origins",
   "proofs",
   "require-proofs",

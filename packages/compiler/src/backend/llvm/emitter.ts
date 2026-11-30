@@ -699,6 +699,11 @@ export interface LlvmTargetOptions {
   /** `--export-init`: the symbol of the module initializer emitted in place
    * of the omitted `@main` (emit-module.ts exportInitDefinition). */
   exportInit?: string;
+  /** `--support-closure`: the artifact links the runtime bodies it reaches
+   * into itself (link-support), so it owns that runtime instance: its
+   * initializer sets the instance up as `main` does, and it defines the
+   * library trap funnel's overlay table. */
+  supportClosure?: boolean;
   /** Omit `@main` / runtime init glue (used with `--keep-exports` on obj/asm/llvm). */
   omitMain?: boolean;
   /** Verified `scriptc-proof-cert/v1` proof certificate (span-attested bounds,
@@ -1771,6 +1776,7 @@ export class LlEmitter {
   readonly keepExports: boolean;
   readonly ltoExports: boolean;
   readonly exportInit: string | null;
+  readonly supportClosure: boolean;
   readonly omitMain: boolean;
   readonly exportedFunctions: ReadonlySet<string>;
   readonly checkFreeFunctions: ReadonlySet<string>;
@@ -2767,6 +2773,7 @@ export class LlEmitter {
     this.keepExports = options.keepExports === true;
     this.ltoExports = options.ltoExports === true;
     this.exportInit = options.exportInit ?? null;
+    this.supportClosure = options.supportClosure === true;
     this.omitMain = options.omitMain === true;
     this.exportedFunctions = new Set(mod.exportedFunctions ?? []);
     this.checkFreeFunctions = new Set(mod.contracts?.checkFree ?? []);

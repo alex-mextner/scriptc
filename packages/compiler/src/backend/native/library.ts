@@ -25,7 +25,9 @@ import {
   executableSectionEliminationFlags,
   isZigDriver,
   cacheTargetIdentity,
+  type CcDriver,
 } from "./driver.js";
+import { NativeCodegenError } from "../native-codegen-core.js";
 import {
   resolveProgramShardMergeIdentity,
   selectProgramShards,
@@ -81,12 +83,28 @@ import { CacheInputsChangedError } from "./session.js";
  * kernel imports. Zlib rides the vendored per-flavor objects, as in the
  * executable lane. */
 
-export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> {
-  clearCcCaches();
-  const rtDir = runtimeSrcDir();
-  const driver = resolveCc();
-  const { programShards, programPublicSymbols, programShardMergeIdentity } =
-    await selectProgramShards(driver, opts, true);
+/** The fields of an archive build that select the library flavor's runtime
+ * units and their compiler flags. */
+export type LibraryRuntimeOptions = Omit<
+  LibArchiveOptions,
+  | "cPath"
+  | "programSource"
+  | "programShards"
+  | "programPublicSymbols"
+  | "identityLlvmSource"
+  | "outPath"
+  | "cacheIdentity"
+  | "localizeSymbols"
+>;
+
+/** The library flavor's runtime units and compiler flags: the archive's
+ * runtime objects and a kept-export object's support bitcode compile from
+ * exactly these. */
+function libraryRuntimeBuild(
+  opts: LibraryRuntimeOptions,
+  driver: CcDriver,
+  rtDir: string,
+): { sources: string[]; cflags: string[] } {
   const sanitize = opts.sanitize ?? false;
   const optimization = opts.optimization ?? "release";
   const regex = opts.regex ?? false;
@@ -153,6 +171,117 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(regex ? ["-I", vendorEngineDir()] : []),
     ...(opts.zlib ? ["-I", vendorZlibDir()] : []),
   ];
+  return { sources, cflags };
+}
+
+/** The library flavor's runtime units compiled to LLVM bitcode for the
+ * build's target, staged in `stageDir`, one file per unit: the runtime a
+ * kept-export object's support closure links its reached bodies from (the
+ * helper's `link-support`). The units and flags are the archive's, and the
+ * bitcode shares the archive's runtime-object cache, keyed apart by
+ * `-emit-llvm`. The vendored regex and zlib engines are objects of their own
+ * builds with no bitcode, so a program that reaches one is refused. */
+export async function compileLibrarySupportBitcode(
+  opts: LibraryRuntimeOptions,
+  stageDir: string,
+): Promise<string[]> {
+  if (opts.regex === true || opts.zlib === true)
+    throw new NativeCodegenError(
+      "SC3002",
+      "a kept-export object links its runtime as bitcode, and the vendored regex and zlib engines have none: build a library archive (--lib) for a program that uses them",
+      "support_vendor_engine",
+    );
+  clearCcCaches();
+  const rtDir = runtimeSrcDir();
+  const driver = resolveCc();
+  const build = libraryRuntimeBuild(opts, driver, rtDir);
+  const cflags = [...build.cflags, "-emit-llvm"];
+  const sourcePaths = build.sources.map((f) => join(rtDir, f));
+  // Inputs that change while the cache builds publish nothing: the units
+  // then compile below, uncached. Any other failure is the build's.
+  const cached = await cachedLibraryBitcode(driver, cflags, sourcePaths, rtDir).catch(
+    (err: unknown) => {
+      if (err instanceof CacheInputsChangedError) return null;
+      throw err;
+    },
+  );
+  if (cached !== null) {
+    const staged = await stageRuntimeObjects(cached, stageDir);
+    return sourcePaths.map((path) => staged.get(path)!);
+  }
+  await mkdir(stageDir, { recursive: true });
+  const compileOne = async (src: string): Promise<string> => {
+    const out = join(stageDir, `${basename(src, ".c")}.bc`);
+    try {
+      await execFileAsync(driver.argv[0] ?? "clang", [
+        ...driver.argv.slice(1),
+        ...cflags,
+        "-c",
+        src,
+        "-o",
+        out,
+      ]);
+    } catch (err) {
+      throw new Error(
+        `${driver.argv.join(" ")} failed compiling ${src} to support bitcode.\n` +
+          `This is a scriptc bug (runtime C should always compile) unless the compiler itself is missing/broken.\n\n${subprocessFailureDetail(err)}`,
+      );
+    }
+    return out;
+  };
+  const bitcode: string[] = [];
+  const width = Math.min(8, availableParallelism());
+  for (let i = 0; i < sourcePaths.length; i += width)
+    bitcode.push(...(await Promise.all(sourcePaths.slice(i, i + width).map(compileOne))));
+  return bitcode;
+}
+
+/** The support bitcode from the persistent runtime-object cache, built into
+ * it when absent; null when this toolchain or environment admits no
+ * persistent cache. */
+async function cachedLibraryBitcode(
+  driver: CcDriver,
+  cflags: string[],
+  sourcePaths: string[],
+  rtDir: string,
+): Promise<Map<string, string> | null> {
+  const root = cacheRootDir();
+  const toolchainEnv = toolchainEnvironmentFingerprint();
+  if (
+    !toolchainEnvironmentCachePolicy().runtimeObjects ||
+    root === null ||
+    !(await compilerDriverSupportsPersistentCache(driver, toolchainEnv))
+  )
+    return null;
+  await ensurePrivateCacheRoot(root, process.env["SCRIPTC_CACHE_DIR"] === undefined);
+  const [{ complete: implicit }, invocation, compilerVersion, runtimeHash] = await Promise.all([
+    implicitToolchainFingerprints(driver, toolchainEnv),
+    effectiveCompilerInvocationFingerprint(driver, toolchainEnv, cflags),
+    ccVersion(driver.argv, toolchainEnv, true),
+    runtimeFingerprint(rtDir),
+  ]);
+  return ensureRuntimeObjects(
+    root,
+    driver.argv,
+    cflags,
+    sourcePaths,
+    `lib-bc-v1\0${cacheTargetIdentity(driver)}\0${toolchainEnv}\0${implicit}\0${invocation}\0${driver.argv.join(" ")}\0${compilerVersion}\0${runtimeHash}\0`,
+    async () =>
+      (await runtimeFingerprint(rtDir)) === runtimeHash &&
+      (await implicitToolchainFingerprint(driver, toolchainEnv)) === implicit &&
+      (await effectiveCompilerInvocationFingerprint(driver, toolchainEnv, cflags)) === invocation,
+  );
+}
+
+export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> {
+  clearCcCaches();
+  const rtDir = runtimeSrcDir();
+  const driver = resolveCc();
+  const { programShards, programPublicSymbols, programShardMergeIdentity } =
+    await selectProgramShards(driver, opts, true);
+  const sanitize = opts.sanitize ?? false;
+  const regex = opts.regex ?? false;
+  const { sources, cflags } = libraryRuntimeBuild(opts, driver, rtDir);
   const programCompilerArgs = opts.cPath.endsWith(".ll")
     ? [...cflags, "-Wno-override-module"]
     : cflags;

@@ -164,6 +164,13 @@ export interface CompileBaseOptions {
    * alone: a symbol name shows nothing, and no text in the artifact is the
    * compiler's word. */
   initBodiesPath?: string;
+  /** `--support-closure`: with `keepExports`, link the runtime bodies the
+   * exports and the initializer reach into the artifact, internal to it, so
+   * it links no scriptc runtime: its one module is all the code its object
+   * runs, and an audit of that module reads every body. The bodies come from
+   * the library flavor (`--lib`'s units and flags), so the graph must be
+   * async_free. */
+  supportClosure?: boolean;
   /** Attach declaration and instruction origins to LLVM for an external native object audit. */
   artifactOrigins?: boolean;
   /** `--proofs <path>`: path to an `scriptc-proof-cert/v1` JSON proof certificate.

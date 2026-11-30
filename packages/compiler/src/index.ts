@@ -125,12 +125,15 @@ import { initBodySymbols } from "./backend/llvm/emit-module.js";
 import { inlineRcOption } from "./backend/llvm/shapes.js";
 import {
   emitNativeArtifact,
+  linkNativeSupport,
   llvmInputBytes,
   type LlvmInput,
   NativeCodegenError,
   readProfileFunctionNames,
   writeLlvmSource,
 } from "./backend/native-codegen.js";
+import { compileLibrarySupportBitcode } from "./backend/native/library.js";
+import { moduleLibAsyncSurface } from "./library/ir-policy.js";
 import { nativeBuildPartitions, nativePartitionPaths } from "./backend/native-codegen-core.js";
 import { privateSiblingPath } from "./backend/build-cache.js";
 import {
@@ -178,6 +181,7 @@ import {
 import {
   ffiNativeBuildDiag,
   iceDiag,
+  libAsyncSurfaceDiag,
   nativeCodegenDiag,
   type ScrDiagnostic,
 } from "./diagnostics/diagnostic.js";
@@ -1463,6 +1467,7 @@ async function prepareExecutableInput(
         ...(opts.keepExports === true ? { keepExports: true, omitMain: true } : {}),
         ...(opts.ltoExports === true ? { ltoExports: true } : {}),
         ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
+        ...(opts.supportClosure === true ? { supportClosure: true } : {}),
         ...(activeProofCert !== undefined ? { proofCert: activeProofCert } : {}),
         ...(opts.requireProofs === true || activeProofCert !== undefined
           ? { requireProofs: true }
@@ -1486,6 +1491,65 @@ async function prepareExecutableInput(
       return { ok: false, diagnostics: llvmRefusalDiags(err, entryPath), sourceTexts };
     }
     timing("llvm-emit");
+    if (opts.supportClosure === true && declaresRuntimeSymbol(llvm)) {
+      // The artifact carries its typed-support closure: the runtime bodies
+      // its exports and initializer reach, linked into its one module and
+      // internal to it, from the library flavor's units. Those leave out the
+      // loop and async units, so the graph must be async_free, exactly as a
+      // library archive's. A module that declares no runtime symbol already
+      // holds every body it runs.
+      const asyncSurface = moduleLibAsyncSurface(mod);
+      if (asyncSurface !== null) {
+        return {
+          ok: false,
+          diagnostics: [libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc)],
+          sourceTexts,
+        };
+      }
+      const features = libraryNativeFeatures(mod, "llvm");
+      const scratch = await mkdtemp(join(tmpdir(), "scriptc-support-"));
+      try {
+        const bitcode = await compileLibrarySupportBitcode(
+          {
+            optimization: opts.optimization === "dev" ? "dev" : "release",
+            regex: features.regex,
+            assert: features.assert,
+            inspect: features.inspect,
+            symbol: features.symbol,
+            bigint: features.bigint,
+            searchParams: features.searchParams,
+            emitter: features.emitter,
+            zlib: features.zlib,
+            x509: features.x509,
+            copying: features.copying,
+            textDecoderLegacy: features.textDecoderLegacy,
+            bigintBytes: features.bigintBytes,
+            dynInvoke: features.dynInvoke,
+            ...(features.recordSourceGet === true ? { recordSourceGet: true } : {}),
+            ...(features.arrJoinStr === true ? { arrJoinStr: true } : {}),
+            ...(features.dynBuffer === true ? { dynBuffer: true } : {}),
+            ...(features.dynTier === true ? { dynTier: true } : {}),
+            ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
+            ...(features.fnMemberProps === true ? { fnMemberProps: true } : {}),
+            ...(features.declAdopt === true ? { declAdopt: true } : {}),
+            ...(features.classTestPrototype === true ? { classTestPrototype: true } : {}),
+          },
+          join(scratch, "units"),
+        );
+        timing("support-bitcode");
+        llvm = await linkNativeSupport(llvm, bitcode, scratch);
+      } catch (err) {
+        if (!(err instanceof NativeCodegenError)) throw err;
+        return {
+          ok: false,
+          diagnostics: [nativeCodegenDiag(err.diagnosticCode, err.message, entryPath)],
+          sourceTexts,
+        };
+      } finally {
+        await rm(scratch, { recursive: true, force: true });
+      }
+      timing("support-link");
+    }
     if (outputKind === "llvm") {
       await mkdir(dirname(opts.outPath), { recursive: true });
       await writeTextParts(opts.outPath, llvm);
@@ -2164,6 +2228,26 @@ async function compileTracked(
         nativeCodegenDiag(
           "SC3002",
           "--export-init names the C symbol of a kept-exports module's initializer: it requires --keep-exports or --lto-exports and a C identifier",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
+  if (
+    opts.supportClosure === true &&
+    (opts.keepExports !== true ||
+      opts.exportInit === undefined ||
+      opts.ltoExports === true ||
+      opts.nativeLinkInfo === true ||
+      (outputKind !== "llvm" && outputKind !== "obj"))
+  ) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--support-closure links the runtime a kept-export artifact reaches into it, and its initializer sets that runtime up: it requires --keep-exports and --export-init with --emit=llvm or obj, and neither --lto-exports nor link information",
           entryPath,
         ),
       ],
@@ -2888,6 +2972,14 @@ async function compileTracked(
     backend,
     ...(irPath !== undefined ? { irPath } : {}),
   };
+}
+
+/** Whether emitted LLVM text names a scriptc runtime symbol it does not
+ * define: a function it declares or a global it takes as external. */
+function declaresRuntimeSymbol(llvm: string | readonly string[]): boolean {
+  const runtime =
+    /^(?:declare [^\n@]*@"?(?:scr|sc)_|@"?(?:scr|sc)_[^\s"]*"? = (?:\w+ )*external\b)/m;
+  return (typeof llvm === "string" ? [llvm] : llvm).some((part) => runtime.test(part));
 }
 
 /* ── library emission mode ───────────────────────────────────────────────

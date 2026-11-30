@@ -1513,16 +1513,32 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       // for it to read. The error-class interval stamps stay main's: every
       // kept-exports object of a host shares the runtime's one table, which
       // no object may renumber for the others, and an object that names no
-      // runtime symbol links without the runtime.
+      // runtime symbol links without the runtime. An object that carries its
+      // support closure owns its runtime instance instead, so its
+      // initializer installs the stack guard and stamps the intervals first,
+      // as main does; both are stores a repeat call makes again unchanged.
+      const owned = emitter.supportClosure
+        ? [...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []), ...stamps]
+        : [];
       out.push(
         `define i32 @${emitter.exportInit}() ${FN_ATTRS} {`,
         `entry:`,
+        ...owned,
         `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
         ...(entryMayThrow
           ? [`  %exc = call zeroext i1 @scr_exc_pending()`, `  %threw = zext i1 %exc to i32`]
           : []),
         `  ret i32 ${entryMayThrow ? "%threw" : "0"}`,
         `}`,
+        ``,
+      );
+    }
+    if (emitter.supportClosure) {
+      // The library trap funnel the closure links consults the overlay
+      // table a library profile fills; a kept-export object declares none.
+      out.push(
+        `@scr_library_trap_overlays = constant [1 x ptr] zeroinitializer`,
+        `@scr_library_trap_overlays_len = constant ${emitter.sizeType} 0`,
         ``,
       );
     }
