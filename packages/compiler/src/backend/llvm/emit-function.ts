@@ -1205,13 +1205,41 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   if (int32Abi) body += "\n" + emitter.emitInt32AbiWrapper(fn, symbol, int32Abi);
   if (emitter.keepExports && emitter.exportedFunctions.has(fn.name)) {
     const extSym = /^[A-Za-z_][A-Za-z0-9_]*$/.test(fn.name) ? fn.name : `"${fn.name}"`;
+    // A kept export lends its pointer arguments: its caller keeps its own
+    // reference. A body that consumes a parameter (not in its borrowed set
+    // in call-lifetimes.ts) releases it, so each wrapper first takes a
+    // reference for exactly those; a borrowed parameter passes as it is.
+    // `scalar` names the parameters a wrapper passes as machine integers.
+    const lend = (scalar: (index: number) => boolean): { lines: string[]; block: string } => {
+      const lines: string[] = [];
+      let block = "entry";
+      fn.params.forEach((p, index) => {
+        if (!isRefCounted(p.type) || borrowed?.has(index) === true || scalar(index)) return;
+        if (emitter.llType(p.type) !== "ptr") return;
+        lines.push(
+          `  %a${index}.some = icmp ne ptr %a${index}, null`,
+          `  br i1 %a${index}.some, label %a${index}.own, label %a${index}.lent`,
+          `a${index}.own:`,
+          `  call ptr ${retainSym(emitter.shapeHost, p.type)}(ptr %a${index})`,
+          `  br label %a${index}.lent`,
+          `a${index}.lent:`,
+        );
+        block = `a${index}.lent`;
+      });
+      return { lines, block };
+    };
     if (int32Abi?.recordUnion !== undefined) {
       // Exported boundaries keep the boxed `ptr` ABI by forwarding through the
       // boxed wrapper rather than exposing the internal register struct.
       const extRet = emitter.llType(fn.returnType);
       const extParams = fn.params.map((p, index) => `${emitter.llType(p.type)} %a${index}`);
       const extArgs = fn.params.map((p, index) => `${emitter.llType(p.type)} %a${index}`);
-      body += `\ndefine ${extRet} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n  %r = tail call ${extRet} @${symbol}(${extArgs.join(", ")})\n  ret ${extRet} %r\n}`;
+      const { lines } = lend(() => false);
+      lines.push(
+        `  %r = tail call ${extRet} @${symbol}(${extArgs.join(", ")})`,
+        `  ret ${extRet} %r`,
+      );
+      body += `\ndefine ${extRet} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
     } else {
       const extParams = fn.params.map((p, index) =>
         int32Abi?.params[index]
@@ -1228,26 +1256,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
             : `${emitter.llType(p.type)} %a${index}`,
       );
       const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
-      // A kept export lends its pointer arguments: its caller keeps its own
-      // reference. A body that consumes a parameter (not in its borrowed set
-      // in call-lifetimes.ts) releases it, so the wrapper first takes a
-      // reference for exactly those; a borrowed parameter passes as it is.
-      const lines: string[] = [];
-      let block = "entry";
-      fn.params.forEach((p, index) => {
-        if (!isRefCounted(p.type) || borrowed?.has(index) === true) return;
-        if (int32Abi?.params[index] || int32Abi?.uint64Params?.[index]) return;
-        if (emitter.llType(p.type) !== "ptr") return;
-        lines.push(
-          `  %a${index}.some = icmp ne ptr %a${index}, null`,
-          `  br i1 %a${index}.some, label %a${index}.own, label %a${index}.lent`,
-          `a${index}.own:`,
-          `  call ptr ${retainSym(emitter.shapeHost, p.type)}(ptr %a${index})`,
-          `  br label %a${index}.lent`,
-          `a${index}.lent:`,
-        );
-        block = `a${index}.lent`;
-      });
+      const { lines, block } = lend(
+        (index) => int32Abi?.params[index] === true || int32Abi?.uint64Params?.[index] === true,
+      );
       // A kept export hands its caller an owned result. A body whose result
       // is borrowed from an argument (receivers.ts borrowedReturns) returns
       // +0, so the wrapper takes the caller's reference, as the owning
