@@ -27,12 +27,19 @@ export type Arm64TargetCpu =
   | "cortex-x3"
   | "cortex-x4";
 
+/** The WebAssembly instruction sets a wasm32-wasi build may require: `simd128`
+ * is the fixed-width 128-bit SIMD proposal, which every current engine
+ * implements. */
+export type WasmTargetCpu = "simd128";
+
 /** The target CPU microarchitecture an executable may require (`--target-cpu`
  * or `--cpu`). `baseline` is the portable default every release build targets;
- * x86-64 builds accept `x86-64-v2`..`x86-64-v4`, and ARM64 builds accept
+ * x86-64 builds accept `x86-64-v2`..`x86-64-v4`, ARM64 builds accept
  * concrete LLVM ARM64 CPU names such as `apple-m1`..`apple-m5` or
- * `neoverse-v2`. */
-export type TargetCpu = "baseline" | X86TargetCpu | Arm64TargetCpu;
+ * `neoverse-v2`, and wasm32-wasi builds accept `simd128`. */
+export type TargetCpu = "baseline" | X86TargetCpu | Arm64TargetCpu | WasmTargetCpu;
+
+const WASM_TARGET_CPUS: readonly WasmTargetCpu[] = ["simd128"];
 
 const X86_TARGET_CPUS: readonly X86TargetCpu[] = ["x86-64-v2", "x86-64-v3", "x86-64-v4"];
 
@@ -60,11 +67,13 @@ const ARM64_TARGET_CPUS: readonly Arm64TargetCpu[] = [
 ];
 
 /** The values `--target-cpu` / `--cpu` accept: `baseline`, an x86-64 level, an
- * ARM64 CPU name, or `native` for the build host's CPU. */
+ * ARM64 CPU name, a WebAssembly instruction set, or `native` for the build
+ * host's CPU. */
 export const TARGET_CPU_OPTIONS: readonly string[] = [
   "baseline",
   ...X86_TARGET_CPUS,
   ...ARM64_TARGET_CPUS,
+  ...WASM_TARGET_CPUS,
   "native",
 ];
 
@@ -74,6 +83,10 @@ export function isX86TargetCpu(value: string): value is X86TargetCpu {
 
 export function isArm64TargetCpu(value: string): value is Arm64TargetCpu {
   return (ARM64_TARGET_CPUS as readonly string[]).includes(value);
+}
+
+export function isWasmTargetCpu(value: string): value is WasmTargetCpu {
+  return (WASM_TARGET_CPUS as readonly string[]).includes(value);
 }
 
 export function isTargetCpuOption(value: unknown): value is TargetCpu | "native" {
@@ -221,9 +234,12 @@ export function targetCpuKeyParts(cpu: TargetCpu | undefined): string[] {
 }
 
 /** The function attribute that makes LLVM generate code for the CPU, or
- * "" for the baseline. */
+ * "" for the baseline. A WebAssembly instruction set is a feature of the
+ * generic CPU: LLVM unites the features of a module's functions and records
+ * them in the object's target features section, which the linker reads. */
 export function targetCpuAttribute(cpu: TargetCpu | undefined): string {
-  return cpu === undefined || cpu === "baseline" ? "" : ` "target-cpu"="${cpu}"`;
+  if (cpu === undefined || cpu === "baseline") return "";
+  return isWasmTargetCpu(cpu) ? ` "target-features"="+${cpu}"` : ` "target-cpu"="${cpu}"`;
 }
 
 /** The options field for a CPU: omitted for the baseline. */
@@ -251,6 +267,10 @@ export function targetCpuTargetRefusal(
   if (isArm64TargetCpu(cpu)) {
     if (architecture !== "arm64" || platform === "wasi")
       return `--target-cpu=${cpu} requires an arm64 target`;
+    return null;
+  }
+  if (isWasmTargetCpu(cpu)) {
+    if (platform !== "wasi") return `--target-cpu=${cpu} requires a wasm32-wasi target`;
     return null;
   }
   return `unknown target CPU "${cpu}"`;

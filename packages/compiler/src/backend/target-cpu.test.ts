@@ -89,3 +89,14 @@ test("ARM64 CPU names validate target architecture and host brand detection", ()
     expect(detected).toMatch(/^apple-m\d+$|^baseline$/);
   }
 });
+
+test("a wasm32-wasi build may require SIMD128, as a target feature of the generic CPU", () => {
+  expect(isTargetCpuOption("simd128")).toBe(true);
+  expect(targetCpuAttribute("simd128")).toBe(' "target-features"="+simd128"');
+  expect(targetCpuKeyParts("simd128")).toEqual(["target-cpu-simd128"]);
+  expect(targetCpuTargetRefusal("simd128", "wasi", "wasm32")).toBeNull();
+  expect(targetCpuTargetRefusal("simd128", "darwin", "arm64")).toBe(
+    "--target-cpu=simd128 requires a wasm32-wasi target",
+  );
+  expect(targetCpuTargetRefusal("x86-64-v3", "wasi", "wasm32")).not.toBeNull();
+});

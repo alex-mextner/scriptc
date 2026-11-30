@@ -314,13 +314,14 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
   "target-cpu": {
     entries: [
       {
-        term: "--target-cpu <baseline|x86-64-v2|x86-64-v3|x86-64-v4|apple-m1..m5|native>",
+        term: "--target-cpu <baseline|x86-64-v2|x86-64-v3|x86-64-v4|apple-m1..m5|simd128|native>",
         help: [
           "compile the program's code for a target CPU (default:",
           "baseline, portable across CPUs). x86-64 accepts v2..v4;",
           "ARM64 accepts concrete LLVM CPU names (apple-m1..m5,",
-          "neoverse-*, cortex-*). native selects the build host's",
-          "CPU. Also configurable via --cpu or SCRIPTC_CPU.",
+          "neoverse-*, cortex-*). wasm32-wasi accepts simd128.",
+          "native selects the build host's CPU. Also configurable",
+          "via --cpu or SCRIPTC_CPU.",
           "The runtime keeps its baseline code",
         ],
       },

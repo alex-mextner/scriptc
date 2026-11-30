@@ -3,10 +3,12 @@
 import type { SourceLocations } from "../backend/source-locations.js";
 import { byteNumberAccess } from "../ir/byte-numbers.js";
 import { BYTES_ELEMENT_SIZE } from "../ir/ir.js";
-import type { IrClassDef, IrExpr, IrFunction, IrStmt, SrcLoc } from "../ir/ir.js";
+import type { IrClassDef, IrExpr, IrFunction, IrLocal, IrStmt, SrcLoc } from "../ir/ir.js";
+import type { ByteSearchLoop } from "../ir/byte-search-loops.js";
 import { everyStmtList } from "../ir/traverse.js";
 import type {
   AccessKind,
+  ByteSearchFact,
   EntryFact,
   EntryRequirements,
   FactsRefusal,
@@ -66,7 +68,8 @@ function wellFormed(fact: EntryFact): boolean {
 function zeroBigIntLiteral(e: IrExpr | undefined): boolean {
   if (e?.kind === "libCall" && e.fn === "bigint.neg" && e.args.length === 1)
     return zeroBigIntLiteral(e.args[0]);
-  if (e?.kind !== "libCall" || e.fn !== "bigint.parse" || e.args[0]?.kind !== "strLit") return false;
+  if (e?.kind !== "libCall" || e.fn !== "bigint.parse" || e.args[0]?.kind !== "strLit")
+    return false;
   try {
     return BigInt(e.args[0].value) === 0n;
   } catch {
@@ -264,6 +267,46 @@ export class FactsIndex {
       stmt: () => true,
     });
     return out;
+  }
+
+  /** The byte search `facts` prove at the canonical loop `s` of `fn`
+   * (ir/byte-search-loops.ts), or undefined. Its operands are named by their
+   * source names, and each is a parameter or a local of `fn` itself. */
+  byteSearch(
+    fn: IrFunction,
+    facts: FunctionFacts,
+    s: IrStmt,
+    loop: ByteSearchLoop,
+  ): ByteSearchFact | undefined {
+    if (fn.async || fn.generator || !spendable(facts)) return undefined;
+    const captured = new Set(
+      [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((capture) => capture.localId),
+    );
+    const own = new Map<string, Pick<IrLocal, "name">>();
+    for (const l of fn.locals) own.set(l.id, l);
+    for (const p of fn.params) own.set(p.localId, p);
+    const name = (id: string): string | undefined =>
+      captured.has(id) ? undefined : own.get(id)?.name;
+    const receiver = name(loop.receiver.localId);
+    const base = name(loop.base.localId);
+    const end = name(loop.end.localId);
+    const needle = name(loop.needle.localId);
+    if (receiver === undefined || base === undefined || end === undefined || needle === undefined)
+      return undefined;
+    const fact = facts.byteSearch({
+      ...this.bytesOf(s.loc),
+      kind: loop.kind,
+      receiver,
+      base,
+      end,
+      needle,
+    });
+    // A provider outside the type system may answer any width or tail.
+    const width: number | undefined = fact?.width;
+    const tail: string | undefined = fact?.tail;
+    return (width === 4 || width === 16) && (tail === "proven" || tail === "selector")
+      ? fact
+      : undefined;
   }
 
   /** The entry obligations of `fn` the code generator may assume at entry:

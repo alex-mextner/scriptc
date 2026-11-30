@@ -55,6 +55,27 @@ export interface AccessSite extends SourceBytes {
   readonly statement: boolean;
 }
 
+/** A `for` statement the compiler would lower as a first-match byte search,
+ * `for (let i = base; i < end; i = (i + 1) | 0) if (receiver.getUint8(i) ===
+ * needle) return (i - base) | 0;` (or `receiver[i]` of a Uint8Array): its
+ * exact bytes and its operands' identifiers as written. */
+export interface LoopSite extends SourceBytes {
+  readonly kind: "dataViewGet" | "typedArrayGet";
+  readonly receiver: string;
+  readonly base: string;
+  readonly end: string;
+  readonly needle: string;
+}
+
+/** `0 <= base <= end <= base + width` for integers `base` and `end` at loop entry. `tail`: whether
+ * `base + width <=` the receiver's length is proven at loop entry, or left to
+ * the placement test the generated code makes (a test that chooses the scalar
+ * loop, never one that fails). */
+export interface ByteSearchFact {
+  readonly width: 4 | 16;
+  readonly tail: "proven" | "selector";
+}
+
 /** A caller obligation a function's body assumes at entry. `nonNeg`: the
  * parameter is non-negative. `leBytesLength`: `(param << shift) + offset` is
  * at most parameter `bytesParamIndex`'s byte length (`byteLength`) or
@@ -101,6 +122,9 @@ export interface FunctionFacts {
    * step-local: read and passed down, never returned past the step, stored,
    * or live across a `yield` or an `await`. */
   stepLocal(site: SourceBytes): boolean;
+  /** The loop at `site` is a byte search `fact` describes; undefined when
+   * no fact covers it or more than one could be meant. */
+  byteSearch(site: LoopSite): ByteSearchFact | undefined;
 }
 
 /** The facts of one source file. */

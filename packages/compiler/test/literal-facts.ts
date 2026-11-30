@@ -4,7 +4,9 @@
  * other text. */
 import type {
   AccessKind,
+  ByteSearchFact,
   EntryRequirements,
+  LoopSite,
   FunctionFacts,
   ModuleFacts,
   ProvenFacts,
@@ -25,6 +27,17 @@ export interface LiteralAccess {
   readonly width: number;
 }
 
+/** A proven byte search loop: its `for` statement's span, its operands'
+ * names, and the fact. */
+export interface LiteralByteSearch extends ByteSearchFact {
+  readonly span: LiteralSpan;
+  readonly kind: LoopSite["kind"];
+  readonly receiver: string;
+  readonly base: string;
+  readonly end: string;
+  readonly needle: string;
+}
+
 export interface LiteralFunction {
   readonly name: string;
   readonly span: LiteralSpan;
@@ -35,6 +48,7 @@ export interface LiteralFunction {
   readonly accesses?: readonly LiteralAccess[];
   readonly nonZeroDivisors?: readonly LiteralSpan[];
   readonly stepLocal?: readonly LiteralSpan[];
+  readonly byteSearches?: readonly LiteralByteSearch[];
 }
 
 export interface LiteralModule {
@@ -82,6 +96,20 @@ function functionFacts(fn: LiteralFunction): FunctionFacts {
     },
     nonZero: (site) => (fn.nonZeroDivisors ?? []).some((span) => same(span, site)),
     stepLocal: (site) => (fn.stepLocal ?? []).some((span) => same(span, site)),
+    byteSearch(site): ByteSearchFact | undefined {
+      const matches = (fn.byteSearches ?? []).filter(
+        (s) =>
+          same(s.span, site) &&
+          s.kind === site.kind &&
+          s.receiver === site.receiver &&
+          s.base === site.base &&
+          s.end === site.end &&
+          s.needle === site.needle,
+      );
+      return matches.length === 1
+        ? { width: matches[0]!.width, tail: matches[0]!.tail }
+        : undefined;
+    },
   };
 }
 

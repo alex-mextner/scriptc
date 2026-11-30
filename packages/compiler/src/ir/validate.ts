@@ -4229,6 +4229,21 @@ function validateFunction(
       if (e.type.kind !== "f64") err("experimental.comptimeHoleU32 must have type f64", e.loc);
       return;
     }
+    if (e.name === "bytes.firstEqual") {
+      if (e.args.length !== 6) err("bytes.firstEqual takes exactly six arguments", e.loc);
+      for (const a of e.args) checkExpr(a);
+      const [receiver, base, end, needle, width, tail] = e.args;
+      if (receiver?.type.kind !== "bytes" || receiver.type.elem !== "u8")
+        err("bytes.firstEqual receiver must be u8 bytes", e.loc);
+      for (const a of [base, end, needle])
+        if (a?.type.kind !== "f64") err("bytes.firstEqual operands must be f64", e.loc);
+      if (width?.kind !== "numLit" || (width.value !== 4 && width.value !== 16))
+        err("bytes.firstEqual width must be the literal 4 or 16", e.loc);
+      if (tail?.kind !== "numLit" || (tail.value !== 0 && tail.value !== 1))
+        err("bytes.firstEqual tail must be the literal 0 or 1", e.loc);
+      if (e.type.kind !== "f64") err("bytes.firstEqual must have type f64", e.loc);
+      return;
+    }
     if (e.name === "experimental.popcnt32" || e.name === "experimental.ctz32") {
       if (e.args.length !== 1) err(`${e.name} takes exactly one argument`, e.loc);
       for (const a of e.args) {

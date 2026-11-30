@@ -4595,6 +4595,17 @@ export type IrExpr =
         | "experimental.ctz64"
         | "experimental.probeEnabled"
         | "experimental.probeFire"
+        /* A proven first-equal byte search (backend/llvm/byte-searches.ts):
+         * bytes.firstEqual (receiver bytes, base f64, end f64, needle f64,
+         * width numLit 4 | 16, tail numLit 1 when `base + width` is proven
+         * within the receiver's length, else 0) → f64. The first `i` in
+         * `[base, end)` whose byte equals `needle` answers `i - base`, no
+         * such byte -1 (a needle that is no integer in 0..255 equals none),
+         * and -2 when the run-time placement or a shared backing sends the
+         * search to its scalar loop. Only the byte search lowering makes it,
+         * for a loop whose facts prove `0 <= base <= end <= base + width`.
+         * It reads the receiver and never throws. */
+        | "bytes.firstEqual"
         /* LifetimeRegion (@scriptc/experimental), in modules with
          * lifetimeRegions: region.create () → f64, a fresh region id;
          * region.enter (f64 id) → void makes it the thread's current

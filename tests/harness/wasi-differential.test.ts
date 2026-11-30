@@ -14,6 +14,12 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { compile, compileLibrary } from "@scriptc/compiler";
 import { emitNativeArtifact } from "../../packages/compiler/src/backend/native-codegen.js";
 import { WASM32_WASI_TARGET } from "../../packages/compiler/src/backend/targets.js";
+import {
+  granted,
+  proven,
+  scratch,
+  source as byteSearches,
+} from "../../packages/compiler/test/byte-search-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../..");
@@ -705,5 +711,40 @@ ${[0, 1, 2]
     const node = await execFileAsync(process.execPath, [entry]);
     expect(result.stdout).toBe(node.stdout);
     expect(result.stderr).toBe(node.stderr);
+  });
+
+  test("a proven byte search answers what Node answers, by SIMD128 and by words", async () => {
+    const dir = await scratch("scriptc-wasi-byte-search-");
+    try {
+      const entry = join(dir, "main.ts");
+      await writeFile(entry, byteSearches);
+      const node = await run(process.execPath, ["--no-warnings", entry]);
+      expect(node.exitCode).toBe(0);
+      // i8x16.eq then i8x16.bitmask: the SIMD128 compare, which only the
+      // SIMD128 build has.
+      const bitmask = Buffer.from([0xfd, 0x23, 0xfd, 0x64]);
+      for (const cpu of [undefined, "simd128"] as const) {
+        const outPath = join(dir, `${cpu ?? "words"}.wasm`);
+        const result = await compile(entry, {
+          outDir: dir,
+          outPath,
+          facts: proven(entry, granted),
+          ...(cpu === undefined ? {} : { targetCpu: cpu }),
+        });
+        if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
+        expect((await readFile(outPath)).includes(bitmask), cpu ?? "words").toBe(cpu === "simd128");
+        const wasm = await run(process.execPath, [
+          "--no-warnings",
+          "--experimental-wasi-unstable-preview1",
+          "-e",
+          WASI_RUNNER,
+          outPath,
+        ]);
+        expect(wasm.stdout, cpu ?? "words").toBe(node.stdout);
+        expect(wasm.exitCode).toBe(0);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

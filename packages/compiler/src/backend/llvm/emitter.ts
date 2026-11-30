@@ -116,6 +116,7 @@ import {
 import { inlineArraysApply, programLifetimeClassOf } from "./inline-arrays.js";
 import { pairRowSums } from "../../ir/row-pairs.js";
 import { jamSaturatingLoops } from "../../ir/saturating-loop-jams.js";
+import { emitByteSearch, lowerByteSearches } from "./byte-searches.js";
 import { jamRuntimeCountLoops } from "../../ir/runtime-jam-loops.js";
 import {
   allocatedLiteral,
@@ -982,10 +983,18 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                       freezeInitOnlyGlobals(
                                         holdCharLocalsAsUnits(
                                           dropUnwrittenPropertyBags(
-                                            encodeHexAppendLoops(
-                                              runPairedWhileLoopsAsFor(
-                                                shareDataViewWindows(mod, nodes),
+                                            lowerByteSearches(
+                                              encodeHexAppendLoops(
+                                                runPairedWhileLoopsAsFor(
+                                                  shareDataViewWindows(mod, nodes),
+                                                  nodes,
+                                                ),
                                                 nodes,
+                                              ),
+                                              moduleFacts(
+                                                mod,
+                                                options,
+                                                writtenPositionsOf(mod, options),
                                               ),
                                               nodes,
                                             ),
@@ -1061,6 +1070,34 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     analysis: prepared?.mod === emitted ? prepared : null,
     nodes: rounds.nodes,
   };
+}
+
+/** The source as written, when the build reads positions from it. */
+function writtenPositionsOf(mod: IrModule, options: LlvmTargetOptions): SourceLocations | null {
+  return options.positionSources === undefined
+    ? null
+    : new SourceLocations(
+        options.positionSources,
+        options.positionSourceLoader,
+        mod.writtenSources,
+      );
+}
+
+/** The caller's facts bound to `mod`'s source as written: through its written
+ * positions when the build has them, else through its debug sources. */
+function moduleFacts(
+  mod: IrModule,
+  options: LlvmTargetOptions,
+  written: SourceLocations | null,
+): FactsIndex | null {
+  return options.facts === undefined
+    ? null
+    : new FactsIndex(
+        options.facts,
+        written ??
+          new SourceLocations(options.debugSources ?? new Map(), undefined, mod.writtenSources),
+        mod.classes,
+      );
 }
 
 /** The emitter of a prepared module: its whole-program analyses, which
@@ -2681,11 +2718,8 @@ export class LlEmitter {
     // well, and a sanitized build accepts the instrumented stores so that
     // calls such as util.getCallSites answer real positions there too.
     this.stackPositions = this.stackTraces && options.positionSources !== undefined;
+    this.writtenPositions = writtenPositionsOf(mod, options);
     const positionSources = options.positionSources;
-    this.writtenPositions =
-      positionSources === undefined
-        ? null
-        : new SourceLocations(positionSources, options.positionSourceLoader, mod.writtenSources);
     this.sourceTextOf =
       positionSources === undefined
         ? options.positionSourceLoader
@@ -2796,15 +2830,7 @@ export class LlEmitter {
     this.omitMain = options.omitMain === true;
     this.exportedFunctions = new Set(mod.exportedFunctions ?? []);
     this.checkFreeFunctions = new Set(mod.contracts?.checkFree ?? []);
-    this.factsIndex =
-      options.facts !== undefined
-        ? new FactsIndex(
-            options.facts,
-            this.writtenPositions ??
-              new SourceLocations(options.debugSources ?? new Map(), undefined, mod.writtenSources),
-            mod.classes,
-          )
-        : null;
+    this.factsIndex = moduleFacts(mod, options, this.writtenPositions);
     this.requireProofs = options.requireProofs === true || this.factsIndex !== null;
     if (this.omitMain) this.stackTraces = false;
     this.detachedExit = options.detachedExit === true;
@@ -9225,6 +9251,7 @@ export class LlEmitter {
     )
       return this.emitBitIntrinsic(e);
     if (e.name === "experimental.probeEnabled") return this.emitProbeEnabled(e);
+    if (e.name === "bytes.firstEqual") return emitByteSearch(this, e);
     if (e.name === "experimental.probeFire") return this.emitProbeFire(e);
     if (
       e.name === "region.create" ||
