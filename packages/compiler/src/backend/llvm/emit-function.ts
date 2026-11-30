@@ -1228,27 +1228,50 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
             : `${emitter.llType(p.type)} %a${index}`,
       );
       const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
+      // A kept export lends its pointer arguments: its caller keeps its own
+      // reference. A body that consumes a parameter (not in its borrowed set
+      // in call-lifetimes.ts) releases it, so the wrapper first takes a
+      // reference for exactly those; a borrowed parameter passes as it is.
+      const lines: string[] = [];
+      let block = "entry";
+      fn.params.forEach((p, index) => {
+        if (!isRefCounted(p.type) || borrowed?.has(index) === true) return;
+        if (int32Abi?.params[index] || int32Abi?.uint64Params?.[index]) return;
+        if (emitter.llType(p.type) !== "ptr") return;
+        lines.push(
+          `  %a${index}.some = icmp ne ptr %a${index}, null`,
+          `  br i1 %a${index}.some, label %a${index}.own, label %a${index}.lent`,
+          `a${index}.own:`,
+          `  call ptr ${retainSym(emitter.shapeHost, p.type)}(ptr %a${index})`,
+          `  br label %a${index}.lent`,
+          `a${index}.lent:`,
+        );
+        block = `a${index}.lent`;
+      });
       // A kept export hands its caller an owned result. A body whose result
       // is borrowed from an argument (receivers.ts borrowedReturns) returns
       // +0, so the wrapper takes the caller's reference, as the owning
       // adapter does for program callers.
-      const callLine =
-        ret === "void"
-          ? `  tail call void @${targetSym}(${extArgs.join(", ")})\n  ret void`
-          : emitter.borrowedReturns.has(fn.name) && isRefCounted(fn.returnType)
-            ? [
-                `  %r = call ptr @${targetSym}(${extArgs.join(", ")})`,
-                `  %some = icmp ne ptr %r, null`,
-                `  br i1 %some, label %own, label %done`,
-                `own:`,
-                `  %owned = call ptr ${retainSym(emitter.shapeHost, fn.returnType)}(ptr %r)`,
-                `  br label %done`,
-                `done:`,
-                `  %v = phi ptr [ %owned, %own ], [ null, %entry ]`,
-                `  ret ptr %v`,
-              ].join("\n")
-            : `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})\n  ret ${ret} %r`;
-      body += `\ndefine ${ret} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${callLine}\n}`;
+      if (ret === "void")
+        lines.push(`  tail call void @${targetSym}(${extArgs.join(", ")})`, `  ret void`);
+      else if (emitter.borrowedReturns.has(fn.name) && isRefCounted(fn.returnType))
+        lines.push(
+          `  %r = call ptr @${targetSym}(${extArgs.join(", ")})`,
+          `  %some = icmp ne ptr %r, null`,
+          `  br i1 %some, label %own, label %done`,
+          `own:`,
+          `  %owned = call ptr ${retainSym(emitter.shapeHost, fn.returnType)}(ptr %r)`,
+          `  br label %done`,
+          `done:`,
+          `  %v = phi ptr [ %owned, %own ], [ null, %${block} ]`,
+          `  ret ptr %v`,
+        );
+      else
+        lines.push(
+          `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})`,
+          `  ret ${ret} %r`,
+        );
+      body += `\ndefine ${ret} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
     }
     // An export that returns a program class hands its caller the instance
     // with its own reference; later exports borrow it (their wrappers call
