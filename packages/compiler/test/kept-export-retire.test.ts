@@ -41,12 +41,17 @@ export function step(s: Scratch, add: number): number {
 }
 `;
 
-/** The kept-exports object of SCRATCH. `audited` counts its objects and
+/** The kept-exports object of `source`. `audited` counts its objects and
  * sanitizes its memory (the runtime's SCR_RC_AUDIT lane), so a host can see
  * a retire free the instance once and a use after it fault. */
-async function build(dir: string, outputKind: "llvm" | "obj", audited = false): Promise<string> {
+async function build(
+  dir: string,
+  outputKind: "llvm" | "obj",
+  audited = false,
+  source = SCRATCH,
+): Promise<string> {
   const entry = join(dir, "main.ts");
-  await writeFile(entry, SCRATCH);
+  await writeFile(entry, source);
   const outPath = join(dir, outputKind === "llvm" ? "main.ll" : "main.o");
   const built = await compile(entry, {
     outDir: dir,
@@ -132,6 +137,86 @@ test("a caller opens two instances, steps them interleaved, and retires each onc
     const module = await build(dir, "llvm", true);
     const harness = join(dir, "harness.c");
     await writeFile(harness, HARNESS);
+    const exe = join(dir, "harness");
+    await compileC({ cPath: harness, outPath: exe, linkInputs: [module], sanitize: true });
+    expect((await execFileAsync(exe)).stdout).toBe("ok\n");
+  });
+});
+
+// An export can return an instance its argument holds: the body borrows it
+// (`p.child` is a walk of a borrowed parameter), and the caller must still
+// receive a reference of its own, which retire then ends.
+const PARENT = `export class Child {
+  n: number = 0;
+}
+export class Parent {
+  readonly child: Child;
+  constructor() {
+    this.child = new Child();
+  }
+}
+export function openParent(): Parent {
+  return new Parent();
+}
+export function child(p: Parent): Child {
+  return p.child;
+}
+export function bump(c: Child): number {
+  c.n = c.n + 1;
+  return c.n;
+}
+export function parentCount(p: Parent): number {
+  return p.child.n;
+}
+`;
+
+test("an export that returns an instance its argument holds hands its caller a reference of its own", async () => {
+  await inDir("scriptc-retire-held-ir-", async (dir) => {
+    const ll = await readFile(await build(dir, "llvm", false, PARENT), "utf8");
+    const getter = /^define ptr @child\(ptr %\w+\)[^\n]*\{[\s\S]*?^\}/m.exec(ll);
+    expect(getter).not.toBeNull();
+    expect(getter![0]).toMatch(/call ptr @sc_retain_Child\(ptr %/);
+  });
+});
+
+const HELD_HARNESS = String.raw`#include <stdio.h>
+
+#define LABEL2(prefix, name) #prefix name
+#define LABEL(prefix, name) LABEL2(prefix, name)
+
+extern int main_init(void);
+extern void *openParent(void);
+extern void *child(void *p);
+extern double bump(void *c);
+extern double parentCount(void *p);
+extern void parent_retire(void *p) __asm__(LABEL(__USER_LABEL_PREFIX__, "openParent.retire"));
+extern void child_retire(void *c) __asm__(LABEL(__USER_LABEL_PREFIX__, "child.retire"));
+extern long scr_obj_live_count(void);
+
+int main(void) {
+  if (main_init() != 0) return 9;
+  long before = scr_obj_live_count();
+  void *p = openParent();
+  /* The child the parent holds, retired by its caller: the parent keeps it. */
+  void *c = child(p);
+  if (bump(c) != 1) return 10;
+  child_retire(c);
+  if (parentCount(p) != 1) return 11;
+  void *again = child(p);
+  if (bump(again) != 2) return 12;
+  child_retire(again);
+  parent_retire(p);
+  if (scr_obj_live_count() != before) return 13;
+  printf("ok\n");
+  return 0;
+}
+`;
+
+test("retiring an instance an argument holds leaves the holder's reference", async () => {
+  await inDir("scriptc-retire-held-native-", async (dir) => {
+    const module = await build(dir, "llvm", true, PARENT);
+    const harness = join(dir, "harness.c");
+    await writeFile(harness, HELD_HARNESS);
     const exe = join(dir, "harness");
     await compileC({ cPath: harness, outPath: exe, linkInputs: [module], sanitize: true });
     expect((await execFileAsync(exe)).stdout).toBe("ok\n");
