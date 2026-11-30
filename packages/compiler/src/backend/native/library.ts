@@ -195,7 +195,12 @@ export async function compileLibrarySupportBitcode(
   const rtDir = runtimeSrcDir();
   const driver = resolveCc();
   const build = libraryRuntimeBuild(opts, driver, rtDir);
-  const cflags = [...build.cflags, "-emit-llvm"];
+  // No debug info: a driver that emits it by default (zig cc) would carry
+  // the build's absolute paths into the object, and a runtime compiler older
+  // than the helper describes function-local statics in a form the helper's
+  // verifier rejects, which strips the program's debug info, its origins
+  // included. The runtime bodies keep their symbol names for profilers.
+  const cflags = [...build.cflags, "-emit-llvm", "-g0"];
   const sourcePaths = build.sources.map((f) => join(rtDir, f));
   // Inputs that change while the cache builds publish nothing: the units
   // then compile below, uncached. Any other failure is the build's.

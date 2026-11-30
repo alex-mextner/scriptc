@@ -1,13 +1,13 @@
 // A kept-export object that carries its support closure: the runtime bodies
 // its exports and initializer reach are linked into its one module, internal
-// to it, so a host links the object with no scriptc runtime and the object
-// holds no symbol of the dynamic tier.
-import { execFile } from "node:child_process";
+// to it, so a host links the object with no scriptc runtime and the module
+// holds every body the object runs.
+import { execFile, execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { linkNativeSupport } from "../src/backend/native-codegen.js";
 import { resolveCc } from "../src/backend/native/driver.js";
 import { compile } from "../src/index.js";
@@ -15,6 +15,15 @@ import { compile } from "../src/index.js";
 const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../../..");
 const INIT = "support_test_init";
+
+function zigOnPath(): boolean {
+  try {
+    execFileSync("zig", ["version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function inDir<T>(prefix: string, run: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -193,6 +202,35 @@ test("a support closure over a checked-dynamic value holds the dynamic tier's bo
     expect(ir).toMatch(/^define internal [^@]*@scr_dyn_\w+\(/m);
   });
 });
+
+// A driver that emits debug info by default (zig cc) leaves none in the
+// closure's runtime bodies: no build path reaches the artifact, and no
+// runtime compiler's debug-info form reaches the helper's verifier.
+test.skipIf(!zigOnPath())(
+  "a cross-target support closure carries no debug info of the runtime it links",
+  async () => {
+    vi.stubEnv("SCRIPTC_CC", "zigcc");
+    vi.stubEnv("SCRIPTC_TARGET", "wasm32-wasi");
+    try {
+      await inDir("scriptc-support-wasm-", async (dir) => {
+        const built = await buildClosure(
+          dir,
+          `export function digits(n: number): number {
+  return String(n).length;
+}
+`,
+          "llvm",
+        );
+        if (!built.ok) throw new Error(built.messages.join("\n"));
+        const ir = await readFile(built.path, "utf8");
+        expect(ir).toMatch(/^define internal [^@]*@scr_str_\w+\(/m);
+        expect(ir).not.toMatch(/runtime\/src\/scr_\w+\.c/);
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
 
 test("a support closure needs an async_free graph and an exported initializer", async () => {
   await inDir("scriptc-support-refusals-", async (dir) => {
