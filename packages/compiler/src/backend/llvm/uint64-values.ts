@@ -340,11 +340,19 @@ export function unboxUInt64(host: LlvmEmitterContext, ptrVal: string): string {
   return out;
 }
 
-/** Throw a named Error (TypeError / RangeError) and unwind the current frame. */
-function emitNamedThrow(host: LlvmEmitterContext, kind: string, message: string): void {
-  host.declare(`declare void @scr_throw_error_named(ptr, ptr)`);
+/** The runtime's error kinds (scr_error.h ScrErrorKind) a UInt64 operation throws. */
+const ERROR_KIND = { TypeError: 1, RangeError: 2 } as const;
+
+/** Throw a TypeError or RangeError and unwind the current frame. The message
+ * is C text with its byte length (scr_throw_error_msg). */
+function emitNamedThrow(
+  host: LlvmEmitterContext,
+  kind: keyof typeof ERROR_KIND,
+  message: string,
+): void {
+  host.declare(`declare void @scr_throw_error_msg(i32, ptr, ${host.sizeType})`);
   host.B.line(
-    `call void @scr_throw_error_named(ptr ${host.cstr(kind)}, ptr ${host.cstr(message)})`,
+    `call void @scr_throw_error_msg(i32 ${ERROR_KIND[kind]}, ptr ${host.cstr(message)}, ${host.sizeType} ${Buffer.byteLength(message, "utf8")})`,
   );
   host.emitUnwind();
 }
