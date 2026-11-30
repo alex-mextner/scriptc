@@ -234,6 +234,30 @@ test.skipIf(!zigOnPath())(
   },
 );
 
+test.skipIf(!zigOnPath())(
+	"a cross-target support closure accepts a Zig glibc-versioned Linux triple",
+	async () => {
+		vi.stubEnv("SCRIPTC_CC", "zigcc");
+		vi.stubEnv("SCRIPTC_TARGET", "aarch64-linux-gnu.2.28");
+		try {
+			await inDir("scriptc-support-linux-glibc-", async (dir) => {
+				const built = await buildClosure(
+					dir,
+					`export function digits(n: number): number {
+  return String(n).length;
+}
+`,
+					"llvm",
+				);
+				if (!built.ok) throw new Error(built.messages.join("\n"));
+				const ir = await readFile(built.path, "utf8");
+				expect(ir).toMatch(/^define internal [^@]*@scr_str_\w+\(/m);
+			});
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	},
+);
 test("a support closure needs an async_free graph and an exported initializer", async () => {
   await inDir("scriptc-support-refusals-", async (dir) => {
     const asyncGraph = await buildClosure(

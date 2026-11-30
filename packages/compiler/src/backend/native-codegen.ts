@@ -34,6 +34,7 @@ import {
   nativeCodegenTarget,
   nativeCodegenTargetRefusal,
   nativeHelperForTarget,
+  objectTargetEnvironment,
   type NativeHelperSpec,
   type NativeTargetSpec,
 } from "./targets.js";
@@ -454,12 +455,14 @@ export async function linkNativeSupport(
   llvm: LlvmInput,
   bitcode: readonly string[],
   scratchDir: string,
+  targetOverride?: NativeTargetSpec,
 ): Promise<string> {
-  const target = nativeCodegenTarget();
+  const env = objectTargetEnvironment(process.env);
+  const target = targetOverride ?? nativeCodegenTarget(env);
   if (target === null) {
     throw new NativeCodegenError(
       "SC3002",
-      nativeCodegenTargetRefusal() ?? "kept-export objects are unsupported for this target",
+      nativeCodegenTargetRefusal(env) ?? "kept-export objects are unsupported for this target",
       "unsupported_target",
     );
   }

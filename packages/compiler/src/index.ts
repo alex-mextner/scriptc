@@ -1506,7 +1506,7 @@ async function prepareExecutableInput(
           join(scratch, "units"),
         );
         timing("support-bitcode");
-        llvm = await linkNativeSupport(llvm, bitcode, scratch);
+        llvm = await linkNativeSupport(llvm, bitcode, scratch, objectTarget);
       } catch (err) {
         if (!(err instanceof NativeCodegenError)) throw err;
         return {
