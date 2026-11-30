@@ -4,11 +4,21 @@
  * Node-hosted compiler installs Node's own (host-node.ts); the self-hosted
  * compiler installs what its toolchain manifest names (native/compiler.ts). */
 import { resolveCjsRuntime } from "../frontend/cjs-resolve.js";
+import type { ProbeOutput } from "./snapshot.js";
 
 /** The static effect gate's verdict on a module (effect-gate.ts). */
 export type IslandEffectGate = (
   path: string,
 ) => { ok: true; files: string[] } | { ok: false; reason: string; file: string };
+
+/** Probes the island modules `modules` of the libnode pack at `packDir`
+ * (snapshot.ts), `own` being those whose code is the program's own: what
+ * each load did, or why the probe could not run. */
+export type IslandProbe = (
+  packDir: string,
+  modules: string[],
+  own: string[],
+) => ProbeOutput | string;
 
 export interface IslandBuildHost {
   /** `require.resolve(spec)` from `fromFile` for island code (scope-B NI-4);
@@ -21,12 +31,16 @@ export interface IslandBuildHost {
    * compiler itself, or null. */
   compilerPackage: (name: string) => string | null;
   /** The directory of the runtime's C sources, from which the deferral probe
-   * host is built (snapshot.ts), or null when the installation has none. */
+   * host is built (probe-host.ts), or null when the installation has none. */
   runtimeSources: () => string | null;
   /** The static effect gate, which admits a module of the program to the
    * probe and words the deferral trace. It parses with the TypeScript 5
    * JavaScript parser, so only the Node-hosted compiler has it. */
   effectGate?: IslandEffectGate;
+  /** The deferral probe (probe-host.ts). It starts child processes, so a
+   * compiler linked into another program has none, and its island loads
+   * stay eager. */
+  probe?: IslandProbe;
 }
 
 let host: IslandBuildHost = { compilerPackage: () => null, runtimeSources: () => null };

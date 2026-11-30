@@ -65,6 +65,7 @@ import { clearFenceEvalCaches } from "../library/fence-eval.js";
 import { archiveNativeLibrary, localizeNativeLibrary, linkNativeWasmLibrary } from "./library.js";
 import { compilerInstalledPackage, type NativeToolchain } from "./toolchain.js";
 import { setIslandBuildHost } from "../node-islands/host.js";
+import { runProbe } from "../node-islands/probe-host.js";
 import { createComptimeEvaluator } from "../frontend/comptime.js";
 import { contentDigest, fileDigest, partsDigest, type NativeCache } from "./cache.js";
 import {
@@ -205,6 +206,7 @@ export class NativeCompiler {
     // Island builds (executable/islands.ts) find the libnode pack installed
     // with this compiler and build their probe host from its runtime sources.
     setIslandBuildHost({
+      probe: runProbe,
       compilerPackage: (name) => compilerInstalledPackage(toolchain, name),
       runtimeSources: () =>
         toolchain.runtimeSourceRoot === undefined ? null : join(toolchain.runtimeSourceRoot, "src"),

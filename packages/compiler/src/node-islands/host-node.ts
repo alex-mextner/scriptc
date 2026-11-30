@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { nodeCompilerPackage } from "./compiler-package-node.js";
 import { effectGate } from "./effect-gate.js";
 import { setIslandBuildHost } from "./host.js";
+import { runProbe } from "./probe-host.js";
 
 export function installNodeIslandBuildHost(): void {
   setIslandBuildHost({
@@ -15,5 +16,6 @@ export function installNodeIslandBuildHost(): void {
       return runtime === null ? null : join(runtime, "src");
     },
     effectGate,
+    probe: runProbe,
   });
 }

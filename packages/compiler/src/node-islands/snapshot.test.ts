@@ -13,10 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import type { IrModule } from "../ir/ir.js";
+import { probeHostDirectory } from "./probe-host.js";
+import { islandBuildHost, setIslandBuildHost } from "./host.js";
 import {
   evaluationOrder,
   finalizeDeferredIslands,
-  probeHostDirectory,
   type ProbeOutput,
   type ProbeValue,
 } from "./snapshot.js";
@@ -75,8 +76,14 @@ describe.skipIf(process.platform === "win32")("the probe host's directory", () =
 
 /** A project whose entry imports the island module `dep` (one deferred
  * island load), and a stand-in for the probe whose recorded load of the
- * module read `env` and exported `{ url }`. */
-function deferredProject(scriptc: unknown, env: [string, string | null][], url: string) {
+ * module read `env` and exported `{ url }`. `probeFrom` "host" asks the
+ * installed compiler host's probe instead of the stand-in. */
+function deferredProject(
+  scriptc: unknown,
+  env: [string, string | null][],
+  url: string,
+  probeFrom: "stand-in" | "host" = "stand-in",
+) {
   const root = scratch();
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "app", scriptc }));
   const file = join(root, "node_modules", "dep", "index.js");
@@ -111,7 +118,10 @@ function deferredProject(scriptc: unknown, env: [string, string | null][], url: 
     ],
     objects: { "1": { f: 0, p: false, m: [["url", { s: url }]] } },
   };
-  const decisions = finalizeDeferredIslands(mod, join(root, "main.ts"), root, () => probe);
+  const decisions =
+    probeFrom === "host"
+      ? finalizeDeferredIslands(mod, join(root, "main.ts"), root)
+      : finalizeDeferredIslands(mod, join(root, "main.ts"), root, () => probe);
   return { decisions, call, text: JSON.stringify(mod) };
 }
 
@@ -193,6 +203,22 @@ describe("environment boot guards", () => {
     expect(decisions[0]!.deferred).toBe(true);
     expect(call.fn).toBe("nodeIsland.defer");
     expect(text).toContain("E 8:NODE_ENV 1 10:production");
+  });
+});
+
+describe("a compiler host without the deferral probe", () => {
+  test("keeps every island load eager and says why", () => {
+    const installed = islandBuildHost();
+    setIslandBuildHost({ compilerPackage: () => null, runtimeSources: () => null });
+    try {
+      const { decisions, call } = deferredProject({}, [], "https://example.com", "host");
+      expect(decisions.map((d) => [d.deferred, d.reason])).toEqual([
+        [false, "the compiler host runs no deferral probe"],
+      ]);
+      expect(call.fn).toBe("nodeIsland.require");
+    } finally {
+      setIslandBuildHost(installed);
+    }
   });
 });
 
