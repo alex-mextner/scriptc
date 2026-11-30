@@ -316,10 +316,12 @@ import { emitIntrinsicExpr, emitSerializationExpr, emitAsyncExpr } from "./expr-
 import { PublishWalkers } from "./publish.js";
 import {
   computeConstructionFacts,
+  computeFreshBytesFields,
   computeImmutableFields,
   stableGlobals,
   type ImmutableFields,
 } from "../immutability.js";
+import { spendable } from "../../contracts/facts-index.js";
 import { computeCycleMutability, hierarchyUnitOfClass } from "../cycle-mutability.js";
 import { computePublishedTypes, type PublishedTypes } from "../publication.js";
 import { emitExpr } from "./expr-dispatch.js";
@@ -2097,6 +2099,9 @@ export class LlEmitter {
   /** Construction-only class and record fields (immutability.ts); null
    * where the facts are disabled. */
   private readonly immutableFields: ImmutableFields | null;
+  /** Construction-only class fields whose every store writes a fresh
+   * unshared `bytesNew` allocation: distinct fields cannot alias. */
+  private readonly freshBytesFields: ReadonlySet<string>;
   /** Constructor function names: their bodies may still write their own
    * `this`'s construction-only fields. */
   readonly constructorFunctions: ReadonlySet<string>;
@@ -2948,6 +2953,7 @@ export class LlEmitter {
     // One field-mutability answer serves immutable fields and traced shapes.
     const cycleMutability = computeCycleMutability(mod, hierarchyUnitOfClass(mod), dynamicStores);
     this.immutableFields = computeImmutableFields(mod, dynamicStores, cycleMutability);
+    this.freshBytesFields = computeFreshBytesFields(mod, this.immutableFields, this.nodeIndex);
     this.constructorFunctions = new Set((mod.classes ?? []).map((c) => `%${c.name}.constructor`));
     this.indirectMayThrow = mt.indirect || mod.workers === true;
     for (const cls of mod.classes ?? []) {
@@ -7046,6 +7052,7 @@ export class LlEmitter {
     LOOPS.of(this).bytesLoopEntries ??= findInitializedByteLoopBindings(fn);
     const initialized = LOOPS.of(this).bytesLoopEntries!.get(s);
     if (!initialized) return null;
+    LOOPS.of(this).bytesLoopDisjoint ??= this.buildBytesLoopDisjoint(fn);
     const invariantGlobals = new Set(this.stableGlobals);
     for (const global of this.initializerBindings.get(fn.name) ?? [])
       invariantGlobals.add(global.id);
@@ -7063,9 +7070,78 @@ export class LlEmitter {
         owned: this.bytesOwned,
         scalarStrings: new Set(this.stringSlices.keys()),
         unitSafeFunctions: this.unitSafeFunctions(),
+        disjointPair: LOOPS.of(this).bytesLoopDisjoint!,
       },
       paired,
     );
+  }
+
+  /** Static disjointness predicate for typed-array receiver locals in `fn`:
+   * certified disjoint parameter pairs and distinct construction-only class
+   * fields initialized strictly to fresh `bytesNew` allocations. */
+  private buildBytesLoopDisjoint(fn: IrFunction): (a: string, b: string) => boolean {
+    const fnFacts = this.factsIndex?.functionFor(fn) ?? null;
+    const hasCertified =
+      fnFacts !== null && spendable(fnFacts) && fnFacts.disjointParams.length > 0;
+    const hasFreshFields = !this.inConstructor && this.freshBytesFields.size > 0;
+    if (!hasCertified && !hasFreshFields) return () => false;
+    const rebound = new Set<string>();
+    const declCount = new Map<string, number>();
+    const declInit = new Map<string, IrExpr>();
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (e.kind === "assignExpr" || e.kind === "incDec") rebound.add(e.localId);
+        return true;
+      },
+      stmt: (st) => {
+        if (st.kind === "varDecl") {
+          declCount.set(st.localId, (declCount.get(st.localId) ?? 0) + 1);
+          if (st.init !== null) declInit.set(st.localId, st.init);
+        } else if (st.kind === "assign" || st.kind === "forOf") {
+          rebound.add(st.localId);
+        } else if (st.kind === "tryCatch" && st.catchLocalId !== null) {
+          rebound.add(st.catchLocalId);
+        }
+        return true;
+      },
+    });
+    const certifiedPairs = new Set<string>();
+    if (hasCertified) {
+      for (const [ai, bi] of fnFacts.disjointParams) {
+        if (!Number.isInteger(ai) || !Number.isInteger(bi)) continue;
+        if (ai < 0 || bi < 0 || ai >= fn.params.length || bi >= fn.params.length || ai === bi)
+          continue;
+        const pa = fn.params[ai]!;
+        const pb = fn.params[bi]!;
+        if (pa.type.kind !== "bytes" || pb.type.kind !== "bytes") continue;
+        if (rebound.has(pa.localId) || rebound.has(pb.localId)) continue;
+        certifiedPairs.add(`${pa.localId}\0${pb.localId}`);
+        certifiedPairs.add(`${pb.localId}\0${pa.localId}`);
+      }
+    }
+    const fieldTag = new Map<string, string>();
+    if (hasFreshFields && this.immutableFields !== null) {
+      for (const [id, init] of declInit) {
+        if (rebound.has(id) || declCount.get(id) !== 1) continue;
+        const local = this.currentLocals.get(id);
+        if (!local || local.boxed || local.tdz || this.captureIds.has(id)) continue;
+        if (
+          init.kind === "fieldGet" &&
+          init.type.kind === "bytes" &&
+          this.immutableFields.classField(init.className, init.field)
+        ) {
+          const key = this.immutableFields.classFieldKey(init.className, init.field);
+          if (this.freshBytesFields.has(key)) fieldTag.set(id, key);
+        }
+      }
+    }
+    return (a: string, b: string): boolean => {
+      if (a === b) return false;
+      if (certifiedPairs.has(`${a}\0${b}`)) return true;
+      const fa = fieldTag.get(a);
+      const fb = fieldTag.get(b);
+      return fa !== undefined && fb !== undefined && fa !== fb;
+    };
   }
 
   private unitSafe: UnitSafeFunctions | null | undefined;

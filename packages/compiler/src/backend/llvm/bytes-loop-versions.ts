@@ -56,13 +56,25 @@ interface KeyedTerm extends Term {
   key: string;
 }
 
+/** An inner int32-truncating shift (`scale * counter + offset`) whose values
+ * must stay within INT32_RANGE so the shift equals exact multiplication. */
+interface SubWrap {
+  scale: number;
+  offset: number;
+}
+
 /** Every access of `receiver` at a while loop counter `c + d` happens while
  * `c < bound` (`c <= bound` when `inclusive`) holds and before the counter
  * advances, so it is in bounds when `bound + slack <= length`.
  *
  * A descending index `base - c + d` is largest at `c = 0` and smallest at
  * the counter's last value below the bound, so it is in bounds when
- * `base + slack <= length` and `bound <= base + 1 - adj + d`. */
+ * `base + slack <= length` and `bound <= base + 1 - adj + d`.
+ *
+ * A strided or invariant-offset ascending index `base + scale * c + d`
+ * (including `off + (c << k)` and `(off + c) | 0`) tests both the entry
+ * endpoint `base + scale * c_entry + minOffset >= 0` and the upper endpoint
+ * `base + scale * maxC + maxEnd < length` (plus any int32 wrap ranges). */
 interface BoundedCheck {
   receiver: number;
   bound: IrExpr;
@@ -70,6 +82,19 @@ interface BoundedCheck {
   /** The invariant `base` of a descending index and its term key, and the
    * offset the bound's test adds to it. */
   descending?: { base: IrExpr; key: string; lower: number };
+  /** Generalized ascending index with invariant base, stride, condition offset,
+   * or int32 wrap (`| 0` / `<< k`). */
+  strided?: {
+    counter: string;
+    inclusive: boolean;
+    condOffset: number;
+    scale: number;
+    base?: { expr: IrExpr; key: string };
+    minOffset: number;
+    maxEnd: number;
+    wrapped: { minOffset: number; maxOffset: number } | null;
+    subWraps: SubWrap[];
+  };
 }
 
 /** A while loop counter whose entry value the guard tests: an exact
@@ -102,6 +127,7 @@ interface AffineCheck {
   minOffset: number;
   maxEnd: number;
   wrapped: { minOffset: number; maxOffset: number } | null;
+  subWraps: SubWrap[];
 }
 
 export interface BytesLoopVersion {
@@ -160,12 +186,19 @@ export interface BytesLoopVersion {
   /** Integer ranges of affine index operands that hold in the unchecked
    * loop (where the guard bounds the counter). */
   ranges: ReadonlyMap<IrExpr, IntegerRange>;
-  /** Typed-array receivers whose element ranges the guard proves disjoint,
-   * and the receiver of each of their element reads and writes. The fast
-   * copy gives each receiver its own alias scope, so a store to one view
-   * leaves the elements of the others in registers. Null when the loop
-   * writes no element, or reads and writes a single view. */
-  scopes: { receivers: number[]; nodes: ReadonlyMap<Node, number> } | null;
+  /** Typed-array receivers whose element ranges are disjoint between any
+   * written view and the other views, and the receiver of each of their
+   * iterating-path element reads and writes. `written` names receivers that
+   * are written on non-exiting paths; `checkPairs` are the pairs that need a
+   * runtime range-disjointness test (excluding read-read pairs and statically
+   * proven disjoint pairs). Null when the loop writes no element on an
+   * iterating path, or reads and writes a single view. */
+  scopes: {
+    receivers: number[];
+    written: ReadonlySet<number>;
+    checkPairs: readonly [number, number][];
+    nodes: ReadonlyMap<Node, number>;
+  } | null;
 }
 
 export interface BytesLoopFacts {
@@ -191,6 +224,10 @@ export interface BytesLoopFacts {
   /** The functions a loop over a string's UTF-16 units may call; absent
    * or null where emitted code does not read the runtime's scan receiver. */
   unitSafeFunctions?: UnitSafeFunctions | null;
+  /** Optional static disjointness predicate for two receiver local ids
+   * (e.g., distinct fresh construction-only class fields or certified
+   * disjoint parameters). */
+  disjointPair?: (a: string, b: string) => boolean;
 }
 
 const MAX_COST = 400;
@@ -406,6 +443,8 @@ function matchVersion(
     counter: number;
     terms: KeyedTerm[];
     offset: number;
+    /** Inner `<< k` nodes whose exact scaled values must fit in int32. */
+    subWraps?: { scale: number; offset: number; node: IrExpr }[];
   }
   // Every operand of an affine index is `counter * k + Σ terms + offset`.
   // Invariant terms need proven ranges or the guard's test (guarded terms).
@@ -456,7 +495,13 @@ function matchVersion(
           ...left.terms,
           ...right.terms.map((t) => ({ expr: t.expr, sign: sign * t.sign, key: t.key })),
         ];
-        const result = { counter: left.counter + sign * right.counter, terms, offset };
+        const subWraps = [...(left.subWraps ?? []), ...(right.subWraps ?? [])];
+        const result: Affine = {
+          counter: left.counter + sign * right.counter,
+          terms,
+          offset,
+          ...(subWraps.length > 0 ? { subWraps } : {}),
+        };
         if (result.counter !== 0 || facts.ranges.get(e)) return result;
       }
     }
@@ -479,7 +524,40 @@ function matchVersion(
           const counterScale = inner.counter * factor,
             offset = inner.offset * factor;
           if (Math.abs(counterScale) <= MAX_OFFSET && Math.abs(offset) <= MAX_OFFSET)
-            return { counter: counterScale, terms: [], offset };
+            return {
+              counter: counterScale,
+              terms: [],
+              offset,
+              ...(inner.subWraps ? { subWraps: inner.subWraps } : {}),
+            };
+        }
+      }
+    }
+    // A constant power-of-two left shift of the counter: `i << 2`,
+    // `(i + 1) << 3`. Equals `inner * (1 << shift)` while the shifted result
+    // stays within signed int32, which the guard tests via `subWraps`.
+    if (
+      e.kind === "bin" &&
+      e.op === "<<" &&
+      e.left.type.kind === "f64" &&
+      e.right.kind === "numLit" &&
+      Number.isSafeInteger(e.right.value)
+    ) {
+      const shift = e.right.value & 31;
+      if (shift >= 0 && shift <= 30) {
+        const factor = 2 ** shift;
+        const inner = affine(e.left);
+        if (inner && inner.counter !== 0 && inner.terms.length === 0) {
+          const counterScale = inner.counter * factor,
+            offset = inner.offset * factor;
+          if (Math.abs(counterScale) <= MAX_OFFSET && Math.abs(offset) <= MAX_OFFSET) {
+            return {
+              counter: counterScale,
+              terms: [],
+              offset,
+              subWraps: [...(inner.subWraps ?? []), { scale: counterScale, offset, node: e }],
+            };
+          }
         }
       }
     }
@@ -534,7 +612,10 @@ function matchVersion(
         // length needs the binding itself, not a temp the body declares.
         if (
           e.kind === "bytesIntrinsic" &&
-          e.method === "length" &&
+          (e.method === "length" ||
+            (e.method === "byteLength" &&
+              e.receiver.type.kind === "bytes" &&
+              (e.receiver.type.elem === "u8" || e.receiver.type.elem === "u8c"))) &&
           e.receiver.kind === "varRef" &&
           e.receiver.type.kind === "bytes" &&
           invariant(e.receiver.localId)
@@ -551,6 +632,8 @@ function matchVersion(
           return `string-length:${e.receiver.localId}`;
         return pureKey(e);
       },
+      pureKey,
+      temp,
     });
   }
   const receivers: { ref: VarRef; global: boolean; string: boolean }[] = [];
@@ -558,7 +641,14 @@ function matchVersion(
   const fixed = new Map<number, { check: FixedCheck; nodes: Node[] }>();
   const affineChecks = new Map<
     string,
-    { check: AffineCheck; nodes: Node[]; operands: Set<IrExpr>; casts: Set<Int32Cast> }
+    {
+      check: AffineCheck;
+      nodes: Node[];
+      operands: Set<IrExpr>;
+      casts: Set<Int32Cast>;
+      subWrapNodes: Set<IrExpr>;
+      subWrapKeys: Set<string>;
+    }
   >();
   const receiverOf = (ref: VarRef): number => {
     let index = receiverIndex.get(ref.localId);
@@ -633,6 +723,7 @@ function matchVersion(
       const key = `${receiver}|${shape.counter}|${terms.map((t) => `${t.sign}${t.key}`).join(",")}`;
       const end = shape.offset + width - 1;
       const group = affineChecks.get(key);
+      const subWraps = shape.subWraps ?? [];
       if (group) {
         group.check.minOffset = Math.min(group.check.minOffset, shape.offset);
         group.check.maxEnd = Math.max(group.check.maxEnd, end);
@@ -646,9 +737,28 @@ function matchVersion(
             : { minOffset: shape.offset, maxOffset: shape.offset };
           group.casts.add(wrapped);
         }
+        for (const sw of subWraps) {
+          const swKey = `${sw.scale}|${sw.offset}`;
+          if (!group.subWrapKeys.has(swKey)) {
+            group.subWrapKeys.add(swKey);
+            group.check.subWraps.push({ scale: sw.scale, offset: sw.offset });
+          }
+          group.subWrapNodes.add(sw.node);
+        }
         group.nodes.push(node);
         for (const operand of operands) group.operands.add(operand);
-      } else
+      } else {
+        const subWrapKeys = new Set<string>();
+        const dedupSubWraps: SubWrap[] = [];
+        const subWrapNodes = new Set<IrExpr>();
+        for (const sw of subWraps) {
+          const swKey = `${sw.scale}|${sw.offset}`;
+          if (!subWrapKeys.has(swKey)) {
+            subWrapKeys.add(swKey);
+            dedupSubWraps.push({ scale: sw.scale, offset: sw.offset });
+          }
+          subWrapNodes.add(sw.node);
+        }
         affineChecks.set(key, {
           check: {
             receiver,
@@ -657,22 +767,85 @@ function matchVersion(
             minOffset: shape.offset,
             maxEnd: end,
             wrapped: wrapped !== null ? { minOffset: shape.offset, maxOffset: shape.offset } : null,
+            subWraps: dedupSubWraps,
           },
           nodes: [node],
           operands,
           casts: new Set(wrapped !== null ? [wrapped] : []),
+          subWrapNodes,
+          subWrapKeys,
         });
+      }
       return;
     }
     const bounded = whileAccesses?.accesses.get(node);
     const loopCounter = bounded && whileAccesses!.counters.get(bounded.counter);
     if (bounded && loopCounter && (!loopCounter.wraps || loopCounter.bounds !== null)) {
-      // A descending index needs an invariant minuend; one that involves a
-      // counter stays checked.
       const baseKey = bounded.base === undefined ? null : pureKey(bounded.base);
       if (bounded.base === undefined || baseKey !== null) {
         const receiver = receiverOf(ref);
-        const descending = bounded.base !== undefined;
+        const descending = bounded.descending === true;
+        const scale = bounded.scale ?? 1;
+        const condOffset = bounded.condOffset ?? 0;
+        const inclusive = bounded.inclusive === true;
+        const subWraps = bounded.subWraps ?? [];
+        const strided =
+          !descending &&
+          (scale !== 1 ||
+            bounded.base !== undefined ||
+            bounded.wrapped !== undefined ||
+            subWraps.length > 0 ||
+            condOffset !== 0);
+        if (strided) {
+          const key = `${receiver}|s|${bounded.counter}|${bounded.key}|${inclusive ? 1 : 0}|${condOffset}|${scale}|${baseKey ?? ""}`;
+          const end = bounded.offset + width - 1;
+          const group = boundedChecks.get(key);
+          if (group && group.check.strided) {
+            const st = group.check.strided;
+            st.minOffset = Math.min(st.minOffset, bounded.offset);
+            st.maxEnd = Math.max(st.maxEnd, end);
+            if (bounded.wrapped !== undefined) {
+              st.wrapped = st.wrapped
+                ? {
+                    minOffset: Math.min(st.wrapped.minOffset, bounded.offset),
+                    maxOffset: Math.max(st.wrapped.maxOffset, bounded.offset),
+                  }
+                : { minOffset: bounded.offset, maxOffset: bounded.offset };
+            }
+            for (const sw of subWraps) {
+              if (!st.subWraps.some((x) => x.scale === sw.scale && x.offset === sw.offset)) {
+                st.subWraps.push({ scale: sw.scale, offset: sw.offset });
+              }
+            }
+            group.nodes.push({ node, access: bounded });
+          } else {
+            boundedChecks.set(key, {
+              check: {
+                receiver,
+                bound: bounded.bound,
+                slack: 0,
+                strided: {
+                  counter: bounded.counter,
+                  inclusive,
+                  condOffset,
+                  scale,
+                  ...(bounded.base !== undefined
+                    ? { base: { expr: bounded.base, key: baseKey! } }
+                    : {}),
+                  minOffset: bounded.offset,
+                  maxEnd: end,
+                  wrapped:
+                    bounded.wrapped !== undefined
+                      ? { minOffset: bounded.offset, maxOffset: bounded.offset }
+                      : null,
+                  subWraps: subWraps.map((sw) => ({ scale: sw.scale, offset: sw.offset })),
+                },
+              },
+              nodes: [{ node, access: bounded }],
+            });
+          }
+          return;
+        }
         const key = descending
           ? `${receiver}|d${baseKey}|${bounded.key}|${bounded.adj}|${bounded.offset}`
           : `${receiver}|${bounded.key}|${bounded.adj}`;
@@ -720,9 +893,16 @@ function matchVersion(
     } else fixed.set(receiver, { check: { receiver, end }, nodes: [node] });
   };
   // Element reads and writes of each typed-array receiver, for alias scopes.
+  // Accesses that only run on a loop-exiting path (`break`, `return`, `throw`)
+  // never execute before a subsequent iteration, so excluding them from
+  // `scoped` and `writtenViews` avoids emitting pairwise runtime alias checks
+  // for cold exit stores while keeping conservative aliasing on those paths.
   const scoped = new Map<Node, number>();
   const writtenViews = new Set<number>();
+  let exiting = 0;
+  let breakDepth = 0;
   const scope = (node: Node, array: IrExpr, write: boolean): void => {
+    if (exiting > 0) return;
     const ref = root(array);
     if (!ref || ref.type.kind !== "bytes") return;
     const receiver = receiverOf(ref);
@@ -733,19 +913,40 @@ function matchVersion(
     visitByteLoopAccess(e, access, scope);
     return everyExprChild(e, visitExpr, visitStmt);
   };
+  const visitStmtList = (list: readonly IrStmt[]): boolean => {
+    const exitsAll = breakDepth === 0 && exiting === 0 && alwaysExitsLoop(list, new Set());
+    if (exitsAll) exiting++;
+    try {
+      return list.every(visitStmt);
+    } finally {
+      if (exitsAll) exiting--;
+    }
+  };
   const visitStmt = (s: IrStmt): boolean => {
     visitByteLoopAccess(s, access, scope);
+    if (s.kind === "if") {
+      visitExpr(s.cond);
+      visitStmtList(s.then);
+      if (s.else_) visitStmtList(s.else_);
+      return true;
+    }
+    if (s.kind === "block" && !s.labels?.length) {
+      return visitStmtList(s.body);
+    }
     const isLoop =
       s.kind === "for" || s.kind === "forOf" || s.kind === "while" || s.kind === "doWhile";
     const isWhile = s.kind === "while" || s.kind === "doWhile";
+    const isBreakable = isLoop || s.kind === "switch";
     if (isLoop) loops++;
     if (isWhile) whiles++;
+    if (isBreakable) breakDepth++;
     const result = everyStmtChild(s, visitExpr, visitStmt);
+    if (isBreakable) breakDepth--;
     if (isLoop) loops--;
     if (isWhile) whiles--;
     return result;
   };
-  loop.body.every(visitStmt);
+  visitStmtList(loop.body);
   if (whileForm) visitExpr(whileForm.cond);
   // Bound the counter so every counter operand stays a safe integer.
   let bound = SAFE;
@@ -833,6 +1034,15 @@ function matchVersion(
       ranges.set(cast.left, range);
       ranges.set(cast, range);
     }
+    for (const node of group.subWrapNodes) {
+      const known = ranges.get(node) ?? facts.ranges.get(node) ?? INT32_RANGE;
+      const range = {
+        min: Math.max(known.min, INT32_RANGE.min),
+        max: Math.min(known.max, INT32_RANGE.max),
+      };
+      if (range.min > range.max) continue;
+      ranges.set(node, range);
+    }
   }
   // Guarded terms of the kept checks, and the range the guard proves for
   // every node of each in the fast copy.
@@ -846,25 +1056,53 @@ function matchVersion(
   // most negative offset.
   const narrow = (e: IrExpr, range: IntegerRange): void => {
     const known = ranges.get(e) ?? facts.ranges.get(e);
-    ranges.set(
-      e,
-      known ? { min: Math.max(known.min, range.min), max: Math.min(known.max, range.max) } : range,
-    );
+    if (known) {
+      const min = Math.max(known.min, range.min);
+      const max = Math.min(known.max, range.max);
+      if (min <= max) ranges.set(e, { min, max });
+    } else {
+      ranges.set(e, range);
+    }
   };
   const counterMins = new Map<string, number>();
   for (const group of boundedKept) {
     used.add(group.check.receiver);
+    const isStrided = group.check.strided !== undefined;
     for (const { node, access } of group.nodes) {
       bounds.add(node);
       // A descending index is at its largest at counter 0. A bound derived
       // from a scaled counter (`2 * i < k`) also needs the counter itself to
       // be non-negative: the guard then requires that at the loop's entry.
-      const descending = access.base !== undefined;
-      const min = descending ? 0 : 0 - access.offset;
+      const descending = access.descending === true;
+      const min = descending
+        ? 0
+        : isStrided && access.base !== undefined
+          ? -SAFE
+          : isStrided && (access.scale ?? 1) > 1
+            ? Math.ceil((0 - access.offset) / (access.scale ?? 1))
+            : 0 - access.offset;
       const required = access.scaled === true ? Math.max(0, min) : min;
       counterMins.set(access.counter, Math.max(counterMins.get(access.counter) ?? -SAFE, required));
-      narrow(access.ref, { min: descending ? 0 : -MAX_OFFSET, max: SAFE });
-      if (access.index !== access.ref) narrow(access.index, { min: 0, max: SAFE });
+      narrow(access.ref, { min: descending ? 0 : isStrided ? -SAFE : -MAX_OFFSET, max: SAFE });
+      if (access.base !== undefined && isStrided) narrow(access.base, GUARDED_TERM);
+      if (access.operands) {
+        for (const op of access.operands) {
+          if (op !== access.ref) narrow(op, { min: -SAFE, max: SAFE });
+        }
+      }
+      if (access.subWraps) {
+        for (const sw of access.subWraps) narrow(sw.node, INT32_RANGE);
+      }
+      if (access.wrapped !== undefined) {
+        narrow(access.wrapped.left, INT32_RANGE);
+        narrow(access.wrapped, { min: 0, max: INT32_RANGE.max });
+      }
+      if (access.index !== access.ref) {
+        narrow(access.index, {
+          min: 0,
+          max: access.wrapped !== undefined ? INT32_RANGE.max : SAFE,
+        });
+      }
     }
   }
   for (const [receiver, nodes] of pairedKept) {
@@ -894,9 +1132,10 @@ function matchVersion(
         : [],
     });
   }
-  // Alias scopes: at least two views, one of them written, each read only
-  // through plain loads (in a worker program, a view the guard proves
-  // thread-owned).
+  // Alias scopes: at least two views, one of them written on a non-exiting
+  // path, each read only through plain loads (in a worker program, a view
+  // the guard proves thread-owned). Only pairs where at least one view is
+  // written (and not statically proven disjoint) need a runtime range check.
   const scopedReceivers = [...new Set(scoped.values())].sort((a, b) => a - b);
   const ownedSet = new Set(ownedKept.map(([receiver]) => receiver));
   const scoping =
@@ -908,6 +1147,21 @@ function matchVersion(
   // Renumber the receivers the kept checks use.
   const order = [...used].sort((a, b) => a - b);
   const renumber = new Map(order.map((old, index) => [old, index]));
+  const scopePairs: [number, number][] = [];
+  if (scoping) {
+    for (let i = 0; i < scopedReceivers.length; i++) {
+      const a = scopedReceivers[i]!;
+      const aWritten = writtenViews.has(a);
+      const aId = receivers[a]!.ref.localId;
+      for (let j = i + 1; j < scopedReceivers.length; j++) {
+        const b = scopedReceivers[j]!;
+        if (!aWritten && !writtenViews.has(b)) continue;
+        const bId = receivers[b]!.ref.localId;
+        if (facts.disjointPair?.(aId, bId) === true) continue;
+        scopePairs.push([renumber.get(a)!, renumber.get(b)!]);
+      }
+    }
+  }
   const stringReads = new Set<Node>();
   for (const group of [...fixedKept, ...affineKept])
     if (receivers[group.check.receiver]!.string)
@@ -947,12 +1201,14 @@ function matchVersion(
       minOffset: g.check.minOffset,
       maxEnd: g.check.maxEnd,
       wrapped: g.check.wrapped,
+      subWraps: g.check.subWraps,
     })),
     bounded: boundedKept.map((g) => ({
       receiver: renumber.get(g.check.receiver)!,
       bound: g.check.bound,
       slack: g.check.slack,
       ...(g.check.descending !== undefined ? { descending: g.check.descending } : {}),
+      ...(g.check.strided !== undefined ? { strided: g.check.strided } : {}),
     })),
     counters: counterChecks,
     guarded,
@@ -966,15 +1222,54 @@ function matchVersion(
     scopes: scoping
       ? {
           receivers: scopedReceivers.map((receiver) => renumber.get(receiver)!),
+          written: new Set(
+            scopedReceivers
+              .filter((receiver) => writtenViews.has(receiver))
+              .map((receiver) => renumber.get(receiver)!),
+          ),
+          checkPairs: scopePairs,
           nodes: new Map([...scoped].map(([node, receiver]) => [node, renumber.get(receiver)!])),
         }
       : null,
   };
 }
 
+/** Whether every path through `list` (evaluated at break depth 0 inside the
+ * versioned loop, not inside a nested loop or switch) exits the versioned
+ * loop via `return`, `throw`, or a `break` targeting the loop or an outer
+ * construct, so it can never reach the loop back-edge. */
+function alwaysExitsLoop(list: readonly IrStmt[], innerLabels: ReadonlySet<string>): boolean {
+  for (const s of list) {
+    switch (s.kind) {
+      case "return":
+      case "throw":
+        return true;
+      case "break":
+        return !s.label || !innerLabels.has(s.label);
+      case "block": {
+        const nextLabels = s.labels?.length ? new Set([...innerLabels, ...s.labels]) : innerLabels;
+        if (alwaysExitsLoop(s.body, nextLabels)) return true;
+        break;
+      }
+      case "if":
+        if (
+          s.else_ !== null &&
+          alwaysExitsLoop(s.then, innerLabels) &&
+          alwaysExitsLoop(s.else_, innerLabels)
+        )
+          return true;
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 /** A typed-array access at a while loop counter: `counter + offset`, read
- * or written while `counter < bound` (`<=` when `adj` is 1) holds, or a
- * descending `base - counter` with a loop-invariant `base`. */
+ * or written while `counter < bound` (`<=` when `adj` is 1) holds, a
+ * descending `base - counter`, or a strided / invariant-offset ascending
+ * `[base +] scale * counter [+ offset]` (including `off + (counter << k)`). */
 interface WhileAccess {
   counter: string;
   /** The index, and the counter's read in it. */
@@ -983,9 +1278,21 @@ interface WhileAccess {
   bound: IrExpr;
   key: string;
   adj: number;
+  inclusive?: boolean;
+  condOffset?: number;
   offset: number;
-  /** The invariant minuend of a descending index (`base - counter`). */
+  /** Positive counter stride (default 1). */
+  scale?: number;
+  /** True when the index is descending (`base - counter + offset`). */
+  descending?: boolean;
+  /** The invariant minuend (`base - counter`) or invariant addend (`base + ...`). */
   base?: IrExpr;
+  /** Whole-index `| 0` cast wrapping the index. */
+  wrapped?: Int32Cast;
+  /** Inner `<< k` nodes whose exact scaled values must fit in int32. */
+  subWraps?: { scale: number; offset: number; node: IrExpr }[];
+  /** Counter-dependent intermediate expressions that get integer ranges. */
+  operands?: IrExpr[];
   /** The bound came from a scaled counter (`2 * i < k`), whose implication
    * also needs the counter to be non-negative. */
   scaled?: boolean;
@@ -1050,6 +1357,10 @@ function findWhileCounterAccesses(
     counterLocal: (id: string) => boolean;
     /** A key for a bound expression whose value the loop never changes. */
     boundKey: (e: IrExpr) => string | null;
+    /** A key for a pure loop-invariant numeric expression. */
+    pureKey: (e: IrExpr) => string | null;
+    /** The initializer of a single-assignment body const temp, if any. */
+    temp: (id: string) => IrExpr | null;
   },
 ): { accesses: Map<Node, WhileAccess>; counters: Map<string, WhileCounter> } {
   const steps = new Map<string, { sum: number; wraps: boolean }>();
@@ -1093,7 +1404,14 @@ function findWhileCounterAccesses(
   const counter = (id: string): boolean =>
     steps.has(id) && !refused.has(id) && host.counterLocal(id);
 
-  type Fact = { bound: IrExpr; key: string; adj: number; scaled?: true };
+  type Fact = {
+    bound: IrExpr;
+    key: string;
+    adj: number;
+    inclusive: boolean;
+    condOffset: number;
+    scaled?: true;
+  };
   type Clean = ReadonlyMap<string, Fact>;
   // The bounds a condition puts on counters while it holds.
   const facts = (cond: IrExpr, into: Map<string, Fact>): void => {
@@ -1119,15 +1437,33 @@ function findWhileCounterAccesses(
         x.kind === "numLit" && Number.isSafeInteger(x.value) && x.value >= 1;
       return positive(e.left) ? e.right : positive(e.right) ? e.left : null;
     };
-    const direct = operand?.kind === "varRef" ? operand : null;
+    let direct: IrExpr | null = operand?.kind === "varRef" ? operand : null;
+    let condOffset = 0;
+    // Also recognize `i + k < bound` / `i + k <= bound` (e.g., `i + 16 <= limit`).
+    if (
+      direct === null &&
+      operand?.kind === "bin" &&
+      (operand.op === "+" || operand.op === "-") &&
+      operand.left.kind === "varRef" &&
+      operand.right.kind === "numLit" &&
+      Number.isSafeInteger(operand.right.value) &&
+      !Object.is(operand.right.value, -0) &&
+      Math.abs(operand.right.value) <= MAX_OFFSET
+    ) {
+      direct = operand.left;
+      condOffset = operand.op === "+" ? operand.right.value : -operand.right.value;
+    }
     const c = direct ?? (operand === null ? null : scaled(operand));
     if (c?.kind !== "varRef" || !counter(c.localId) || into.has(c.localId)) return;
     const key = host.boundKey(bound);
     if (key === null) return;
+    const inclusive = cond.op === "<=" || cond.op === ">=";
     into.set(c.localId, {
       bound,
       key,
-      adj: cond.op === "<=" || cond.op === ">=" ? 1 : 0,
+      adj: (inclusive ? 1 : 0) - condOffset,
+      inclusive,
+      condOffset,
       ...(direct === null ? { scaled: true } : {}),
     });
   };
@@ -1145,11 +1481,122 @@ function findWhileCounterAccesses(
     return out;
   };
   const accesses = new Map<Node, WhileAccess>();
+  const resolvingTemp = new Set<string>();
+  const unwrapTemp = (e: IrExpr): IrExpr => {
+    let cur = e;
+    while (cur.kind === "varRef") {
+      if (resolvingTemp.has(cur.localId)) break;
+      const init = host.temp(cur.localId);
+      if (!init) break;
+      resolvingTemp.add(cur.localId);
+      cur = unwrapTemp(init);
+      resolvingTemp.delete(e.kind === "varRef" ? e.localId : "");
+      return cur;
+    }
+    return cur;
+  };
+  interface ScaledCounter {
+    ref: IrExpr & { kind: "varRef" };
+    scale: number;
+    offset: number;
+    subWraps: { scale: number; offset: number; node: IrExpr }[];
+    operands: IrExpr[];
+  }
+  const matchScaled = (e: IrExpr, clean: Clean): ScaledCounter | null => {
+    if (e.kind === "varRef") {
+      if (clean.has(e.localId)) return { ref: e, scale: 1, offset: 0, subWraps: [], operands: [e] };
+      if (resolvingTemp.has(e.localId)) return null;
+      const init = host.temp(e.localId);
+      if (!init) return null;
+      resolvingTemp.add(e.localId);
+      const res = matchScaled(init, clean);
+      resolvingTemp.delete(e.localId);
+      return res ? { ...res, operands: [...res.operands, e] } : null;
+    }
+    if (e.kind === "bin" && (e.op === "+" || e.op === "-")) {
+      if (
+        e.right.kind === "numLit" &&
+        Number.isSafeInteger(e.right.value) &&
+        !Object.is(e.right.value, -0) &&
+        Math.abs(e.right.value) <= MAX_OFFSET
+      ) {
+        const inner = matchScaled(e.left, clean);
+        if (inner) {
+          const offset = inner.offset + (e.op === "+" ? e.right.value : -e.right.value);
+          if (Math.abs(offset) <= MAX_OFFSET)
+            return { ...inner, offset, operands: [...inner.operands, e] };
+        }
+      }
+      if (
+        e.op === "+" &&
+        e.left.kind === "numLit" &&
+        Number.isSafeInteger(e.left.value) &&
+        !Object.is(e.left.value, -0) &&
+        Math.abs(e.left.value) <= MAX_OFFSET
+      ) {
+        const inner = matchScaled(e.right, clean);
+        if (inner) {
+          const offset = inner.offset + e.left.value;
+          if (Math.abs(offset) <= MAX_OFFSET)
+            return { ...inner, offset, operands: [...inner.operands, e] };
+        }
+      }
+    }
+    if (e.kind === "bin" && e.op === "*") {
+      const rightLit = e.right.kind === "numLit";
+      const lit = rightLit ? e.right : e.left;
+      const other = rightLit ? e.left : e.right;
+      if (
+        lit.kind === "numLit" &&
+        Number.isSafeInteger(lit.value) &&
+        lit.value > 0 &&
+        lit.value <= MAX_OFFSET
+      ) {
+        const inner = matchScaled(other, clean);
+        if (inner) {
+          const scale = inner.scale * lit.value;
+          const offset = inner.offset * lit.value;
+          if (scale <= MAX_OFFSET && Math.abs(offset) <= MAX_OFFSET)
+            return { ...inner, scale, offset, operands: [...inner.operands, e] };
+        }
+      }
+    }
+    if (
+      e.kind === "bin" &&
+      e.op === "<<" &&
+      e.left.type.kind === "f64" &&
+      e.right.kind === "numLit" &&
+      Number.isSafeInteger(e.right.value)
+    ) {
+      const shift = e.right.value & 31;
+      if (shift >= 0 && shift <= 30) {
+        const factor = 2 ** shift;
+        const inner = matchScaled(e.left, clean);
+        if (inner) {
+          const scale = inner.scale * factor;
+          const offset = inner.offset * factor;
+          if (scale <= MAX_OFFSET && Math.abs(offset) <= MAX_OFFSET) {
+            return {
+              ...inner,
+              scale,
+              offset,
+              subWraps: [...inner.subWraps, { scale, offset, node: e }],
+              operands: [...inner.operands, e],
+            };
+          }
+        }
+      }
+    }
+    return null;
+  };
   const record = (node: Node, index: IrExpr, clean: Clean): void => {
-    let rest = index,
-      offset = 0,
-      base: IrExpr | undefined,
-      ref: IrExpr;
+    const resolvedIndex =
+      index.kind === "varRef" && !clean.has(index.localId) ? unwrapTemp(index) : index;
+    const wrapped = int32Cast(resolvedIndex);
+    let rest = wrapped !== null ? wrapped.left : resolvedIndex;
+    let offset = 0;
+    const outerOps: IrExpr[] = [];
+    if (resolvedIndex !== index) outerOps.push(index);
     // Peel a literal offset: `… + k` or `… - k`.
     if (
       rest.kind === "bin" &&
@@ -1160,37 +1607,90 @@ function findWhileCounterAccesses(
       if (!Number.isSafeInteger(literal.value) || Object.is(literal.value, -0)) return;
       if (Math.abs(literal.value) > MAX_OFFSET) return;
       offset = rest.op === "-" ? -literal.value : literal.value;
+      outerOps.push(rest);
       rest = rest.left;
     }
-    // A literal first term: `k + counter`.
+    // A literal first term: `k + …`.
     if (rest.kind === "bin" && rest.op === "+" && rest.left.kind === "numLit") {
       const literal = rest.left;
       if (!Number.isSafeInteger(literal.value) || Object.is(literal.value, -0)) return;
       if (Math.abs(literal.value) + Math.abs(offset) > MAX_OFFSET) return;
       offset += literal.value;
+      outerOps.push(rest);
       rest = rest.right;
     }
+    // Descending index `base - counter` (unwrapped only).
     if (
+      wrapped === null &&
       rest.kind === "bin" &&
       rest.op === "-" &&
       rest.right.kind === "varRef" &&
       clean.has(rest.right.localId)
     ) {
-      // A descending index `base - counter`: the minuend is any
-      // loop-invariant expression and the loop's bound limits the counter,
-      // not the index.
-      base = rest.left;
-      ref = rest.right;
-    } else ref = rest;
-    if (ref.kind !== "varRef") return;
-    const fact = clean.get(ref.localId);
-    if (!fact) return;
-    accesses.set(
-      node,
-      base === undefined
-        ? { counter: ref.localId, index, ref, ...fact, offset }
-        : { counter: ref.localId, index, ref, ...fact, offset, base },
-    );
+      const ref = rest.right;
+      const fact = clean.get(ref.localId)!;
+      accesses.set(node, {
+        counter: ref.localId,
+        index,
+        ref,
+        ...fact,
+        offset,
+        base: rest.left,
+        descending: true,
+      });
+      return;
+    }
+    // Direct or scaled ascending counter: `counter`, `counter * s`, `counter << k`.
+    const directScaled = matchScaled(rest, clean);
+    if (directScaled !== null) {
+      const totalOffset = offset + directScaled.offset;
+      if (Math.abs(totalOffset) > MAX_OFFSET) return;
+      const fact = clean.get(directScaled.ref.localId)!;
+      accesses.set(node, {
+        counter: directScaled.ref.localId,
+        index,
+        ref: directScaled.ref,
+        ...fact,
+        offset: totalOffset,
+        ...(directScaled.scale !== 1 ? { scale: directScaled.scale } : {}),
+        ...(wrapped !== null ? { wrapped } : {}),
+        ...(directScaled.subWraps.length > 0 ? { subWraps: directScaled.subWraps } : {}),
+        operands: [...directScaled.operands, ...outerOps],
+      });
+      return;
+    }
+    // Invariant base + ascending (possibly scaled) counter: `off + i`, `off + (i << k)`, `(i << k) + off`.
+    if (
+      rest.kind === "bin" &&
+      rest.op === "+" &&
+      rest.left.type.kind === "f64" &&
+      rest.right.type.kind === "f64"
+    ) {
+      for (const [baseSide, counterSide] of [
+        [rest.left, rest.right],
+        [rest.right, rest.left],
+      ] as const) {
+        const scaled = matchScaled(counterSide, clean);
+        if (scaled === null) continue;
+        if (host.pureKey(baseSide) === null) continue;
+        const totalOffset = offset + scaled.offset;
+        if (Math.abs(totalOffset) > MAX_OFFSET) return;
+        const fact = clean.get(scaled.ref.localId)!;
+        accesses.set(node, {
+          counter: scaled.ref.localId,
+          index,
+          ref: scaled.ref,
+          ...fact,
+          offset: totalOffset,
+          base: baseSide,
+          ...(scaled.scale !== 1 ? { scale: scaled.scale } : {}),
+          ...(wrapped !== null ? { wrapped } : {}),
+          ...(scaled.subWraps.length > 0 ? { subWraps: scaled.subWraps } : {}),
+          operands: [...scaled.operands, rest, ...outerOps],
+        });
+        return;
+      }
+    }
   };
   const expr = (e: IrExpr, clean: Clean): void => {
     if (e.kind === "bytesIntrinsic") {
@@ -1504,10 +2004,16 @@ function emitVersionChecks(
     B.line(`${ok} = icmp ugt i64 ${lengths[check.receiver]}, ${check.end}`);
     conditions.push(ok);
   }
-  if (version.scopes) {
-    // Every pair of scoped views covers disjoint bytes: one ends at or
-    // before the other starts. An empty view covers none.
-    const spans = version.scopes.receivers.map((index) => {
+  if (version.scopes && version.scopes.checkPairs.length > 0) {
+    // Only pairs where at least one view is written on an iterating path
+    // (and not statically proven disjoint) need a runtime disjointness test.
+    const spanReceivers = new Set<number>();
+    for (const [ai, bi] of version.scopes.checkPairs) {
+      spanReceivers.add(ai);
+      spanReceivers.add(bi);
+    }
+    const spans = new Map<number, { start: string; end: string }>();
+    for (const index of spanReceivers) {
       const type = version.receivers[index]!.ref.type as IrType & { kind: "bytes" };
       const start = B.tmp(),
         size = B.tmp(),
@@ -1515,32 +2021,45 @@ function emitVersionChecks(
       B.line(`${start} = ptrtoint ptr ${emitBytesData(host, receivers[index]!)} to i64`);
       B.line(`${size} = mul nuw i64 ${lengths[index]}, ${BYTES_ELEMENT_SIZE[type.elem]}`);
       B.line(`${end} = add nuw i64 ${start}, ${size}`);
-      return { start, end };
-    });
-    spans.forEach((a, i) => {
-      for (const b of spans.slice(i + 1)) {
-        const before = B.tmp(),
-          after = B.tmp(),
-          apart = B.tmp();
-        B.line(`${before} = icmp ule i64 ${a.end}, ${b.start}`);
-        B.line(`${after} = icmp ule i64 ${b.end}, ${a.start}`);
-        B.line(`${apart} = or i1 ${before}, ${after}`);
-        conditions.push(apart);
-      }
-    });
+      spans.set(index, { start, end });
+    }
+    for (const [ai, bi] of version.scopes.checkPairs) {
+      const a = spans.get(ai)!,
+        b = spans.get(bi)!;
+      const before = B.tmp(),
+        after = B.tmp(),
+        apart = B.tmp();
+      B.line(`${before} = icmp ule i64 ${a.end}, ${b.start}`);
+      B.line(`${after} = icmp ule i64 ${b.end}, ${a.start}`);
+      B.line(`${apart} = or i1 ${before}, ${after}`);
+      conditions.push(apart);
+    }
   }
+  const counterEntries = new Map<string, { name: string; range: IntegerRange }>();
   for (const counter of version.counters) {
     const value = host.emitExpr(counter.ref);
     // A counter held as an integer (an int32 slot) is exact already and
     // needs at most its lower bound tested.
     const integer = exactInteger(host, value, counter.ref);
     if (integer && integer.range.max <= SAFE) {
+      const wide = widenInteger(host, integer);
       if (integer.range.min < counter.min) {
         const ok = B.tmp();
-        B.line(`${ok} = icmp sge i64 ${widenInteger(host, integer)}, ${counter.min}`);
+        B.line(`${ok} = icmp sge i64 ${wide}, ${counter.min}`);
         conditions.push(ok);
       }
-    } else conditions.push(emitValueIntegerTest(host, value, counter.ref, counter.min, SAFE).ok);
+      counterEntries.set(counter.ref.localId, {
+        name: wide,
+        range: { min: Math.max(integer.range.min, counter.min), max: integer.range.max },
+      });
+    } else {
+      const tested = emitValueIntegerTest(host, value, counter.ref, counter.min, SAFE);
+      conditions.push(tested.ok);
+      counterEntries.set(counter.ref.localId, {
+        name: tested.integer,
+        range: { min: counter.min, max: SAFE },
+      });
+    }
     for (const wrap of counter.wrapBounds) {
       const bound = host.emitExpr(wrap.bound);
       const boundInteger = exactInteger(host, bound, wrap.bound);
@@ -1551,6 +2070,124 @@ function emitVersionChecks(
     }
   }
   for (const check of version.bounded) {
+    if (check.strided !== undefined) {
+      const st = check.strided;
+      const entry = counterEntries.get(st.counter)!;
+      let baseInt = "0";
+      if (st.base !== undefined) {
+        const tested = emitValueIntegerTest(
+          host,
+          host.emitExpr(st.base.expr),
+          st.base.expr,
+          GUARDED_TERM.min,
+          GUARDED_TERM.max,
+        );
+        if (tested.ok !== "true") conditions.push(tested.ok);
+        baseInt = tested.integer;
+      }
+      const margin = Math.max(
+        Math.abs(st.minOffset),
+        Math.abs(st.maxEnd),
+        Math.abs(st.condOffset),
+        1,
+      );
+      const limitCap = Math.floor(
+        (SAFE - (st.base !== undefined ? 2 ** 32 : 0) - margin) / st.scale,
+      );
+      if (entry.range.min < -limitCap || entry.range.max > limitCap) {
+        const cLow = B.tmp(),
+          cHigh = B.tmp();
+        B.line(`${cLow} = icmp sge i64 ${entry.name}, ${-limitCap}`);
+        B.line(`${cHigh} = icmp sle i64 ${entry.name}, ${limitCap}`);
+        conditions.push(cLow, cHigh);
+      }
+      const boundVal = host.emitExpr(check.bound);
+      const boundInt = exactInteger(host, boundVal, check.bound);
+      const adjOff = (st.inclusive ? 0 : -1) - st.condOffset;
+      let maxC: string;
+      if (boundInt) {
+        const bw = widenInteger(host, boundInt);
+        if (boundInt.range.min < -limitCap || boundInt.range.max > limitCap) {
+          const bLow = B.tmp(),
+            bHigh = B.tmp();
+          B.line(`${bLow} = icmp sge i64 ${bw}, ${-limitCap}`);
+          B.line(`${bHigh} = icmp sle i64 ${bw}, ${limitCap}`);
+          conditions.push(bLow, bHigh);
+        }
+        if (adjOff === 0) maxC = bw;
+        else {
+          maxC = B.tmp();
+          B.line(`${maxC} = add i64 ${bw}, ${adjOff}`);
+        }
+      } else {
+        const bLow = B.tmp(),
+          bHigh = B.tmp(),
+          clampedLo = B.tmp(),
+          clamped = B.tmp(),
+          rounded = B.tmp(),
+          raw = B.tmp();
+        B.line(`${bLow} = fcmp oge double ${boundVal.name}, ${f64Lit(-limitCap)}`);
+        B.line(`${bHigh} = fcmp ole double ${boundVal.name}, ${f64Lit(limitCap)}`);
+        conditions.push(bLow, bHigh);
+        B.line(
+          `${clampedLo} = select i1 ${bLow}, double ${boundVal.name}, double ${f64Lit(-limitCap)}`,
+        );
+        B.line(`${clamped} = select i1 ${bHigh}, double ${clampedLo}, double ${f64Lit(limitCap)}`);
+        const rounding = st.inclusive ? "floor" : "ceil";
+        host.declare(`declare double @llvm.${rounding}.f64(double)`);
+        B.line(`${rounded} = call double @llvm.${rounding}.f64(double ${clamped})`);
+        B.line(`${raw} = fptosi double ${rounded} to i64`);
+        if (adjOff === 0) maxC = raw;
+        else {
+          maxC = B.tmp();
+          B.line(`${maxC} = add i64 ${raw}, ${adjOff}`);
+        }
+      }
+      const scaledFirst = scaleCounter(host, entry.name, st.scale);
+      const scaledLast = scaleCounter(host, maxC, st.scale);
+      let first = scaledFirst;
+      let final = scaledLast;
+      if (st.base !== undefined) {
+        first = B.tmp();
+        final = B.tmp();
+        B.line(`${first} = add i64 ${scaledFirst}, ${baseInt}`);
+        B.line(`${final} = add i64 ${scaledLast}, ${baseInt}`);
+      }
+      const firstOffset = B.tmp(),
+        lastEnd = B.tmp(),
+        nonNegative = B.tmp(),
+        below = B.tmp(),
+        both = B.tmp();
+      B.line(`${firstOffset} = add i64 ${first}, ${st.minOffset}`);
+      B.line(`${lastEnd} = add i64 ${final}, ${st.maxEnd}`);
+      B.line(`${nonNegative} = icmp sge i64 ${firstOffset}, 0`);
+      B.line(`${below} = icmp slt i64 ${lastEnd}, ${lengths[check.receiver]}`);
+      B.line(`${both} = and i1 ${nonNegative}, ${below}`);
+      conditions.push(both);
+      if (st.wrapped !== null) {
+        const smallest = B.tmp(),
+          largest = B.tmp(),
+          fromBottom = B.tmp(),
+          toTop = B.tmp();
+        B.line(`${smallest} = add i64 ${first}, ${st.wrapped.minOffset}`);
+        B.line(`${largest} = add i64 ${final}, ${st.wrapped.maxOffset}`);
+        B.line(`${fromBottom} = icmp sge i64 ${smallest}, ${INT32_RANGE.min}`);
+        B.line(`${toTop} = icmp sle i64 ${largest}, ${INT32_RANGE.max}`);
+        conditions.push(fromBottom, toTop);
+      }
+      for (const sw of st.subWraps) {
+        const swLow = B.tmp(),
+          swHigh = B.tmp(),
+          fromBottom = B.tmp(),
+          toTop = B.tmp();
+        B.line(`${swLow} = add i64 ${scaleCounter(host, entry.name, sw.scale)}, ${sw.offset}`);
+        B.line(`${swHigh} = add i64 ${scaleCounter(host, maxC, sw.scale)}, ${sw.offset}`);
+        B.line(`${fromBottom} = icmp sge i64 ${swLow}, ${INT32_RANGE.min}`);
+        B.line(`${toTop} = icmp sle i64 ${swHigh}, ${INT32_RANGE.max}`);
+        conditions.push(fromBottom, toTop);
+      }
+      continue;
+    }
     const bound = host.emitExpr(check.bound).name;
     if (check.descending !== undefined) {
       // `base - counter + offset`: the index is largest at counter 0 and
@@ -1697,6 +2334,19 @@ function emitVersionChecks(
         B.line(`${largest} = add i64 ${final}, ${check.wrapped.maxOffset}`);
         B.line(`${fromBottom} = icmp sge i64 ${smallest}, ${INT32_RANGE.min}`);
         B.line(`${toTop} = icmp sle i64 ${largest}, ${INT32_RANGE.max}`);
+        conditions.push(fromBottom, toTop);
+      }
+      for (const sw of check.subWraps) {
+        const swA = scaleCounter(host, low, sw.scale),
+          swB = scaleCounter(host, high, sw.scale);
+        const swSmallest = B.tmp(),
+          swLargest = B.tmp(),
+          fromBottom = B.tmp(),
+          toTop = B.tmp();
+        B.line(`${swSmallest} = add i64 ${sw.scale > 0 ? swA : swB}, ${sw.offset}`);
+        B.line(`${swLargest} = add i64 ${sw.scale > 0 ? swB : swA}, ${sw.offset}`);
+        B.line(`${fromBottom} = icmp sge i64 ${swSmallest}, ${INT32_RANGE.min}`);
+        B.line(`${toTop} = icmp sle i64 ${swLargest}, ${INT32_RANGE.max}`);
         conditions.push(fromBottom, toTop);
       }
     }

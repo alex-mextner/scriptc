@@ -1333,3 +1333,261 @@ console.log(u64Count, i64Count, overlapLast.toString(), u32Sum, oobName, negName
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("strided for-loop shifts off + (q << k) version with signed int32 shift guard", () => {
+  // for (let q = 0; q < n; q = (q + 1) | 0) out[q] = src[k + (q << 2)]
+  const shifted = bin("<<", ref("i"), num(2));
+  const idx = bin("+", ref("k"), shifted);
+  const loop = wrapCounted([set(ref("out", f64s), ref("i"), get(ref("src", f64s), idx))]);
+  const kernel = fn([loop]);
+  const version = match(kernel, loop)!;
+  expect(version).not.toBeNull();
+  expect(version.affine.map((c) => [c.scale, c.minOffset, c.maxEnd, c.subWraps])).toEqual([
+    [1, 0, 0, []],
+    [4, 0, 0, [{ scale: 4, offset: 0 }]],
+  ]);
+  expect(version.ranges.get(shifted)).toEqual({ min: 0, max: 2 ** 31 - 1 });
+  const body = kernelBody(kernel);
+  const guard = body.slice(0, body.search(/^bytes\.version\.(fast|slow)\d+:$/m));
+  expect(guard).toMatch(/icmp sge i64 %\S+, -2147483648/);
+  expect(guard).toMatch(/icmp sle i64 %\S+, 2147483647/);
+  const fast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.done\d+:$/m.exec(body)![0];
+  expect(fast).not.toContain("bytes.index");
+});
+
+test("canonical while loops with invariant offsets, strides, and i + k <= limit version cleanly", () => {
+  // while (i < n && src[k + (i << 2)] === table[k + i]) i = (i + 1) | 0
+  const loop: IrStmt & { kind: "while" } = {
+    kind: "while",
+    cond: {
+      kind: "logical",
+      op: "&&",
+      left: { kind: "bin", op: "<", left: ref("i"), right: ref("n"), type: BOOL, loc },
+      right: {
+        kind: "bin",
+        op: "===",
+        left: get(ref("src", f64s), bin("+", ref("k"), bin("<<", ref("i"), num(2)))),
+        right: get(ref("table", i32s), bin("+", ref("k"), ref("i"))),
+        type: BOOL,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    },
+    body: [
+      {
+        kind: "assign",
+        localId: "i",
+        value: bin("|", bin("+", ref("i"), num(1)), num(0)),
+        loc,
+      },
+    ],
+    loc,
+  };
+  const kernel = fn([{ kind: "assign", localId: "i", value: num(0), loc }, loop]);
+  const ranges = analyzeIntegerRanges(kernel);
+  const locals = new Map(kernel.locals.map((l) => [l.id, l]));
+  const version = matchBytesLoopVersion(loop, null, {
+    locals,
+    invariantGlobals: new Set(),
+    captured: new Set(),
+    ranges,
+    initialized: findInitializedByteLoopBindings(kernel).get(loop) ?? new Set(),
+    proven: new Set(),
+    workers: false,
+    owned: new Set(),
+    scalarStrings: new Set(),
+  })!;
+  expect(version).not.toBeNull();
+  expect(version.bounds.size).toBe(2);
+  expect(version.bounded.map((b) => [b.strided?.scale, b.strided?.subWraps])).toEqual([
+    [4, [{ scale: 4, offset: 0 }]],
+    [1, []],
+  ]);
+  const body = kernelBody(kernel);
+  const fast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.done\d+:$/m.exec(body)![0];
+  expect(fast).not.toContain("bytes.index");
+});
+
+test("cold-exit stores are excluded from alias checks and read-read pairs are pruned", () => {
+  const extra = [local("r1", i32s), local("r2", i32s), local("r3", i32s), local("r4", i32s)];
+  const makeFn = (body: IrStmt[]): IrFunction => ({
+    name: "kernel",
+    params: [
+      { localId: "out", name: "out", type: f64s },
+      { localId: "r1", name: "r1", type: i32s },
+      { localId: "r2", name: "r2", type: i32s },
+      { localId: "r3", name: "r3", type: i32s },
+      { localId: "r4", name: "r4", type: i32s },
+      { localId: "n", name: "n", type: F64 },
+      { localId: "k", name: "k", type: F64 },
+    ],
+    returnType: VOID,
+    locals: [local("out", f64s), ...extra, local("n", F64), local("k", F64), local("i", F64, true)],
+    body,
+    loc,
+  });
+  // Case 1: Store to `out` is ONLY on a cold break path -> zero alias checks!
+  const coldBreakLoop = counted([
+    {
+      kind: "if",
+      cond: {
+        kind: "bin",
+        op: "===",
+        left: bin(
+          "+",
+          bin("+", get(ref("r1", i32s), ref("i")), get(ref("r2", i32s), ref("i"))),
+          bin("+", get(ref("r3", i32s), ref("i")), get(ref("r4", i32s), ref("i"))),
+        ),
+        right: ref("k"),
+        type: BOOL,
+        loc,
+      },
+      then: [set(ref("out", f64s), num(0), ref("i")), { kind: "break", loc }],
+      else_: null,
+      loc,
+    },
+  ]);
+  const coldKernel = makeFn([coldBreakLoop]);
+  const coldVersion = match(coldKernel, coldBreakLoop)!;
+  expect(coldVersion).not.toBeNull();
+  expect(coldVersion.scopes).toBeNull();
+  const coldBody = kernelBody(coldKernel);
+  const coldGuard = coldBody.slice(0, coldBody.search(/^bytes\.version\.(fast|slow)\d+:$/m));
+  expect(coldGuard).not.toContain("ptrtoint");
+
+  // Case 2: Store to `out` on iterating path with 4 read-only views ->
+  // only 4 (out, r_i) pair checks instead of C(5, 2) = 10!
+  const hotWriteLoop = counted([
+    set(
+      ref("out", f64s),
+      ref("i"),
+      bin(
+        "+",
+        bin("+", get(ref("r1", i32s), ref("i")), get(ref("r2", i32s), ref("i"))),
+        bin("+", get(ref("r3", i32s), ref("i")), get(ref("r4", i32s), ref("i"))),
+      ),
+    ),
+  ]);
+  const hotKernel = makeFn([hotWriteLoop]);
+  const hotVersion = match(hotKernel, hotWriteLoop)!;
+  expect(hotVersion).not.toBeNull();
+  expect(hotVersion.scopes).not.toBeNull();
+  expect(hotVersion.scopes!.receivers).toHaveLength(5);
+  expect(hotVersion.scopes!.checkPairs).toHaveLength(4);
+  const hotBody = kernelBody(hotKernel);
+  const hotGuard = hotBody.slice(0, hotBody.search(/^bytes\.version\.(fast|slow)\d+:$/m));
+  expect(hotGuard.match(/icmp ule i64 /g)).toHaveLength(8); // 4 pairs * 2 compares
+});
+
+test("distinct fresh construction-only fields prune alias checks while true aliasing falls back safely", async () => {
+  const source = `
+class FreshPair {
+  readonly keys: Uint8Array;
+  readonly vals: Uint32Array;
+  constructor(n: number) {
+    this.keys = new Uint8Array(n);
+    this.vals = new Uint32Array(n);
+  }
+  accumulate(n: number): void {
+    const keys = this.keys;
+    const vals = this.vals;
+    for (let i = 0; i < n; i = (i + 1) | 0) {
+      vals[i] = (vals[i]! + keys[i]!) | 0;
+    }
+  }
+}
+
+class SharedPair {
+  readonly a: Uint32Array;
+  readonly b: Uint32Array;
+  constructor(buf: ArrayBuffer) {
+    this.a = new Uint32Array(buf, 0, 8);
+    this.b = new Uint32Array(buf, 4, 8);
+  }
+  propagate(n: number): void {
+    const a = this.a;
+    const b = this.b;
+    for (let i = 0; i < n; i = (i + 1) | 0) {
+      b[i] = a[i]!;
+    }
+  }
+}
+
+export function lcpWhile(a: Uint8Array, offA: number, b: Uint8Array, offB: number, limit: number): number {
+  let i = 0;
+  while (i < limit && a[offA + i] === b[offB + i]) {
+    i = (i + 1) | 0;
+  }
+  return i;
+}
+
+export function stridedWhile(arr: Uint32Array, off: number, count: number): number {
+  let q = 0;
+  let sum = 0;
+  while (q < count) {
+    sum = (sum + arr[off + (q << 2)]!) | 0;
+    q = (q + 1) | 0;
+  }
+  return sum;
+}
+
+const fp = new FreshPair(8);
+for (let i = 0; i < 8; i++) fp.keys[i] = i + 1;
+fp.accumulate(8);
+const sharedBuf = new ArrayBuffer(36);
+const sp = new SharedPair(sharedBuf);
+sp.a[0] = 7;
+sp.propagate(7);
+const u1 = new Uint8Array([1, 2, 3, 4, 9]);
+const u2 = new Uint8Array([0, 1, 2, 3, 8]);
+const lcp = lcpWhile(u1, 0, u2, 1, 5);
+const grid = new Uint32Array(20);
+for (let i = 0; i < 20; i++) grid[i] = i + 1;
+const stridedOk = stridedWhile(grid, 1, 4);
+const stridedOob = stridedWhile(grid, 1, 5);
+console.log(fp.vals[7], sp.b[6], lcp, stridedOk, stridedOob);
+`;
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-loop-ver-2-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    const binPath = join(dir, "main");
+    await writeFile(entry, source);
+    const llRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(llRes.ok).toBe(true);
+    const ll = await readFile(llPath, "utf8");
+    // FreshPair.accumulate: distinct fresh construction-only fields -> 0 ptrtoint alias checks!
+    const accFn = /^define [^\n]*FreshPair[^\n]*accumulate[^]*?^}/m.exec(ll)![0];
+    const accGuard = accFn.slice(0, accFn.search(/^bytes\.version\.(fast|slow)\d+:$/m));
+    expect(accGuard).not.toContain("ptrtoint");
+    const accFast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.done\d+:$/m.exec(accFn)![0];
+    expect(accFast).toContain("!alias.scope");
+    // SharedPair.propagate: views share a buffer -> MUST keep ptrtoint runtime alias check!
+    const propFn = /^define [^\n]*SharedPair[^\n]*propagate[^]*?^}/m.exec(ll)![0];
+    const propGuard = propFn.slice(0, propFn.search(/^bytes\.version\.(fast|slow)\d+:$/m));
+    expect(propGuard).toContain("ptrtoint");
+    // lcpWhile and stridedWhile: both versioned with zero bounds checks in fast copy!
+    for (const name of ["lcpWhile", "stridedWhile"]) {
+      const fnBody = new RegExp(`^define [^\\n]*@sc_b?f_[^\\n(]*${name}[^]*?^}`, "m").exec(ll)![0];
+      const fast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.done\d+:$/m.exec(fnBody)![0];
+      expect(fast).not.toContain("bytes.index");
+    }
+    const binRes = await compile(entry, { outDir: dir, outPath: binPath });
+    expect(binRes.ok).toBe(true);
+    const stdout = execFileSync(binPath, [], { encoding: "utf8", timeout: 10000 }).trim();
+    // fp.vals[7] = 8
+    // sp.b[6] = 7 (true overlap: b[i] = a[i] propagates 7 along overlapping slices!)
+    // lcp = 3 (1,2,3 match; 4 !== 8)
+    // stridedOk: grid[1]+grid[5]+grid[9]+grid[13] = 2+6+10+14 = 32
+    // stridedOob: grid[1]+grid[5]+grid[9]+grid[13]+grid[17] = 2+6+10+14+18 = 50
+    expect(stdout).toBe("8 7 3 32 50");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

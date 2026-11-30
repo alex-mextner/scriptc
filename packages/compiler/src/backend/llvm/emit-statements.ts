@@ -92,10 +92,7 @@ import type { LlValue } from "./expr-context.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import { widenInteger } from "./integer-values.js";
 import { SCALAR_UNION_RESULT } from "./int32-abi.js";
-import {
-  emitReleaseUnboxedRecordUnion,
-  emitUnboxedRecordUnionValue,
-} from "./record-union-abi.js";
+import { emitReleaseUnboxedRecordUnion, emitUnboxedRecordUnionValue } from "./record-union-abi.js";
 import { emitUInt64 } from "./uint64-values.js";
 import { emitLiteralSwitch } from "./switch-dispatch.js";
 import {
@@ -2684,10 +2681,15 @@ function bytesAliasScopes(
   const scope = (receiver: number): string => `!{!"${name}.${version}.${receiver}", ${domain}}`;
   const attachments = new Map<number, string>();
   for (const receiver of scopes.receivers) {
-    const others = scopes.receivers.filter((other) => other !== receiver).map(scope);
+    const isWritten = scopes.written.has(receiver);
+    const others = scopes.receivers
+      .filter((other) => other !== receiver && (isWritten || scopes.written.has(other)))
+      .map(scope);
     attachments.set(
       receiver,
-      `, !alias.scope !{${scope(receiver)}}, !noalias !{${others.join(", ")}}`,
+      others.length > 0
+        ? `, !alias.scope !{${scope(receiver)}}, !noalias !{${others.join(", ")}}`
+        : `, !alias.scope !{${scope(receiver)}}`,
     );
   }
   const result = new Map<IrExpr | IrStmt, string>();

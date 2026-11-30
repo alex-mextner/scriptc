@@ -32,6 +32,11 @@ export class ImmutableFields {
     return this.unit(this.unitOfClass(className), field);
   }
 
+  /** Canonical inheritance-root key for a class field. */
+  classFieldKey(className: string, field: string): string {
+    return fieldKey(this.unitOfClass(className), field);
+  }
+
   /** `obj.field` on a record is never written after the literal. */
   recordField(shapeId: string, field: string): boolean {
     return this.unit(`record:${shapeId}`, field);
@@ -67,6 +72,43 @@ export function computeImmutableFields(
   const unitOfClass = (name: string): string => `object:${rootOf(name)}`;
   const mutability = precomputed ?? computeCycleMutability(mod, unitOfClass, stores);
   return mutability.all ? null : new ImmutableFields(mutability, unitOfClass);
+}
+
+/** Whether `e` allocates a brand-new typed array with its own unshared backing
+ * storage (never wrapping an existing ArrayBuffer or view). */
+export function isFreshBytesNew(e: IrExpr): boolean {
+  return (
+    e.kind === "bytesNew" &&
+    e.type.kind === "bytes" &&
+    (e.source === null || e.source.type.kind === "f64")
+  );
+}
+
+const FIELD_SET_KINDS: readonly IrNodeKind[] = ["fieldSet"];
+
+/** Construction-only class fields whose every store in the module writes a
+ * fresh, unshared `bytesNew` allocation. Two distinct fields in this set hold
+ * allocations from disjoint call sites and can never share backing memory. */
+export function computeFreshBytesFields(
+  mod: IrModule,
+  immutable: ImmutableFields | null,
+  nodes?: IrNodeIndex,
+): ReadonlySet<string> {
+  if (immutable === null || mod.lib !== undefined) return new Set();
+  const fresh = new Set<string>();
+  const tainted = new Set<string>();
+  const scan = nodes?.scan(FIELD_SET_KINDS);
+  for (const fn of mod.functions) {
+    eachNodeOfKinds(fn, scan, (node) => {
+      if (node.kind !== "fieldSet") return;
+      if (!immutable.classField(node.className, node.field)) return;
+      const key = immutable.classFieldKey(node.className, node.field);
+      if (isFreshBytesNew(node.value)) fresh.add(key);
+      else tainted.add(key);
+    });
+  }
+  for (const key of tainted) fresh.delete(key);
+  return fresh;
 }
 
 /** Stores that provably target an object no other code can reach yet.

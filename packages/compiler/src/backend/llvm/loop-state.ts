@@ -35,6 +35,7 @@ export function beginFunctionLoops(
   loops.bytesLoopVersionsEnabled =
     loops.countedLoopsEnabled && !loops.plainLoops && !mutableHeaders;
   loops.bytesLoopEntries = null;
+  loops.bytesLoopDisjoint = null;
   loops.bytesLoopFunction = fn;
   loops.denseLoopsEnabled = loops.countedLoopsEnabled && !loops.plainLoops;
   loops.denseLoop = null;
@@ -80,6 +81,7 @@ export interface LoopState {
    * never versioned inside its own copies, and versions nest boundedly. */
   readonly bytesLoopVersioning: Set<IrStmt>;
   bytesLoopEntries: ReturnType<typeof findInitializedByteLoopBindings> | null;
+  bytesLoopDisjoint: ((a: string, b: string) => boolean) | null;
   bytesLoopFunction: IrFunction | null;
   /** Counted loops whose integer-form safety test an enclosing version
    * guard already passed. */
@@ -101,6 +103,7 @@ export const LOOPS = defineModuleState<LoopState>(() => ({
   plainLoops: false,
   bytesLoopVersioning: new Set<IrStmt>(),
   bytesLoopEntries: null,
+  bytesLoopDisjoint: null,
   bytesLoopFunction: null,
   provenCountedGuards: new Set<IrStmt>(),
   inlinedLookups: false,
