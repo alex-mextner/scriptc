@@ -951,6 +951,10 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
     unkeyed:
       "--init-bodies is refused for every output but LLVM IR, assembly and objects, and only executables are cached",
   },
+  "support-closure": {
+    unkeyed:
+      "--support-closure is refused for every output but LLVM IR and objects, and only executables are cached",
+  },
   facts: { keyed: (o) => ({ ...o, proofs: { hash: "a".repeat(64), requireProofs: true } }) },
   "facts-input": {
     keyed: (o) => ({ ...o, proofs: { hash: "b".repeat(64), requireProofs: true } }),
