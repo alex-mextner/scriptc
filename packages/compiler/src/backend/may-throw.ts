@@ -19,7 +19,7 @@ import {
 } from "../ir/integer-ranges.js";
 import { Int32Slots } from "../ir/int32-slots.js";
 import { provenNonZeroBigInt } from "../ir/uint64-trees.js";
-import type { ProofCertIndex } from "../contracts/proof-cert.js";
+import type { FactsIndex } from "../contracts/facts-index.js";
 
 /** The longest typed array every target allocates. The wasm32 runtime (scr_bytes.c) throws a
  * RangeError before allocating when the length exceeds SIZE_MAX / 8, and SIZE_MAX is 2^32 - 1
@@ -66,9 +66,9 @@ export function computeMayThrow(
     published?: ReturnType<typeof computePublishedTypes>;
     /** The module's node index, read instead of walking the bodies. */
     nodes?: IrNodeIndex;
-    /** Optional BLAKE3-verified proof certificate index (supplies attested
-     * non-zero divisors and attested index ranges). */
-    proofCert?: ProofCertIndex;
+    /** The caller's proven facts bound to the IR (supplies proven non-zero
+     * divisors and proven in-bounds accesses). */
+    facts?: FactsIndex;
     /** Answer which functions may end a host's step instead (llvm/
      * lent-region.ts): the named functions do, through the same call,
      * construction and indirect edges, and no handler stops it. Nothing
@@ -232,10 +232,10 @@ export function computeMayThrow(
     (constantGlobals ??= constantGlobalRanges(mod));
   for (const fn of mod.functions) {
     const fnCheckFree = !mod.workers && isCheckFree(fn.name);
-    const certFn = options.proofCert?.functionFor(fn) ?? null;
+    const fnFacts = options.facts?.functionFor(fn) ?? null;
     const attestedDivs =
-      certFn !== null && options.proofCert !== undefined
-        ? options.proofCert.attestedNonZeroDivisors(fn, certFn)
+      fnFacts !== null && options.facts !== undefined
+        ? options.facts.attestedNonZeroDivisors(fn, fnFacts)
         : null;
     let strictBounds: ReadonlySet<IrExpr | IrStmt> | undefined;
     let fnRanges: IntegerRanges | null = null;
@@ -554,12 +554,12 @@ export function computeMayThrow(
           break;
         }
         case "bytesIntrinsic":
-          if (fnCheckFree && options.proofCert && isDataViewNumberMethod(rec.method)) {
+          if (fnCheckFree && options.facts && isDataViewNumberMethod(rec.method)) {
             strictBounds ??= verifiedBytesBounds(
               fn,
               getFnRanges(),
               mod.bytesHeadersMutable === true,
-              certFn ? options.proofCert.attestedAccesses(fn, certFn).nodes : undefined,
+              fnFacts ? options.facts.attestedAccesses(fn, fnFacts).nodes : undefined,
             );
             if (!strictBounds.has(rec)) f.throws = true;
             break;

@@ -18,6 +18,7 @@ import {
   typeKey,
 } from "../../ir/ir.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
+import { spendable } from "../../contracts/facts-index.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
 import { jsImmediates } from "./jsval.js";
@@ -360,15 +361,15 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         })
       : new Map();
   const slotFacts = emitter.int32Slots.facts(fn.name);
-  const certFn = emitter.proofCertIndex?.functionFor(fn) ?? null;
+  const fnFacts = emitter.factsIndex?.functionFor(fn) ?? null;
   const attested =
-    certFn !== null && emitter.proofCertIndex !== null
-      ? emitter.proofCertIndex.attestedAccesses(numericFn, certFn)
+    fnFacts !== null && emitter.factsIndex !== null
+      ? emitter.factsIndex.attestedAccesses(numericFn, fnFacts)
       : null;
   emitter.lentSites = emitter.lentSitesOf(numericFn);
   emitter.attestedNonZeroDivisors =
-    certFn !== null && emitter.proofCertIndex !== null
-      ? emitter.proofCertIndex.attestedNonZeroDivisors(numericFn, certFn)
+    fnFacts !== null && emitter.factsIndex !== null
+      ? emitter.factsIndex.attestedNonZeroDivisors(numericFn, fnFacts)
       : new Set();
   const rangeFacts = analyzeIntegerRangeFacts(
     numericFn,
@@ -388,7 +389,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     return stripped !== name && emitter.checkFreeFunctions.has(stripped);
   };
   emitter.currentCheckFree =
-    emitter.debug === null && !fn.async && !fn.generator && checkFreeBase(fn.name);
+    emitter.debug === null &&
+    !fn.async &&
+    !fn.generator &&
+    (fnFacts === null || spendable(fnFacts)) &&
+    checkFreeBase(fn.name);
   if (emitter.requireProofs) {
     emitter.bytesBounds = verifiedBytesBounds(
       numericFn,
@@ -864,11 +869,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   }
   if (
     emitter.debug === null &&
-    certFn !== null &&
-    emitter.proofCertIndex !== null &&
+    fnFacts !== null &&
+    emitter.factsIndex !== null &&
     emitter.mod.bytesHeadersMutable !== true
   ) {
-    const reqs = emitter.proofCertIndex.verifiedRequires(numericFn, certFn);
+    const reqs = emitter.factsIndex.verifiedRequires(numericFn, fnFacts);
     if (reqs.length > 0) {
       const sizeTy = emitter.sizeType;
       const paramI64 = new Map<number, string>();
@@ -956,8 +961,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   }
   if (
     emitter.debug === null &&
-    certFn?.disjointPairs !== undefined &&
-    certFn.disjointPairs.length > 0
+    fnFacts !== null &&
+    spendable(fnFacts) &&
+    fnFacts.disjointParams.length > 0
   ) {
     const rebound = new Set<string>();
     everyStmtList(fn.body, {
@@ -974,7 +980,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     });
     const disjointWith = new Map<number, Set<number>>();
     const paramIndexByLocal = new Map<string, number>();
-    for (const [a, b] of certFn.disjointPairs) {
+    for (const [a, b] of fnFacts.disjointParams) {
+      if (!Number.isInteger(a) || !Number.isInteger(b)) continue;
       if (a < 0 || b < 0 || a >= fn.params.length || b >= fn.params.length || a === b) continue;
       const pa = fn.params[a]!;
       const pb = fn.params[b]!;

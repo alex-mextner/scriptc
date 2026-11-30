@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   analyzeCached,
   collectGarbageUnderHeapPressure,
@@ -12,6 +12,7 @@ import {
   sourceTargetPlatform,
   typePatches,
   warmNativeCaches,
+  type ProvenFactsModule,
 } from "@scriptc/compiler";
 import { runCli } from "./command.js";
 
@@ -45,6 +46,13 @@ process.exitCode = await runCli(process.argv.slice(2), {
     file: process.execPath,
     args: [...process.execArgv, process.argv[1]!, ...args],
   }),
+  loadFacts: async (modulePath, inputPath) => {
+    const mod = (await import(pathToFileURL(modulePath).href)) as { default?: unknown };
+    if (typeof mod.default !== "function")
+      throw new Error("the default export is not a function of the input bytes");
+    const make = mod.default as ProvenFactsModule;
+    return make(inputPath === undefined ? new Uint8Array() : readFileSync(inputPath));
+  },
   run: (binary) =>
     new Promise<number>((resolveExit) => {
       let child;

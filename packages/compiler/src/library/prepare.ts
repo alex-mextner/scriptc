@@ -61,33 +61,11 @@ import {
 import { moduleLibAsyncSurface, moduleLibNondeterministicSurface } from "./ir-policy.js";
 import { validateModule } from "../ir/validate.js";
 import { checkContracts, type ProofCheckOptions } from "../contracts/check.js";
-import { loadProofCertFile } from "../contracts/proof-cert.js";
 
-/** Decode the certificate once, before the library checks any cached output. */
-export function libraryProofOptions(
-  profile: LibraryProfile,
-  options: CompileLibraryOptions,
-): { ok: true; proofs?: ProofCheckOptions } | CompileFailure {
-  if (options.proofsPath === undefined) {
-    return options.requireProofs === true
-      ? { ok: true, proofs: { requireProofs: true } }
-      : { ok: true };
-  }
-  const loaded = loadProofCertFile(options.proofsPath);
-  if (!loaded.ok) {
-    const diagnostic: ScrDiagnostic = {
-      code: "SC7005",
-      loc: { file: profile.entry, start: 0, end: 0 },
-      message: `invalid proof certificate: ${loaded.error}`,
-      hint: "regenerate the proof certificate with its prover and pass a valid scriptc-proof-cert/v1 JSON file",
-    };
-    return {
-      ok: false,
-      diagnostics: decorateLibraryRefusals([diagnostic], profile),
-      sourceTexts: new Map(),
-    };
-  }
-  return { ok: true, proofs: { proofCert: loaded.loaded, requireProofs: true } };
+/** The facts a library build checks and lowers with. */
+export function libraryProofOptions(options: CompileLibraryOptions): ProofCheckOptions | undefined {
+  if (options.facts !== undefined) return { facts: options.facts, requireProofs: true };
+  return options.requireProofs === true ? { requireProofs: true } : undefined;
 }
 
 /** The archive declares these symbols; only the embedder links definitions. */

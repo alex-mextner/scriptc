@@ -10,7 +10,7 @@ import type { WidthCopyFact } from "./frontend/lowering/width-copies.js";
 import type { TierMode } from "./frontend/tier-analysis.js";
 import type { NodeIslandOptions } from "./node-islands/policy.js";
 import type { Defines } from "./frontend/defines.js";
-import type { ProofCert } from "./contracts/proof-cert.js";
+import type { ProvenFacts } from "./contracts/facts.js";
 
 export type CompileOutputKind = "ir" | "llvm" | "asm" | "obj" | "exe";
 
@@ -173,13 +173,12 @@ export interface CompileBaseOptions {
   supportClosure?: boolean;
   /** Attach declaration and instruction origins to LLVM for an external native object audit. */
   artifactOrigins?: boolean;
-  /** `--proofs <path>`: path to an `scriptc-proof-cert/v1` JSON proof certificate.
+  /** The caller's proven facts (contracts/facts.ts): checks are dropped
+   * only where they cover the site and the IR does not contradict them.
    * Implies `requireProofs: true` unless `allowUnverifiedCheckFree: true`. */
-  proofsPath?: string;
-  /** Pre-parsed `scriptc-proof-cert/v1` proof certificate (programmatic API). */
-  proofsCert?: ProofCert;
+  facts?: ProvenFacts;
   /** `--require-proofs`: refuse any `@checkfree` / `CheckFree<T>` function
-   * lacking a BLAKE3-matched proof certificate entry with SC7005. */
+   * the facts do not prove CheckFree, with SC7005. */
   requireProofs?: boolean;
   /** Explicit opt-out allowing unverified `@checkfree` annotations without a
    * proof certificate. */
@@ -289,7 +288,7 @@ export interface CompileLibraryOptions {
   outPath?: string;
   emitIr?: boolean;
   sanitize?: boolean;
-  proofsPath?: string;
+  facts?: ProvenFacts;
   requireProofs?: boolean;
 }
 

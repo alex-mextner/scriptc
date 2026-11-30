@@ -245,28 +245,22 @@ import {
   type EarlyExecutableNativeFeatures,
 } from "./executable/executable-cache.js";
 import { compilerImplementationIdentity } from "./library/compiler-self-identity.js";
-import {
-  loadProofCertFile,
-  loadProofCertObject,
-  type LoadedProofCert,
-} from "./contracts/proof-cert.js";
-export {
-  blake3Hex,
-  loadProofCertFile,
-  loadProofCertObject,
-  parseProofCert,
-  PROOF_CERT_SCHEMA,
-  ProofCertIndex,
-  type ProofAccess,
-  type ProofCert,
-  type ProofFunction,
-  type ProofModule,
-  type ProofNonZeroDivisor,
-  type ProofParam,
-  type ProofSpan,
-  type LoadedProofCert,
-  type ParseProofCertResult,
-} from "./contracts/proof-cert.js";
+import { contentDigest } from "./native/cache.js";
+export { blake3Hex } from "./blake3.js";
+export type {
+  AccessFact,
+  AccessKind,
+  AccessSite,
+  EntryFact,
+  EntryRequirements,
+  FactsRefusal,
+  FunctionFacts,
+  FunctionSite,
+  ModuleFacts,
+  ProvenFacts,
+  ProvenFactsModule,
+  SourceBytes,
+} from "./contracts/facts.js";
 
 export const VERSION = "0.0.1";
 
@@ -1336,31 +1330,6 @@ async function prepareExecutableInput(
   );
   if (!prepared.ok) return prepared;
   const { mod, sourceTexts } = prepared;
-  let activeProofCert: LoadedProofCert | undefined = prepared.proofCert;
-  if (
-    activeProofCert === undefined &&
-    (opts.proofsCert !== undefined || opts.proofsPath !== undefined)
-  ) {
-    const loadedProofs =
-      opts.proofsCert !== undefined
-        ? loadProofCertObject(opts.proofsCert, opts.proofsPath)
-        : loadProofCertFile(opts.proofsPath!);
-    if (!loadedProofs.ok) {
-      return {
-        ok: false,
-        diagnostics: [
-          {
-            code: "SC7005",
-            loc: { file: entryPath, start: 0, end: 0 },
-            message: `invalid proof certificate: ${loadedProofs.error}`,
-            hint: "regenerate the proof certificate with its prover and pass a valid scriptc-proof-cert/v1 JSON file",
-          },
-        ],
-        sourceTexts,
-      };
-    }
-    activeProofCert = loadedProofs.loaded;
-  }
   // The island steps (executable/islands.ts): the libnode record, the
   // deferral probe and the module tree.
   const islands = finishNodeIslands(mod, entryPath, {
@@ -1468,10 +1437,8 @@ async function prepareExecutableInput(
         ...(opts.ltoExports === true ? { ltoExports: true } : {}),
         ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
         ...(opts.supportClosure === true ? { supportClosure: true } : {}),
-        ...(activeProofCert !== undefined ? { proofCert: activeProofCert } : {}),
-        ...(opts.requireProofs === true || activeProofCert !== undefined
-          ? { requireProofs: true }
-          : {}),
+        ...(opts.facts !== undefined ? { facts: opts.facts } : {}),
+        ...(opts.requireProofs === true || opts.facts !== undefined ? { requireProofs: true } : {}),
         // Textual output shows the code an executable gets; objects keep
         // the pending flag, since their link may not add an unwinder.
         unwindAbi: buildPlatform === "linux" && outputKind !== "obj",
@@ -1641,10 +1608,8 @@ async function prepareExecutableInput(
       pointerBits: buildPlatform === "wasi" ? 32 : 64,
       wasi: buildPlatform === "wasi",
       runtimeAbiMarker: useRuntimePack,
-      ...(activeProofCert !== undefined ? { proofCert: activeProofCert } : {}),
-      ...(opts.requireProofs === true || activeProofCert !== undefined
-        ? { requireProofs: true }
-        : {}),
+      ...(opts.facts !== undefined ? { facts: opts.facts } : {}),
+      ...(opts.requireProofs === true || opts.facts !== undefined ? { requireProofs: true } : {}),
       unwindAbi: buildPlatform === "linux",
       startupSection: buildPlatform === "linux",
       objectAudit: opts.sanitize === true,
@@ -1810,6 +1775,8 @@ const frontendProcessEntry = fileURLToPath(new URL("./frontend-process.js", impo
 function preparesInChildProcess(opts: CompileRequestOptions): boolean {
   return (
     process.env["SCRIPTC_FRONTEND_PROCESS"] !== "0" &&
+    // The caller's facts provider is an object of this process.
+    opts.facts === undefined &&
     (opts.outputKind ?? "exe") === "exe" &&
     existsSync(frontendProcessEntry)
   );
@@ -2331,39 +2298,14 @@ async function compileTracked(
     ffiProfileBytes = loaded.profileBytes;
   }
   let proofsCacheKey: { hash: string; requireProofs: boolean } | undefined;
-  if (
-    opts.proofsPath !== undefined ||
-    opts.proofsCert !== undefined ||
-    opts.requireProofs === true
-  ) {
+  if (opts.facts !== undefined || opts.requireProofs === true) {
     const requireProofs =
       opts.allowUnverifiedCheckFree !== true &&
-      (opts.requireProofs === true ||
-        opts.proofsPath !== undefined ||
-        opts.proofsCert !== undefined);
-    if (opts.proofsCert !== undefined || opts.proofsPath !== undefined) {
-      const loadedProofs =
-        opts.proofsCert !== undefined
-          ? loadProofCertObject(opts.proofsCert, opts.proofsPath)
-          : loadProofCertFile(opts.proofsPath!);
-      if (!loadedProofs.ok) {
-        return {
-          ok: false,
-          diagnostics: [
-            {
-              code: "SC7005",
-              loc: { file: entryPath, start: 0, end: 0 },
-              message: `invalid proof certificate: ${loadedProofs.error}`,
-              hint: "regenerate the proof certificate with its prover and pass a valid scriptc-proof-cert/v1 JSON file",
-            },
-          ],
-          sourceTexts: new Map(),
-        };
-      }
-      proofsCacheKey = { hash: loadedProofs.loaded.certHash, requireProofs };
-    } else {
-      proofsCacheKey = { hash: "none", requireProofs };
-    }
+      (opts.requireProofs === true || opts.facts !== undefined);
+    proofsCacheKey = {
+      hash: opts.facts !== undefined ? contentDigest(opts.facts.identity) : "none",
+      requireProofs,
+    };
   }
   let objectTarget: NativeTargetSpec | undefined;
   if (opts.reportLlvmTarget) {
@@ -3352,11 +3294,9 @@ async function compileLibraryTracked(
     }
   }
 
-  const proofOptions = libraryProofOptions(profile, opts);
-  if (!proofOptions.ok) return proofOptions;
+  const proofs = libraryProofOptions(opts);
   const ffi = libraryStaticImports(profile, opts.ffiProfilePath, buildPlatform);
   if (!ffi.ok) return ffi;
-  const { proofs } = proofOptions;
   const cacheRoot =
     provenanceSources() === null ? await prepareBuildCacheRoot(buildCacheRoot()) : null;
   const earlyCacheOptions: EarlyLibraryCacheOptions = {
@@ -3371,7 +3311,9 @@ async function compileLibraryTracked(
     compiler: [process.env["SCRIPTC_CC"] ?? "clang"],
     nodeVersion: process.version,
     implementation: await libraryFrontendImplementationFingerprint(),
-    ...(proofs !== undefined ? { proofs: proofs.proofCert?.certHash ?? "none" } : {}),
+    ...(proofs !== undefined
+      ? { proofs: proofs.facts !== undefined ? contentDigest(proofs.facts.identity) : "none" }
+      : {}),
     ...(ffi.bytes === undefined ? {} : { ffiProfileBytes: ffi.bytes }),
   };
   const earlyHit = await readEarlyLibraryCache(

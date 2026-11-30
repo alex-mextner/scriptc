@@ -73,11 +73,12 @@ import {
 } from "../frontend/contract-types.js";
 import { planInlineArrays } from "../ir/inline-arrays.js";
 import { checkInlineArraySources } from "../ir/inline-array-sources.js";
-import { ProofCertIndex, type LoadedProofCert } from "./proof-cert.js";
+import { FactsIndex, spendable } from "./facts-index.js";
+import type { ProvenFacts } from "./facts.js";
 import { stepLocalRefusals } from "./step-local.js";
 
 export interface ProofCheckOptions {
-  proofCert?: LoadedProofCert;
+  facts?: ProvenFacts;
   requireProofs?: boolean;
 }
 
@@ -239,7 +240,7 @@ class ContractChecker {
   private readonly contracts: IrContracts = {};
   /** Whether any verified fact was recorded. */
   private recorded = false;
-  private readonly proofIndex: ProofCertIndex | null;
+  private readonly factsIndex: FactsIndex | null;
   private readonly requireProofs: boolean;
 
   constructor(
@@ -249,10 +250,10 @@ class ContractChecker {
     proofs?: ProofCheckOptions,
   ) {
     this.positions = new SourceLocations(sources, undefined, mod.writtenSources);
-    this.proofIndex = proofs?.proofCert
-      ? new ProofCertIndex(proofs.proofCert, this.positions, mod.classes)
+    this.factsIndex = proofs?.facts
+      ? new FactsIndex(proofs.facts, this.positions, mod.classes)
       : null;
-    this.requireProofs = proofs?.requireProofs === true || proofs?.proofCert !== undefined;
+    this.requireProofs = proofs?.requireProofs === true || proofs?.facts !== undefined;
     for (const fn of mod.functions) {
       this.functions.set(fn.name, fn);
       // Synthetic dynamic-class helpers (%dyn.*) carry the location of the
@@ -795,7 +796,7 @@ class ContractChecker {
     const mt = computeMayThrow(modForMayThrow, {
       stackChecks: "everyCycleMember",
       explain: true,
-      ...(this.proofIndex !== null ? { proofCert: this.proofIndex } : {}),
+      ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
     });
     const proven: string[] = [];
     for (const { fn, note } of targets) {
@@ -852,16 +853,26 @@ class ContractChecker {
 
   /* ── CheckFree ── */
 
+  /** The files the build carries text for, as SourceLocations.files names
+   * them: every source, and every file read only in a rewritten form. */
+  private sourceFiles(): string[] {
+    const files: string[] = [];
+    this.sources.forEach((_, file) => files.push(file));
+    for (const source of this.mod.writtenSources ?? [])
+      if (!this.sources.has(source.file)) files.push(source.file);
+    return files;
+  }
   private checkCheckFree(): void {
-    // Fail closed if any compiled source file's BLAKE3 hash diverges from the
-    // supplied proof certificate (even a 1-byte edit invalidates the proof).
-    if (this.proofIndex !== null && this.proofIndex.staleMismatches.length > 0) {
-      for (const mismatch of this.proofIndex.staleMismatches) {
+    // Fail closed when the provider refuses a compiled file: its facts were
+    // proven on other text, so none of them hold here.
+    const refused = this.factsIndex?.refusals(this.sourceFiles()) ?? [];
+    if (refused.length > 0) {
+      for (const { file, reason } of refused) {
         this.report(
           "SC7005",
-          { file: mismatch.file, start: 0, end: 0 },
-          `proof certificate for '${baseName(mismatch.file)}' is stale (BLAKE3 mismatch: cert has ${mismatch.expectedBlake3.slice(0, 12)}…, source has ${mismatch.actualBlake3.slice(0, 12)}…)`,
-          "regenerate the proof certificate against the current source file",
+          { file, start: 0, end: 0 },
+          `the proven facts for '${baseName(file)}' are refused: ${reason}`,
+          "prove the current source again and pass the new facts",
         );
       }
       return;
@@ -872,14 +883,16 @@ class ContractChecker {
       for (const note of list) {
         if (note.marker !== "CheckFree") continue;
         for (const fn of this.fnByLoc.get(key) ?? []) {
-          if (this.requireProofs) {
-            const certFn = this.proofIndex?.functionFor(fn) ?? null;
-            if (certFn === null || !certFn.claims.includes("checkfree")) {
+          if (this.requireProofs || this.factsIndex !== null) {
+            const fnFacts = this.factsIndex?.functionFor(fn) ?? null;
+            if (fnFacts === null || !fnFacts.checkFree || !spendable(fnFacts)) {
               this.report(
                 "SC7005",
                 note.loc,
-                `CheckFree on '${note.name}' requires a valid proof certificate`,
-                "have its prover emit a matching scriptc-proof-cert/v1 certificate and pass it via --proofs <path>",
+                fnFacts?.checkFree === true
+                  ? `CheckFree on '${note.name}' rests on entry obligations its callers do not all establish`
+                  : `CheckFree on '${note.name}' requires a proven CheckFree fact`,
+                "pass proven facts for this function (--facts <module>) or remove CheckFree",
               );
               continue;
             }
@@ -888,12 +901,12 @@ class ContractChecker {
         }
       }
     }
-    // Also honor functions certified as `checkfree` directly by a BLAKE3-verified certificate.
-    if (this.proofIndex !== null) {
+    // Also honor functions the facts prove CheckFree directly.
+    if (this.factsIndex !== null) {
       for (const fn of this.mod.functions) {
         if (fn.async === true || fn.generator !== undefined) continue;
-        const certFn = this.proofIndex.functionFor(fn);
-        if (certFn !== null && certFn.claims.includes("checkfree")) {
+        const fnFacts = this.factsIndex.functionFor(fn);
+        if (fnFacts !== null && fnFacts.checkFree && spendable(fnFacts)) {
           names.add(fn.name);
         }
       }
@@ -903,20 +916,20 @@ class ContractChecker {
 
   /* ── step-local allocations ── */
 
-  /** Refuses each step-local attestation the IR contradicts (step-local.ts).
-   * A stale certificate is reported by checkCheckFree and attests nothing. */
+  /** Refuses each step-local fact the IR contradicts (step-local.ts). A
+   * refused file is reported by checkCheckFree and proves nothing. */
   private checkStepLocal(): void {
-    const index = this.proofIndex;
-    if (index === null || index.staleMismatches.length > 0) return;
+    const index = this.factsIndex;
+    if (index === null || index.refusals(this.sourceFiles()).length > 0) return;
     for (const fn of this.mod.functions) {
-      const certFn = index.functionFor(fn);
-      if (certFn === null) continue;
-      for (const { site, reason } of stepLocalRefusals(fn, index.attestedStepLocal(fn, certFn)))
+      const fnFacts = index.functionFor(fn);
+      if (fnFacts === null) continue;
+      for (const { site, reason } of stepLocalRefusals(fn, index.attestedStepLocal(fn, fnFacts)))
         this.report(
           "SC7005",
           site.loc,
-          `the proof certificate attests '${this.text(site.loc)}' step-local, but ${reason}`,
-          "regenerate the proof certificate against the current source; a step-local value is read and passed down, never kept past its step",
+          `the proven facts make '${this.text(site.loc)}' step-local, but ${reason}`,
+          "prove the current source again; a step-local value is read and passed down, never kept past its step",
         );
     }
   }

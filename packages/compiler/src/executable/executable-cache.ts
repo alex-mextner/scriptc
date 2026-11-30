@@ -336,8 +336,8 @@ export interface EarlyExecutableCacheOptions {
   /** Omitted unless `--export-init` is set. */
   exportInit?: string;
   artifactOrigins?: true;
-  /** Omitted unless `--proofs` or `--require-proofs` is set. `hash` is
-   * `blake3(certBytes)` when a certificate is supplied, or `"none"`. */
+  /** Omitted unless `--facts` or `--require-proofs` is set. `hash` is the
+   * digest of the facts' identity bytes when facts are supplied, or `"none"`. */
   proofs?: { hash: string; requireProofs: boolean };
   target: string;
   compiler: string[];

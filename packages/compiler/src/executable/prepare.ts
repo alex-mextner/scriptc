@@ -25,11 +25,6 @@ import type { IrModule, SrcLoc } from "../ir/ir.js";
 import { validateModule } from "../ir/validate.js";
 import { checkContracts } from "../contracts/check.js";
 import {
-  loadProofCertFile,
-  loadProofCertObject,
-  type LoadedProofCert,
-} from "../contracts/proof-cert.js";
-import {
   fenceSpeculativeWasiFunctions,
   moduleWasiUnavailableSurface,
   targetRefusalDiag,
@@ -80,8 +75,6 @@ export interface PreparedExecutableModule {
   mod: IrModule;
   sourceTexts: Map<string, string>;
   stats: LowerStats;
-  /** Verified `scriptc-proof-cert/v1` certificate when supplied. */
-  proofCert?: LoadedProofCert;
   /** With unit reuse: the emitted-function names this build lowered rather
    * than applied (LowerResult.changedUnits). */
   changedUnits?: readonly string[];
@@ -576,7 +569,6 @@ function prepareRound(
   };
   // The frontend (and its tsgo server) is released as soon as lowering
   // ends — clang and the link never hold it open.
-  let proofCert: LoadedProofCert | undefined;
   try {
     const fail = (diagnostics: ScrDiagnostic[]): RoundOutcome => ({
       kind: "failed",
@@ -786,29 +778,10 @@ function prepareRound(
     sourceTexts = fe.sourceTexts();
     const proofsRequired =
       opts.allowUnverifiedCheckFree !== true &&
-      (opts.requireProofs === true ||
-        opts.proofsPath !== undefined ||
-        opts.proofsCert !== undefined);
-    if (opts.proofsCert !== undefined || opts.proofsPath !== undefined) {
-      const loadedProofs =
-        opts.proofsCert !== undefined
-          ? loadProofCertObject(opts.proofsCert, opts.proofsPath)
-          : loadProofCertFile(opts.proofsPath!);
-      if (!loadedProofs.ok) {
-        return fail([
-          {
-            code: "SC7005",
-            loc: { file: entryPath, start: 0, end: 0 },
-            message: `invalid proof certificate: ${loadedProofs.error}`,
-            hint: "regenerate the proof certificate with its prover and pass a valid scriptc-proof-cert/v1 JSON file",
-          },
-        ]);
-      }
-      proofCert = loadedProofs.loaded;
-    }
-    if (lowered.contracts || proofCert !== undefined || proofsRequired) {
+      (opts.requireProofs === true || opts.facts !== undefined);
+    if (lowered.contracts || opts.facts !== undefined || proofsRequired) {
       const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts, {
-        ...(proofCert !== undefined ? { proofCert } : {}),
+        ...(opts.facts !== undefined ? { facts: opts.facts } : {}),
         requireProofs: proofsRequired,
       });
       timing("contracts");
@@ -850,7 +823,6 @@ function prepareRound(
     mod: lowered.module!,
     sourceTexts,
     stats: lowered.stats,
-    ...(proofCert !== undefined ? { proofCert } : {}),
     ...(lowered.changedUnits !== undefined ? { changedUnits: lowered.changedUnits } : {}),
     ...(lowered.nodeIslandUse !== undefined ? { nodeIslandUse: lowered.nodeIslandUse } : {}),
     warnings: [

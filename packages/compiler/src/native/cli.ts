@@ -213,6 +213,9 @@ async function main(): Promise<number> {
       });
     },
     reinvoke: (args) => ({ file: process.execPath, args }),
+    loadFacts: async () => {
+      throw new Error("the native compiler cannot load a module; run the Node-hosted scriptc");
+    },
     run: async (binary) => {
       const toolchain = getCompiler().toolchain;
       let executable = binary;

@@ -3,14 +3,9 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import {
-  blake3Hex,
-  compile,
-  compileLibrary,
-  PROOF_CERT_SCHEMA,
-  type ProofCert,
-  type ProofSpan,
-} from "../src/index.js";
+import { blake3Hex } from "../src/blake3.js";
+import { compile, compileLibrary } from "../src/index.js";
+import { type LiteralAccess, type LiteralSpan, literalFacts, spanOf } from "./literal-facts.js";
 
 const repoRoot = join(import.meta.dirname, "../../..");
 
@@ -18,21 +13,6 @@ async function linkScriptcTypes(dir: string): Promise<void> {
   const scopeDir = join(dir, "node_modules", "@scriptc");
   await (await import("node:fs/promises")).mkdir(scopeDir, { recursive: true });
   await symlink(join(repoRoot, "packages", "types"), join(scopeDir, "types"), "dir");
-}
-
-function spanOf(source: string, needle: string): ProofSpan {
-  const idx = source.indexOf(needle);
-  if (idx < 0) throw new Error(`needle not found: ${needle}`);
-  const prefix = source.slice(0, idx);
-  const lines = prefix.split("\n");
-  const line = lines.length;
-  const col = lines[lines.length - 1]!.length + 1;
-  return {
-    startByte: Buffer.byteLength(prefix, "utf8"),
-    endByte: Buffer.byteLength(source.slice(0, idx + needle.length), "utf8"),
-    line,
-    col,
-  };
 }
 
 function extractFn(ll: string, name: string): string {
@@ -45,6 +25,7 @@ function extractFn(ll: string, name: string): string {
   return m[0];
 }
 
+//#region proven-facts
 test("a checked class caller can run span-attested DataView reads and writes without recursion", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-dataview-caller-"));
   try {
@@ -67,63 +48,55 @@ ${method}
 const words = new Words();
 console.log(words.run(new DataView(new ArrayBuffer(4)), -1929), words.run(new DataView(new ArrayBuffer(3)), 42));`;
     const entry = join(dir, "main.ts");
-    const proofsPath = join(dir, "proofs.json");
     const outPath = join(dir, "out");
-    const access = (expr: string, kind: "dataViewGet" | "dataViewSet") => ({
+    const access = (expr: string, kind: "dataViewGet" | "dataViewSet"): LiteralAccess => ({
       span: spanOf(source, expr),
       kind,
-      receiver: "view",
       width: 4,
-      rule: "guard",
+      receiver: "view",
     });
-    const cert: ProofCert = {
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "test" },
-      modules: [
+    const facts = (writeAccesses: readonly LiteralAccess[]) =>
+      literalFacts([
         {
           path: entry,
-          blake3: blake3Hex(source),
+          text: source,
           functions: [
             {
               name: "readWord",
               span: spanOf(source, reader),
-              claims: ["checkfree", "nothrow"],
+              checkFree: true,
               accesses: [access(read, "dataViewGet")],
             },
             {
               name: "writeWord",
               span: spanOf(source, writer),
-              claims: ["checkfree", "nothrow"],
-              accesses: [access(write, "dataViewSet")],
+              checkFree: true,
+              accesses: writeAccesses,
             },
             {
               name: "Words.run",
               span: spanOf(source, method),
-              claims: ["checkfree"],
+              checkFree: true,
             },
           ],
         },
-      ],
-    };
+      ]);
     await writeFile(entry, source);
-    await writeFile(proofsPath, JSON.stringify(cert));
     const result = await compile(entry, {
       outDir: dir,
       outPath,
-      proofsPath,
+      facts: facts([access(write, "dataViewSet")]),
       requireProofs: true,
     });
     expect(result).toMatchObject({ ok: true });
     expect(execFileSync(outPath)).toEqual(execFileSync(process.execPath, [entry]));
 
     // Keep the exact module, declarations and read proof, but withhold the store's access proof.
-    cert.modules[0]!.functions[1]!.accesses = [];
-    await writeFile(proofsPath, JSON.stringify(cert));
     const partial = await compile(entry, {
       outDir: dir,
       outPath: join(dir, "partial.ll"),
       outputKind: "llvm",
-      proofsPath,
+      facts: facts([]),
       requireProofs: true,
     });
     expect(partial).toMatchObject({
@@ -278,17 +251,328 @@ console.log(unproved(view, 1), again());`,
     await rm(dir, { recursive: true, force: true });
   }
 });
+test("an access fact at another width than the compiled operation keeps its bounds check", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-width-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `import type { Int32, UInt64 } from "@scriptc/types";
+
+/** @checkfree */
+export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
+  const a = buf[i]!;
+  const b = buf[j]!;
+  return (a + b) | 0;
+}
+
+/** @checkfree */
+export function readWord(view: DataView): number {
+  return view.getUint32(0, true);
+}
+
+/** @checkfree */
+export function readBig(view: DataView): UInt64 {
+  return view.getBigUint64(0, true);
+}
+`;
+    await writeFile(entry, source);
+    const access = (
+      needle: string,
+      kind: LiteralAccess["kind"],
+      receiver: string,
+      width: number,
+    ): LiteralAccess => ({ span: spanOf(source, needle), kind, receiver, width });
+    const fn = (name: string, accesses: readonly LiteralAccess[]) => ({
+      name,
+      span: spanOf(source, `export function ${name}`),
+      checkFree: true,
+      accesses,
+    });
+    const build = async (name: string, jWidth: number, wordWidth: number, bigWidth: number) => {
+      const facts = literalFacts([
+        {
+          path: entry,
+          text: source,
+          functions: [
+            fn("readTwo", [
+              access("buf[i]", "typedArrayGet", "buf", 4),
+              access("buf[j]", "typedArrayGet", "buf", jWidth),
+            ]),
+            fn("readWord", [access("view.getUint32(0, true)", "dataViewGet", "view", wordWidth)]),
+            fn("readBig", [access("view.getBigUint64(0, true)", "dataViewGet", "view", bigWidth)]),
+          ],
+        },
+      ]);
+      const llPath = join(dir, `${name}.ll`);
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        keepExports: true,
+        facts,
+      });
+      if (!res.ok) {
+        throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+      return readFile(llPath, "utf8");
+    };
+
+    // Control: every fact at its compiled operation's own width elides its check.
+    const exact = await build("exact", 4, 4, 8);
+    expect(extractFn(exact, "readTwo")).not.toContain("bytes.index.invalid");
+    expect(extractFn(exact, "readWord")).not.toContain("bytes.number.slow");
+    expect(extractFn(exact, "readBig")).not.toContain("u64.read.slow");
+
+    // The same facts at another width cover nothing: the check stays.
+    const narrow = await build("narrow", 1, 2, 4);
+    expect(
+      extractFn(narrow, "readTwo").match(
+        /br i1 %\w+, label %bytes\.index\.valid\d*, label %bytes\.index\.invalid/g,
+      ),
+    ).toHaveLength(1);
+    expect(extractFn(narrow, "readWord")).toContain("bytes.number.slow");
+    expect(extractFn(narrow, "readBig")).toContain("u64.read.slow");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a Buffer number fact at another width than the compiled read keeps its bounds check", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-buffer-width-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `/** @checkfree */
+export function readWord(buf: Buffer): number {
+  return buf.readUInt32LE(0);
+}
+`;
+    await writeFile(entry, source);
+    const build = async (name: string, width: number) => {
+      const facts = literalFacts([
+        {
+          path: entry,
+          text: source,
+          functions: [
+            {
+              name: "readWord",
+              span: spanOf(source, "export function readWord"),
+              checkFree: true,
+              accesses: [
+                {
+                  span: spanOf(source, "buf.readUInt32LE(0)"),
+                  kind: "bufferRead",
+                  receiver: "buf",
+                  width,
+                },
+              ],
+            },
+          ],
+        },
+      ]);
+      const llPath = join(dir, `${name}.ll`);
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        keepExports: true,
+        facts,
+      });
+      if (!res.ok) {
+        throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+      return extractFn(await readFile(llPath, "utf8"), "readWord");
+    };
+    expect(await build("exact", 4)).not.toContain("bytes.number.slow");
+    expect(await build("narrow", 2)).toContain("bytes.number.slow");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("open entry requirements grant nothing: no llvm.assume, no alias scopes, every bounds check stays", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-open-requirements-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    // The function is not declared CheckFree, so an open body compiles checked; a declared
+    // CheckFree on an open body is refused (the next test).
+    const source = `import type { Int32 } from "@scriptc/types";
+export function copyChecked(src: Uint32Array, dst: Uint32Array, n: Int32): Int32 {
+  let acc: Int32 = 0;
+  for (let i: Int32 = 0; i < n; i = (i + 1) | 0) {
+    const v: Int32 = src[i]! | 0;
+    dst[i] = v >>> 0;
+    acc = (acc + v) | 0;
+  }
+  return acc;
+}
+`;
+    await writeFile(entry, source);
+    const build = async (name: string, established: boolean) => {
+      const facts = literalFacts([
+        {
+          path: entry,
+          text: source,
+          functions: [
+            {
+              name: "copyChecked",
+              span: spanOf(source, "export function copyChecked"),
+              checkFree: true,
+              requirements: {
+                established,
+                facts: [
+                  { kind: "nonNeg", paramIndex: 2 },
+                  {
+                    kind: "leBytesLength",
+                    paramIndex: 2,
+                    offset: 0,
+                    shift: 0,
+                    bytesParamIndex: 0,
+                    byteLength: false,
+                  },
+                  {
+                    kind: "leBytesLength",
+                    paramIndex: 2,
+                    offset: 0,
+                    shift: 0,
+                    bytesParamIndex: 1,
+                    byteLength: false,
+                  },
+                ],
+              },
+              disjointParams: [[0, 1]],
+              accesses: [
+                {
+                  span: spanOf(source, "src[i]"),
+                  kind: "typedArrayGet",
+                  receiver: "src",
+                  width: 4,
+                },
+                {
+                  span: spanOf(source, "dst[i] = v >>> 0"),
+                  kind: "typedArraySet",
+                  receiver: "dst",
+                  width: 4,
+                },
+              ],
+            },
+          ],
+        },
+      ]);
+      const llPath = join(dir, `${name}.ll`);
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        keepExports: true,
+        facts,
+      });
+      if (!res.ok) {
+        throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+      return extractFn(await readFile(llPath, "utf8"), "copyChecked");
+    };
+
+    // Control: the obligations hold at every call, so the facts are spent.
+    const closed = await build("established", true);
+    expect(closed).toContain("call void @llvm.assume(i1");
+    expect(closed).toContain("!alias.scope");
+    expect(closed).not.toContain("bytes.index.invalid");
+
+    // An obligation some caller does not establish leaves the body open.
+    const open = await build("open", false);
+    expect(open).not.toContain("call void @llvm.assume(i1");
+    expect(open).not.toContain("!alias.scope");
+    expect(open).not.toContain("!noalias");
+    expect(open).toContain("bytes.index.invalid");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CheckFree<NoThrow<..>> fails closed under --require-proofs unless the facts say CheckFree with every entry obligation established", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-conditional-checkfree-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
+
+export function loadOne(buf: Uint32Array, i: Int32): CheckFree<NoThrow<Int32>> {
+  return buf[i]! | 0;
+}
+`;
+    await writeFile(entry, source);
+    const build = (name: string, checkFree: boolean, established: boolean) =>
+      compile(entry, {
+        outDir: dir,
+        outPath: join(dir, `${name}.ll`),
+        outputKind: "llvm",
+        keepExports: true,
+        facts: literalFacts([
+          {
+            path: entry,
+            text: source,
+            functions: [
+              {
+                name: "loadOne",
+                span: spanOf(source, "export function loadOne"),
+                checkFree,
+                requirements: { established, facts: [] },
+                accesses: [
+                  {
+                    span: spanOf(source, "buf[i]"),
+                    kind: "typedArrayGet",
+                    receiver: "buf",
+                    width: 4,
+                  },
+                ],
+              },
+            ],
+          },
+        ]),
+        requireProofs: true,
+      });
+    const refusals = async (name: string, checkFree: boolean, established: boolean) => {
+      const res = await build(name, checkFree, established);
+      if (res.ok) throw new Error(`${name}: the compiler accepted CheckFree without its facts`);
+      return res.diagnostics.filter((d) => d.code === "SC7005").map((d) => d.message);
+    };
+
+    // Control: CheckFree with every entry obligation established is accepted.
+    const accepted = await build("accepted", true, true);
+    if (!accepted.ok) throw new Error(accepted.diagnostics.map((d) => d.message).join("\n"));
+
+    // CheckFree whose entry obligations some caller does not establish is not proven.
+    expect(await refusals("open", true, false)).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/entry obligations its callers do not all establish/),
+      ]),
+    );
+
+    // Facts that do not say CheckFree prove nothing, whatever their obligations.
+    expect(await refusals("unproven", false, true)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/requires a proven CheckFree fact/)]),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+//#endregion proven-facts
 test("checked instance methods with the same name need their own qualified declaration spans", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-method-proofs-"));
   try {
     const a = "read(n: number): number { return n + 1; }";
     const b = "read(n: number): number { return n - 1; }";
     const source = `// λ precedes the declarations\nclass Add {\n/** @checkfree */\n${a}\n}\nclass Sub {\n/** @checkfree */\n${b}\n}\nexport function run(n: number) { return new Add().read(n) + new Sub().read(n); }`;
-    const entry = join(dir, "main.ts"),
-      certPath = join(dir, "proofs.json");
+    const entry = join(dir, "main.ts");
     await writeFile(entry, source);
-    const left = { name: "Add.read", span: spanOf(source, a), claims: ["checkfree"] };
-    const right = { name: "Sub.read", span: spanOf(source, b), claims: ["checkfree"] };
+    const left = { name: "Add.read", span: spanOf(source, a), checkFree: true };
+    const right = {
+      name: "Sub.read",
+      span: spanOf(source, b),
+      checkFree: true,
+    };
     for (const [name, proofs, ok] of [
       ["exact", [left, right], true],
       ["neighbor", [left, { ...right, span: left.span }], false],
@@ -298,18 +582,13 @@ test("checked instance methods with the same name need their own qualified decla
         false,
       ],
     ] as const) {
-      const cert: ProofCert = {
-        schema: PROOF_CERT_SCHEMA,
-        prover: { tool: "prover", version: "test" },
-        modules: [{ path: entry, blake3: blake3Hex(source), functions: [...proofs] }],
-      };
-      await writeFile(certPath, JSON.stringify(cert));
+      const facts = literalFacts([{ path: entry, text: source, functions: [...proofs] }]);
       const result = await compile(entry, {
         outDir: dir,
         outPath: join(dir, "out.ll"),
         outputKind: "llvm",
         keepExports: true,
-        proofsPath: certPath,
+        facts,
         requireProofs: true,
       });
       expect(result.ok, name).toBe(ok);
@@ -324,12 +603,11 @@ test("checked instance methods with the same name need their own qualified decla
   }
 });
 
-test("valid scriptc-proof-cert/v1 elides ONLY span-attested bounds checks and keeps unattested bounds checks", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-cert-span-"));
+test("proven facts elide ONLY span-attested bounds checks and keep unattested bounds checks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-span-"));
   try {
     await linkScriptcTypes(dir);
     const entry = join(dir, "main.ts");
-    const certPath = join(dir, "proofs.json");
     const source = `import type { Int32 } from "@scriptc/types";
 
 /** @checkfree */
@@ -343,41 +621,34 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
 
     // Attest ONLY `buf[i]` — leave `buf[j]` unattested, and also include a wrong-receiver entry for `buf[j]`
     // to prove strict matching rejects receiver/kind mismatches!
-    const partialCert: ProofCert = {
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "0.1.0" },
-      modules: [
+    const readTwo = (accesses: readonly LiteralAccess[]) =>
+      literalFacts([
         {
           path: entry,
-          blake3: blake3Hex(source),
+          text: source,
           functions: [
             {
               name: "readTwo",
               span: spanOf(source, "export function readTwo"),
-              claims: ["checkfree"],
-              accesses: [
-                {
-                  span: spanOf(source, "buf[i]"),
-                  kind: "typedArrayGet",
-                  receiver: "buf",
-                  width: 4,
-                  rule: "attested-i",
-                  indexRange: { min: 0, max: 1024 },
-                },
-                {
-                  span: spanOf(source, "buf[j]"),
-                  kind: "typedArrayGet",
-                  receiver: "wrongBuf",
-                  width: 4,
-                  rule: "mismatched-receiver",
-                },
-              ],
+              checkFree: true,
+              accesses,
             },
           ],
         },
-      ],
+      ]);
+    const attestedI: LiteralAccess = {
+      span: spanOf(source, "buf[i]"),
+      kind: "typedArrayGet",
+      width: 4,
+      receiver: "buf",
+      indexRange: { min: 0, max: 1024 },
     };
-    await writeFile(certPath, JSON.stringify(partialCert, null, 2));
+    const mismatchedReceiver: LiteralAccess = {
+      span: spanOf(source, "buf[j]"),
+      kind: "typedArrayGet",
+      width: 4,
+      receiver: "wrongBuf",
+    };
 
     const llPartialPath = join(dir, "partial.ll");
     const partialRes = await compile(entry, {
@@ -385,7 +656,7 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
       outPath: llPartialPath,
       outputKind: "llvm",
       keepExports: true,
-      proofsPath: certPath,
+      facts: readTwo([attestedI, mismatchedReceiver]),
     });
     expect(partialRes.ok).toBe(true);
     const partialLl = await readFile(llPartialPath, "utf8");
@@ -399,38 +670,20 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
     ).toHaveLength(1);
 
     // Now attest BOTH `buf[i]` and `buf[j]` -> zero bounds checks!
-    const fullCert: ProofCert = {
-      ...partialCert,
-      modules: [
-        {
-          ...partialCert.modules[0]!,
-          functions: [
-            {
-              ...partialCert.modules[0]!.functions[0]!,
-              accesses: [
-                ...partialCert.modules[0]!.functions[0]!.accesses!,
-                {
-                  span: spanOf(source, "buf[j]"),
-                  kind: "typedArrayGet",
-                  receiver: "buf",
-                  width: 4,
-                  rule: "attested-j",
-                  indexRange: { min: 0, max: 1024 },
-                },
-              ],
-            },
-          ],
-        },
-      ],
+    const attestedJ: LiteralAccess = {
+      span: spanOf(source, "buf[j]"),
+      kind: "typedArrayGet",
+      width: 4,
+      receiver: "buf",
+      indexRange: { min: 0, max: 1024 },
     };
-    await writeFile(certPath, JSON.stringify(fullCert, null, 2));
     const llFullPath = join(dir, "full.ll");
     const fullRes = await compile(entry, {
       outDir: dir,
       outPath: llFullPath,
       outputKind: "llvm",
       keepExports: true,
-      proofsPath: certPath,
+      facts: readTwo([attestedI, mismatchedReceiver, attestedJ]),
     });
     expect(fullRes.ok).toBe(true);
     const fullBody = extractFn(await readFile(llFullPath, "utf8"), "readTwo");
@@ -440,12 +693,11 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
   }
 });
 
-test("stale BLAKE3 hash (1-byte edit) and missing certificate under --require-proofs fail closed with SC7005", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-cert-failclosed-"));
+test("facts proven on other text (1-byte edit) and missing facts under --require-proofs fail closed with SC7005", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-failclosed-"));
   try {
     await linkScriptcTypes(dir);
     const entry = join(dir, "main.ts");
-    const certPath = join(dir, "proofs.json");
     const source = `import type { Int32 } from "@scriptc/types";
 
 /** @checkfree */
@@ -455,7 +707,7 @@ export function loadOne(buf: Uint32Array, i: Int32): number {
 `;
     await writeFile(entry, source);
 
-    // 1. Missing certificate under --require-proofs -> SC7005
+    // 1. Missing facts under --require-proofs -> SC7005
     const missingRes = await compile(entry, {
       outDir: dir,
       outPath: join(dir, "missing.ll"),
@@ -466,9 +718,7 @@ export function loadOne(buf: Uint32Array, i: Int32): number {
     expect(missingRes.ok).toBe(false);
     if (!missingRes.ok) {
       expect(missingRes.diagnostics.some((d) => d.code === "SC7005")).toBe(true);
-      expect(missingRes.diagnostics[0]!.message).toContain(
-        "CheckFree on 'loadOne' requires a valid proof certificate",
-      );
+      expect(missingRes.diagnostics[0]!.message).toMatch(/^CheckFree on 'loadOne' requires /);
     }
 
     // 2. Ordinary (non-@checkfree) function under --require-proofs compiles cleanly
@@ -494,33 +744,28 @@ export function plainRead(buf: Uint32Array, i: Int32): number {
     const ordinaryBody = extractFn(await readFile(ordinaryLlPath, "utf8"), "plainRead");
     expect(ordinaryBody).toContain("bytes.index.invalid");
 
-    // 3. Valid cert, then 1-byte edit -> SC7005 stale BLAKE3
-    const cert: ProofCert = {
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "0.1.0" },
-      modules: [
-        {
-          path: entry,
-          blake3: blake3Hex(source),
-          functions: [
-            {
-              name: "loadOne",
-              span: spanOf(source, "export function loadOne"),
-              claims: ["checkfree"],
-              accesses: [
-                {
-                  span: spanOf(source, "buf[i]"),
-                  kind: "typedArrayGet",
-                  receiver: "buf",
-                  width: 4,
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-    await writeFile(certPath, JSON.stringify(cert));
+    // 3. Facts proven on the exact text, then a 1-byte edit -> SC7005, they were proven on other text
+    const facts = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "loadOne",
+            span: spanOf(source, "export function loadOne"),
+            checkFree: true,
+            accesses: [
+              {
+                span: spanOf(source, "buf[i]"),
+                kind: "typedArrayGet",
+                width: 4,
+                receiver: "buf",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
     // 1-byte edit (trailing space)
     await writeFile(entry, `${source} `);
 
@@ -529,25 +774,24 @@ export function plainRead(buf: Uint32Array, i: Int32): number {
       outPath: join(dir, "stale.ll"),
       outputKind: "llvm",
       keepExports: true,
-      proofsPath: certPath,
+      facts,
     });
     expect(staleRes.ok).toBe(false);
     if (!staleRes.ok) {
       expect(staleRes.diagnostics.some((d) => d.code === "SC7005")).toBe(true);
-      expect(staleRes.diagnostics[0]!.message).toMatch(/stale.*BLAKE3/i);
+      expect(staleRes.diagnostics[0]!.message).toMatch(/proven on other text/);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("static libraries consume exact-source certificates and do not replay stale proof output", async () => {
+test("static libraries consume facts proven on the exact source and do not replay output built from other facts", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-library-"));
   try {
     await linkScriptcTypes(dir);
     const entry = join(dir, "lib.ts");
     const profilePath = join(dir, "profile.json");
-    const proofsPath = join(dir, "proofs.json");
     const source = `import type { Int32 } from "@scriptc/types";
 /** @checkfree */
 function loadOne(buf: Uint32Array, i: Int32): number { return buf[i]!; }
@@ -579,55 +823,52 @@ export function read(i: number): number { return loadOne(new Uint32Array(1), i |
       JSON.stringify(missing.diagnostics),
     ).toContain("SC7005");
 
-    const cert: ProofCert = {
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "0.1.0" },
-      modules: [
-        {
-          path: entry,
-          blake3: blake3Hex(source),
-          functions: [
-            {
-              name: "loadOne",
-              span: spanOf(source, "function loadOne"),
-              claims: ["checkfree"],
-              accesses: [
-                {
-                  span: spanOf(source, "buf[i]"),
-                  kind: "typedArrayGet",
-                  receiver: "buf",
-                  width: 4,
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-    await writeFile(proofsPath, JSON.stringify(cert));
-    const built = await compileLibrary({ ...opts, proofsPath });
+    const facts = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "loadOne",
+            span: spanOf(source, "function loadOne"),
+            checkFree: true,
+            accesses: [
+              {
+                span: spanOf(source, "buf[i]"),
+                kind: "typedArrayGet",
+                width: 4,
+                receiver: "buf",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    const built = await compileLibrary({ ...opts, facts });
     if (!built.ok) throw new Error(JSON.stringify(built.diagnostics));
     const llvm = await readFile(built.llvmPath, "utf8");
     expect(llvm).toMatch(/define [^\n]*@proof_init\(/);
     expect(extractFn(llvm, "loadOne")).not.toContain("bytes.index.invalid");
-    await writeFile(proofsPath, "{}");
-    const invalid = await compileLibrary({ ...opts, proofsPath });
-    if (invalid.ok) throw new Error("library reused output for a different certificate");
-    expect(invalid.diagnostics.map((d) => d.code)).toContain("SC7005");
-    await writeFile(proofsPath, JSON.stringify(cert));
+    const other = await compileLibrary({
+      ...opts,
+      facts: literalFacts([]),
+      requireProofs: true,
+    });
+    if (other.ok) throw new Error("library reused output built from other facts");
+    expect(other.diagnostics.map((d) => d.code)).toContain("SC7005");
 
     await writeFile(entry, `${source} `);
-    const stale = await compileLibrary({ ...opts, proofsPath });
-    if (stale.ok) throw new Error("library reused stale certificate output");
+    const stale = await compileLibrary({ ...opts, facts });
+    if (stale.ok) throw new Error("library reused output built from stale facts");
     expect(
-      stale.diagnostics.some((d) => d.code === "SC7005" && /stale.*BLAKE3/i.test(d.message)),
+      stale.diagnostics.some((d) => d.code === "SC7005" && /proven on other text/.test(d.message)),
     ).toBe(true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("textual LLVM preserves each same-name declaration's exact origin without a certificate", async () => {
+test("textual LLVM preserves each same-name declaration's exact origin without facts", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-function-origins-"));
   try {
     const entry = join(dir, "main.ts");
@@ -682,7 +923,7 @@ export function callBoth(n: number): number { return a(n) + b(n); }
   }
 });
 
-test("origins and proof certificates name the text as written where the declaration boundary rewrote it", async () => {
+test("origins and proven facts name the text as written where the declaration boundary rewrote it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-written-origins-"));
   try {
     await linkScriptcTypes(dir);
@@ -739,46 +980,40 @@ export function run(text: string): number {
 }
 `,
     );
-    const cert = (span: ProofSpan): ProofCert => ({
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "test" },
-      modules: [
+    const facts = (span: LiteralSpan) =>
+      literalFacts([
         {
           path: join(dir, "rows.ts"),
-          blake3: blake3Hex(rows),
+          text: rows,
           functions: [
             {
               name: "readWord",
               span,
-              claims: ["checkfree", "nothrow"],
+              checkFree: true,
               accesses: [
                 {
                   span: spanOf(rows, read),
                   kind: "dataViewGet",
-                  receiver: "view",
                   width: 4,
-                  rule: "guard",
+                  receiver: "view",
                 },
               ],
             },
           ],
         },
-      ],
-    });
-    const proofsPath = join(dir, "proofs.json");
+      ]);
     const output = join(dir, "out.ll");
-    const build = () =>
+    const build = (span: LiteralSpan) =>
       compile(entry, {
         outDir: dir,
         outPath: output,
         outputKind: "llvm",
         keepExports: true,
         artifactOrigins: true,
-        proofsPath,
+        facts: facts(span),
         requireProofs: true,
       });
-    await writeFile(proofsPath, JSON.stringify(cert(spanOf(rows, reader))));
-    const result = await build();
+    const result = await build(spanOf(rows, reader));
     if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
     expect((result.warnings ?? []).map((w) => w.code)).not.toContain("SC6102");
     const llvm = await readFile(output, "utf8");
@@ -793,18 +1028,20 @@ export function run(text: string): number {
     expect(llvm).toContain(origin(after));
     expect(llvm).toContain(origin(reader));
 
-    // A certificate span that is not the declaration as written still refuses.
+    // A span that is not the declaration as written still refuses.
     const moved = spanOf(rows, reader);
-    await writeFile(
-      proofsPath,
-      JSON.stringify(cert({ ...moved, startByte: moved.startByte + 1, col: moved.col + 1 })),
-    );
-    expect(await build()).toMatchObject({
+    expect(
+      await build({
+        ...moved,
+        startByte: moved.startByte + 1,
+        col: moved.col + 1,
+      }),
+    ).toMatchObject({
       ok: false,
       diagnostics: expect.arrayContaining([
         expect.objectContaining({
           code: "SC7005",
-          message: "CheckFree on 'readWord' requires a valid proof certificate",
+          message: expect.stringMatching(/^CheckFree on 'readWord' requires /),
         }),
       ]),
     });
@@ -1311,7 +1548,6 @@ test("--lto-exports inlines a proven export into a foreign caller that --keep-ex
   try {
     await linkScriptcTypes(dir);
     const entry = join(dir, "main.ts");
-    const certPath = join(dir, "proofs.json");
     const llPath = join(dir, "main.ll");
     const source = `import type { Int32 } from "@scriptc/types";
 
@@ -1321,34 +1557,28 @@ export function readOne(buf: Uint32Array, i: Int32): Int32 {
 }
 `;
     await writeFile(entry, source);
-    const cert: ProofCert = {
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "0.1.0" },
-      modules: [
-        {
-          path: entry,
-          blake3: blake3Hex(source),
-          functions: [
-            {
-              name: "readOne",
-              span: spanOf(source, "export function readOne"),
-              claims: ["checkfree"],
-              accesses: [
-                {
-                  span: spanOf(source, "buf[i]"),
-                  kind: "typedArrayGet",
-                  receiver: "buf",
-                  width: 4,
-                  rule: "attested-i",
-                  indexRange: { min: 0, max: 1024 },
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-    await writeFile(certPath, JSON.stringify(cert, null, 2));
+    const facts = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "readOne",
+            span: spanOf(source, "export function readOne"),
+            checkFree: true,
+            accesses: [
+              {
+                span: spanOf(source, "buf[i]"),
+                kind: "typedArrayGet",
+                width: 4,
+                receiver: "buf",
+                indexRange: { min: 0, max: 1024 },
+              },
+            ],
+          },
+        ],
+      },
+    ]);
     // A caller as another language's compiler emits it: no no-builtin
     // attribute, and the module's own target.
     const caller = join(dir, "caller.ll");
@@ -1370,7 +1600,7 @@ define i32 @caller(ptr %buf) {
         outPath: llPath,
         outputKind: "llvm",
         keepExports: true,
-        proofsPath: certPath,
+        facts,
         ltoExports,
       });
       if (!res.ok) {
@@ -1429,12 +1659,11 @@ define i32 @caller(ptr %buf) {
   }
 });
 
-test("cert disjointPairs emits LLVM !alias.scope / !noalias metadata and cert indexRange keeps unproven offsets integer", async () => {
+test("facts disjointParams emit LLVM !alias.scope / !noalias metadata and facts indexRange keep unproven offsets integer", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-disjoint-"));
   try {
     await linkScriptcTypes(dir);
     const entry = join(dir, "main.ts");
-    const certPath = join(dir, "proofs.json");
     const source = `export function addBuffers(dst: Uint32Array, src: Uint32Array, idx: number): void {
   const a = dst[idx]!;
   const b = src[idx]!;
@@ -1443,48 +1672,43 @@ test("cert disjointPairs emits LLVM !alias.scope / !noalias metadata and cert in
 `;
     await writeFile(entry, source);
 
-    const cert: ProofCert = {
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "0.1.0" },
-      modules: [
-        {
-          path: entry,
-          blake3: blake3Hex(source),
-          functions: [
-            {
-              name: "addBuffers",
-              span: spanOf(source, "export function addBuffers"),
-              claims: ["checkfree"],
-              disjointPairs: [[0, 1]],
-              accesses: [
-                {
-                  span: spanOf(source, "dst[idx] = (a + b) | 0"),
-                  kind: "typedArraySet",
-                  receiver: "dst",
-                  width: 4,
-                  indexRange: { min: 0, max: 1024 },
-                },
-                {
-                  span: spanOf(source, "dst[idx]"),
-                  kind: "typedArrayGet",
-                  receiver: "dst",
-                  width: 4,
-                  indexRange: { min: 0, max: 1024 },
-                },
-                {
-                  span: spanOf(source, "src[idx]"),
-                  kind: "typedArrayGet",
-                  receiver: "src",
-                  width: 4,
-                  indexRange: { min: 0, max: 1024 },
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-    await writeFile(certPath, JSON.stringify(cert, null, 2));
+    const facts = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "addBuffers",
+            span: spanOf(source, "export function addBuffers"),
+            checkFree: true,
+            disjointParams: [[0, 1]],
+            accesses: [
+              {
+                span: spanOf(source, "dst[idx] = (a + b) | 0"),
+                kind: "typedArraySet",
+                width: 4,
+                receiver: "dst",
+                indexRange: { min: 0, max: 1024 },
+              },
+              {
+                span: spanOf(source, "dst[idx]"),
+                kind: "typedArrayGet",
+                width: 4,
+                receiver: "dst",
+                indexRange: { min: 0, max: 1024 },
+              },
+              {
+                span: spanOf(source, "src[idx]"),
+                kind: "typedArrayGet",
+                width: 4,
+                receiver: "src",
+                indexRange: { min: 0, max: 1024 },
+              },
+            ],
+          },
+        ],
+      },
+    ]);
 
     const llPath = join(dir, "main.ll");
     const res = await compile(entry, {
@@ -1492,7 +1716,7 @@ test("cert disjointPairs emits LLVM !alias.scope / !noalias metadata and cert in
       outPath: llPath,
       outputKind: "llvm",
       keepExports: true,
-      proofsPath: certPath,
+      facts,
     });
     if (!res.ok) {
       throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
@@ -1509,12 +1733,11 @@ test("cert disjointPairs emits LLVM !alias.scope / !noalias metadata and cert in
   }
 });
 
-test("cert nonZeroDivisors discharges NoThrow and elides div-by-zero check on dynamic UInt64 division", async () => {
+test("facts nonZeroDivisors discharge NoThrow and elide div-by-zero check on dynamic UInt64 division", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-div-"));
   try {
     await linkScriptcTypes(dir);
     const entry = join(dir, "main.ts");
-    const certPath = join(dir, "proofs.json");
     const source = `import type { NoThrow, UInt64 } from "@scriptc/types";
 
 export function divDynamic(a: UInt64, d: UInt64): NoThrow<UInt64> {
@@ -1522,32 +1745,26 @@ export function divDynamic(a: UInt64, d: UInt64): NoThrow<UInt64> {
 }
 `;
     await writeFile(entry, source);
-    const cert: ProofCert = {
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "0.1.0" },
-      modules: [
-        {
-          path: entry,
-          blake3: blake3Hex(source),
-          functions: [
-            {
-              name: "divDynamic",
-              span: spanOf(source, "export function divDynamic"),
-              claims: ["nothrow"],
-              nonZeroDivisors: [{ span: spanOf(source, "a / d") }],
-            },
-          ],
-        },
-      ],
-    };
-    await writeFile(certPath, JSON.stringify(cert, null, 2));
+    const facts = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "divDynamic",
+            span: spanOf(source, "export function divDynamic"),
+            nonZeroDivisors: [spanOf(source, "a / d")],
+          },
+        ],
+      },
+    ]);
     const llPath = join(dir, "main.ll");
     const res = await compile(entry, {
       outDir: dir,
       outPath: llPath,
       outputKind: "llvm",
       keepExports: true,
-      proofsPath: certPath,
+      facts,
     });
     if (!res.ok) {
       throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
@@ -1562,12 +1779,11 @@ export function divDynamic(a: UInt64, d: UInt64): NoThrow<UInt64> {
   }
 });
 
-test("phantom aspect brands (MinByteLength<DataView, 8>, NonEmpty<Uint8Array>, Pow2Length<Int32Array>) unwrap to unboxed native views with zero scr_dyn_call", async () => {
+test("Phantom aspect brands (MinByteLength<DataView, 8>, NonEmpty<Uint8Array>, Pow2Length<Int32Array>) unwrap to unboxed native views with zero scr_dyn_call", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-aspect-brand-"));
   try {
     await linkScriptcTypes(dir);
     const entry = join(dir, "main.ts");
-    const certPath = join(dir, "proofs.json");
     const source = `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
 
 export type WithAspect<T, A extends string> = T & { readonly __aspects: Record<A, true> };
@@ -1602,61 +1818,53 @@ export function keepRealDataIntersection(v: { x: number } & { extra: number }): 
 `;
     await writeFile(entry, source);
 
-    const all4Accesses = [
+    const all4Accesses: readonly LiteralAccess[] = [
       {
         span: spanOf(source, "src.getUint32(0, true)"),
         kind: "dataViewGet",
-        receiver: "src",
         width: 4,
-        rule: "const-min-length",
+        receiver: "src",
         indexRange: { min: 0, max: 0 },
       },
       {
         span: spanOf(source, "src.getUint32(4, true)"),
         kind: "dataViewGet",
-        receiver: "src",
         width: 4,
-        rule: "const-min-length",
+        receiver: "src",
         indexRange: { min: 4, max: 4 },
       },
       {
         span: spanOf(source, "dst.setUint32(0, w0, true)"),
         kind: "dataViewSet",
-        receiver: "dst",
         width: 4,
-        rule: "const-min-length",
+        receiver: "dst",
         indexRange: { min: 0, max: 0 },
       },
       {
         span: spanOf(source, "dst.setUint32(4, w1, true)"),
         kind: "dataViewSet",
-        receiver: "dst",
         width: 4,
-        rule: "const-min-length",
+        receiver: "dst",
         indexRange: { min: 4, max: 4 },
       },
     ];
 
-    const fullCert: ProofCert = {
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "0.1.0" },
-      modules: [
+    const copyTwoWords = (accesses: readonly LiteralAccess[]) =>
+      literalFacts([
         {
           path: entry,
-          blake3: blake3Hex(source),
+          text: source,
           functions: [
             {
               name: "copyTwoWords",
               span: spanOf(source, "export function copyTwoWords"),
-              claims: ["checkfree", "nothrow"],
-              disjointPairs: [[0, 1]],
-              accesses: all4Accesses,
+              checkFree: true,
+              disjointParams: [[0, 1]],
+              accesses,
             },
           ],
         },
-      ],
-    };
-    await writeFile(certPath, JSON.stringify(fullCert, null, 2));
+      ]);
 
     const llFullPath = join(dir, "full.ll");
     const fullRes = await compile(entry, {
@@ -1664,7 +1872,7 @@ export function keepRealDataIntersection(v: { x: number } & { extra: number }): 
       outPath: llFullPath,
       outputKind: "llvm",
       keepExports: true,
-      proofsPath: certPath,
+      facts: copyTwoWords(all4Accesses),
       requireProofs: true,
     });
     if (!fullRes.ok) {
@@ -1687,30 +1895,15 @@ export function keepRealDataIntersection(v: { x: number } & { extra: number }): 
     const realDataIntersection = extractFn(fullLl, "keepRealDataIntersection");
     expect(realDataIntersection).toContain("fadd double");
 
-    // Prune the 4th access (`dst.setUint32(4, w1, true)`) from the cert ->
+    // Prune the 4th access (`dst.setUint32(4, w1, true)`) from the facts ->
     // EXACTLY 1 bounds check (`bytes.number.slow`) must remain!
-    const prunedCert: ProofCert = {
-      ...fullCert,
-      modules: [
-        {
-          ...fullCert.modules[0]!,
-          functions: [
-            {
-              ...fullCert.modules[0]!.functions[0]!,
-              accesses: all4Accesses.slice(0, 3),
-            },
-          ],
-        },
-      ],
-    };
-    await writeFile(certPath, JSON.stringify(prunedCert, null, 2));
     const llPrunedPath = join(dir, "pruned.ll");
     const prunedRes = await compile(entry, {
       outDir: dir,
       outPath: llPrunedPath,
       outputKind: "llvm",
       keepExports: true,
-      proofsPath: certPath,
+      facts: copyTwoWords(all4Accesses.slice(0, 3)),
       requireProofs: true,
     });
     if (!prunedRes.ok) {
@@ -1805,7 +1998,6 @@ test("TypedArray header !range, zero-fptosi .length|0, verified @requires llvm.a
   try {
     await linkScriptcTypes(dir);
     const entry = join(dir, "main.ts");
-    const certPath = join(dir, "proofs.json");
     const source = `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
 
 /**
@@ -1826,7 +2018,7 @@ export function provedCopyChecked(src: Uint32Array, dst: Uint32Array, n: Int32):
 }
 
 /**
- * Negative control: NOT in proof certificate and not marked checkfree.
+ * Negative control: NOT in the proven facts and not marked checkfree.
  * Must NEVER emit @llvm.assume from @requires and MUST keep bounds checks.
  *
  * @requires 0 <= n
@@ -1867,41 +2059,56 @@ console.log(\`\${r1},\${r2},\${b[2]},\${b[5]},\${ov[1]},\${ov[4]},\${oobThrew}\`
 `;
     await writeFile(entry, source);
 
-    const cert: ProofCert = {
-      schema: PROOF_CERT_SCHEMA,
-      prover: { tool: "prover", version: "0.1.0" },
-      modules: [
-        {
-          path: entry,
-          blake3: blake3Hex(source),
-          functions: [
-            {
-              name: "provedCopyChecked",
-              span: spanOf(source, "export function provedCopyChecked"),
-              claims: ["checkfree", "nothrow"],
-              disjointPairs: [[0, 1]],
-              accesses: [
+    const facts = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "provedCopyChecked",
+            span: spanOf(source, "export function provedCopyChecked"),
+            checkFree: true,
+            disjointParams: [[0, 1]],
+            requirements: {
+              established: true,
+              facts: [
+                { kind: "nonNeg", paramIndex: 2 },
                 {
-                  span: spanOf(source, "src[i]"),
-                  kind: "typedArrayGet",
-                  receiver: "src",
-                  width: 4,
-                  rule: "counted-loop",
+                  kind: "leBytesLength",
+                  paramIndex: 2,
+                  offset: 0,
+                  shift: 0,
+                  bytesParamIndex: 0,
+                  byteLength: false,
                 },
                 {
-                  span: spanOf(source, "dst[i] = v >>> 0"),
-                  kind: "typedArraySet",
-                  receiver: "dst",
-                  width: 4,
-                  rule: "counted-loop",
+                  kind: "leBytesLength",
+                  paramIndex: 2,
+                  offset: 0,
+                  shift: 0,
+                  bytesParamIndex: 1,
+                  byteLength: false,
                 },
               ],
             },
-          ],
-        },
-      ],
-    };
-    await writeFile(certPath, JSON.stringify(cert, null, 2));
+            accesses: [
+              {
+                span: spanOf(source, "src[i]"),
+                kind: "typedArrayGet",
+                width: 4,
+                receiver: "src",
+              },
+              {
+                span: spanOf(source, "dst[i] = v >>> 0"),
+                kind: "typedArraySet",
+                width: 4,
+                receiver: "dst",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
 
     const llPath = join(dir, "out.ll");
     const res = await compile(entry, {
@@ -1909,7 +2116,7 @@ console.log(\`\${r1},\${r2},\${b[2]},\${b[5]},\${ov[1]},\${ov[4]},\${oobThrew}\`
       outPath: llPath,
       outputKind: "llvm",
       keepExports: true,
-      proofsPath: certPath,
+      facts,
       requireProofs: true,
     });
     if (!res.ok) {
@@ -1926,7 +2133,7 @@ console.log(\`\${r1},\${r2},\${b[2]},\${b[5]},\${ov[1]},\${ov[4]},\${oobThrew}\`
     expect(provedFn).not.toContain("bytes.index.invalid");
     expect(provedFn).not.toContain("fptosi double");
 
-    // 2. Negative control: unproved function has NO @llvm.assume and NO cert !noalias, and retains bounds checks.
+    // 2. Negative control: unproved function has NO @llvm.assume and NO proven-fact !noalias, and retains bounds checks.
     const unprovedFn = extractFn(ll, "unprovedCopyControl");
     expect(unprovedFn).not.toContain("@llvm.assume");
     expect(unprovedFn).not.toContain("cert.");
@@ -1946,7 +2153,7 @@ console.log(\`\${r1},\${r2},\${b[2]},\${b[5]},\${ov[1]},\${ov[4]},\${oobThrew}\`
       outPath: binPath,
       outputKind: "exe",
       optimization: "speed",
-      proofsPath: certPath,
+      facts,
       requireProofs: true,
     });
     if (!binRes.ok) {

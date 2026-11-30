@@ -39,7 +39,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { CompileFailure, CompileRequestOptions } from "../compile-types.js";
-import { blake3Hex } from "../contracts/proof-cert.js";
+import { contentDigest } from "../native/cache.js";
 import { iceDiag, nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import { frontendEnvironment } from "../frontend/environment.js";
 import {
@@ -83,7 +83,7 @@ export function loweringOptions(
   options: CompileRequestOptions,
 ): Omit<
   CompileRequestOptions,
-  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept"
+  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept" | "facts"
 > {
   const {
     outPath: _outPath,
@@ -91,6 +91,7 @@ export function loweringOptions(
     emitLowered: _emitLowered,
     fromLowered: _fromLowered,
     fromLoweredAccept: _fromLoweredAccept,
+    facts: _facts,
     ...lowering
   } = options;
   return lowering;
@@ -206,17 +207,7 @@ function ffiDigest(options: CompileRequestOptions): string | null {
 }
 
 function proofsDigest(options: CompileRequestOptions): string | null {
-  if (options.proofsPath !== undefined) {
-    try {
-      return blake3Hex(readFileSync(resolve(options.proofsPath)));
-    } catch {
-      return "unreadable";
-    }
-  }
-  if (options.proofsCert !== undefined) {
-    return blake3Hex(JSON.stringify(options.proofsCert));
-  }
-  return null;
+  return options.facts === undefined ? null : contentDigest(options.facts.identity);
 }
 
 /** What this build would record: the manifest's dependencies. */
@@ -231,11 +222,12 @@ function buildManifest(
 > {
   const environment: [string, string][] = [];
   for (const [name, value] of frontendEnvironment()) environment.push([name, value ?? ""]);
-  const serializedOptions = JSON.parse(
-    JSON.stringify(loweringOptions(options)),
-  ) as Record<string, unknown>;
+  const serializedOptions = JSON.parse(JSON.stringify(loweringOptions(options))) as Record<
+    string,
+    unknown
+  >;
   const pDigest = proofsDigest(options);
-  if (pDigest !== null) serializedOptions["proofsBlake3"] = pDigest;
+  if (pDigest !== null) serializedOptions["factsDigest"] = pDigest;
   return {
     compiler: build.compiler(),
     entry: resolve(entryPath),

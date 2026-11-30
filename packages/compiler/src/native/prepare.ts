@@ -221,6 +221,7 @@ function equivalentFrontendInput(
 ): { input: NativeExecutableInput; probes: FrontendInputSnapshot } | { reason: string | null } {
   if (options.sanitize === true) return { reason: "a sanitized build runs the frontend" };
   if (options.artifactOrigins) return { reason: "artifact origins name the exact source bytes" };
+  if (options.facts !== undefined) return { reason: "proven facts name the exact source bytes" };
   if (options.emitIr === true || stale.ir !== null)
     return { reason: "the serialized IR carries source positions" };
   // An island program's LLVM text carries the bytes of its island modules
@@ -398,7 +399,8 @@ function nativeFrontendInputs(
   return {
     schema: 1,
     entry,
-    options,
+    options: { ...options, facts: undefined },
+    facts: options.facts === undefined ? null : contentDigest(options.facts.identity),
     ffi,
     implementation: implementationIdentity(toolchain),
     target: toolchain.target.name,
@@ -695,6 +697,10 @@ export function prepareNativeExecutable(
             : { positionSourceLoader: sourceTextLoader() }),
           ...(conversionTrace ? { conversionTrace: true } : {}),
           ...(islandModuleData === undefined ? {} : { nodeIslandModuleData: islandModuleData }),
+          ...(options.facts !== undefined ? { facts: options.facts } : {}),
+          ...(options.requireProofs === true || options.facts !== undefined
+            ? { requireProofs: true }
+            : {}),
         });
   timing("llvm-emit");
   const features = executableLinkFeatures(
@@ -748,11 +754,9 @@ export function prepareNativeLibrary(
   cache: NativeCache | null,
   timing: CompilationTiming = () => {},
 ): NativeExecutableInput | CompileFailure {
-  const proofOptions = libraryProofOptions(profile, options);
-  if (!proofOptions.ok) return proofOptions;
+  const proofs = libraryProofOptions(options);
   const ffi = libraryStaticImports(profile, options.ffiProfilePath, toolchain.target.platform);
   if (!ffi.ok) return ffi;
-  const { proofs } = proofOptions;
   const factory = typeof frontend === "function" ? frontend : frontend.create;
   if (typeof frontend !== "function") {
     if (profile.npmStatic.length > 0) {
@@ -799,8 +803,13 @@ export function prepareNativeLibrary(
           kind: "library",
           entry: profile.entry,
           profile: profile.profileBytes,
-          options,
-          ...(proofs === undefined ? {} : { proofHash: proofs.proofCert?.certHash ?? "none" }),
+          options: { ...options, facts: undefined },
+          ...(proofs === undefined
+            ? {}
+            : {
+                proofHash:
+                  proofs.facts !== undefined ? contentDigest(proofs.facts.identity) : "none",
+              }),
           ...(ffi.bytes === undefined ? {} : { ffiHash: contentDigest(ffi.bytes) }),
           implementation: implementationIdentity(toolchain),
           target: toolchain.target.name,

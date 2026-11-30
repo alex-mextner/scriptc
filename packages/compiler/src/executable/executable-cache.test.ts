@@ -951,7 +951,10 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
     unkeyed:
       "--init-bodies is refused for every output but LLVM IR, assembly and objects, and only executables are cached",
   },
-  proofs: { keyed: (o) => ({ ...o, proofs: { hash: "a".repeat(64), requireProofs: true } }) },
+  facts: { keyed: (o) => ({ ...o, proofs: { hash: "a".repeat(64), requireProofs: true } }) },
+  "facts-input": {
+    keyed: (o) => ({ ...o, proofs: { hash: "b".repeat(64), requireProofs: true } }),
+  },
   "require-proofs": { keyed: (o) => ({ ...o, proofs: { hash: "none", requireProofs: true } }) },
   "provenance-sources": {
     unkeyed: "a build that rewrites its sources for provenance uses no cache (cacheRoot is null)",

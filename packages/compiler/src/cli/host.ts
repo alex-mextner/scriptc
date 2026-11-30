@@ -12,6 +12,7 @@ import type {
 } from "../compile-types.js";
 import type { NativeOptimization } from "../backend/optimization.js";
 import type { ProvenanceSources } from "../frontend/provenance-registry.js";
+import type { ProvenFacts } from "../contracts/facts.js";
 
 export type NativeCacheWarmProfile = "runtime" | "tls";
 
@@ -40,4 +41,8 @@ export interface CliHost {
   /** The executable and arguments that run this same compiler with the command-line arguments
    * `args`; `scriptc mcp` runs each tool call this way. */
   reinvoke: (args: string[]) => { file: string; args: string[] };
+  /** `--facts <module> [--facts-input <file>]`: the facts the module's
+   * default export (ProvenFactsModule) makes from the input's bytes. Paths
+   * are absolute. A host that cannot load a module refuses. */
+  loadFacts: (modulePath: string, inputPath: string | undefined) => Promise<ProvenFacts>;
 }

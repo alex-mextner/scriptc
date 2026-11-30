@@ -1,15 +1,15 @@
-/* Step-local allocations: the checks scriptc makes
- * of an allocation a verified certificate attests step-local before it
- * places the allocation in the host's lent step region.
+/* Step-local allocations: the checks scriptc makes of an allocation the
+ * caller's facts (contracts/facts.ts) prove step-local before it places the
+ * allocation in the host's lent step region.
  *
- * The certificate's prover owns the claim (the value is read and passed
- * down, never returned past the step, stored in state, or live across a
- * `yield` or an `await`), and its interprocedural part. scriptc refuses an
- * attestation its own IR contradicts: the value, or a local that holds it,
- * is stored in a module binding or into the graph of one, captured by a
- * closure, or thrown, in the allocating function. A refusal is a proof
- * error, never a silent heap fallback: an attestation that does not hold
- * means the certificate is wrong.
+ * The facts' prover owns the claim (the value is read and passed down,
+ * never returned past the step, stored in state, or live across a `yield`
+ * or an `await`), and its interprocedural part. scriptc refuses a fact its
+ * own IR contradicts: the value, or a local that holds it, is stored in a
+ * module binding or into the graph of one, captured by a closure, or
+ * thrown, in the allocating function. A refusal is a proof error, never a
+ * silent heap fallback: a fact that does not hold means the prover is
+ * wrong.
  *
  * Whether the region can hold the object is the backend's question, not
  * the certificate's: a layout it cannot hold keeps the heap

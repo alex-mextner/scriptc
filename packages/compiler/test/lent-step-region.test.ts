@@ -1,20 +1,14 @@
-// A caller-lent step region: allocations a verified
-// certificate attests step-local take a bump region the host binds for the
-// step, and resets when the step ends or yields.
+// A caller-lent step region: allocations the proven facts state step-local take
+// a bump region the host binds for the step, and resets when the step ends or
+// yields.
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, symlink, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "vitest";
-import {
-  blake3Hex,
-  compile,
-  compileC,
-  PROOF_CERT_SCHEMA,
-  type ProofCert,
-  type ProofSpan,
-} from "../src/index.js";
+import { compile, compileC } from "../src/index.js";
+import { literalFacts, spanOf } from "./literal-facts.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../../..");
@@ -25,41 +19,23 @@ async function linkScriptcTypes(dir: string): Promise<void> {
   await symlink(join(repoRoot, "packages", "types"), join(scopeDir, "types"), "dir");
 }
 
-function spanOf(source: string, needle: string): ProofSpan {
-  const idx = source.indexOf(needle);
-  if (idx < 0) throw new Error(`needle not found: ${needle}`);
-  const prefix = source.slice(0, idx);
-  const lines = prefix.split("\n");
-  return {
-    startByte: Buffer.byteLength(prefix, "utf8"),
-    endByte: Buffer.byteLength(source.slice(0, idx + needle.length), "utf8"),
-    line: lines.length,
-    col: lines[lines.length - 1]!.length + 1,
-  };
-}
-
-/** A certificate for `entry` whose function `fn` attests `stepLocal` sites. */
-function certFor(
+/** The facts of `entry`: its function `fn` states `stepLocal` sites. */
+function factsFor(
   entry: string,
   source: string,
   fn: { name: string; decl: string; stepLocal: string[] }[],
-): ProofCert {
-  return {
-    schema: PROOF_CERT_SCHEMA,
-    prover: { tool: "prover", version: "0.1.0" },
-    modules: [
-      {
-        path: entry,
-        blake3: blake3Hex(source),
-        functions: fn.map((f) => ({
-          name: f.name,
-          span: spanOf(source, f.decl),
-          claims: [],
-          stepLocal: f.stepLocal.map((needle) => spanOf(source, needle)),
-        })),
-      },
-    ],
-  };
+) {
+  return literalFacts([
+    {
+      path: entry,
+      text: source,
+      functions: fn.map((f) => ({
+        name: f.name,
+        span: spanOf(source, f.decl),
+        stepLocal: f.stepLocal.map((needle) => spanOf(source, needle)),
+      })),
+    },
+  ]);
 }
 
 // A step that builds a batch of scalar records it only reads: every record
@@ -91,6 +67,7 @@ async function inDir<T>(prefix: string, run: (dir: string) => Promise<T>): Promi
   }
 }
 
+//#region step-region
 test("an unattested build takes no step region", async () => {
   await inDir("scriptc-lent-none-", async (dir) => {
     const entry = join(dir, "main.ts");
@@ -117,7 +94,7 @@ test("an attested step-local allocation bumps the bound step region", async () =
       outPath,
       outputKind: "llvm",
       keepExports: true,
-      proofsCert: certFor(entry, STEP, [
+      facts: factsFor(entry, STEP, [
         { name: "point", decl: "function point", stepLocal: [STEP_SITE] },
       ]),
     });
@@ -156,13 +133,13 @@ export function caught(): NoThrow<number> {
       outPath,
       outputKind: "llvm",
       keepExports: true,
-      proofsCert: certFor(entry, source, [
+      facts: factsFor(entry, source, [
         { name: "step", decl: "export function step", stepLocal: ['{ name: "n" + n, size: n }'] },
       ]),
     });
     if (!built.ok) throw new Error(built.diagnostics.map((d) => d.message).join("\n"));
     // A region never releases a field, so the string would leak at reset:
-    // the backend keeps the heap, and the certificate is not wrong.
+    // the backend keeps the heap, and the facts are not wrong.
     expect(await readFile(outPath, "utf8")).not.toContain("scr_lent_region");
   });
 });
@@ -187,7 +164,7 @@ export function step(n: number): number {
       outPath: join(dir, "main.ll"),
       outputKind: "llvm",
       keepExports: true,
-      proofsCert: certFor(entry, source, [
+      facts: factsFor(entry, source, [
         { name: "step", decl: "export function step", stepLocal: ["{ x: n, y: n }"] },
       ]),
     });
@@ -278,7 +255,7 @@ async function hostRun(
     outPath: object,
     outputKind: "obj",
     keepExports: true,
-    proofsCert: certFor(entry, source, fn),
+    facts: factsFor(entry, source, fn),
   });
   if (!built.ok) throw new Error(built.diagnostics.map((d) => d.message).join("\n"));
   const harness = join(dir, "harness.c");
@@ -485,3 +462,4 @@ int main(void) {
     expect(stdout).toBe("1 1 0\n");
   });
 });
+//#endregion step-region

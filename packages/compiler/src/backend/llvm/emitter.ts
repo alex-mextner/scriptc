@@ -15,7 +15,9 @@ import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
 import { emitUInt64, findUInt64Globals } from "./uint64-values.js";
 import { parseProbePrototype, probeWireCType } from "../../ir/probe-prototype.js";
-import { blake3Hex, ProofCertIndex, type LoadedProofCert } from "../../contracts/proof-cert.js";
+import { blake3Hex } from "../../blake3.js";
+import { FactsIndex } from "../../contracts/facts-index.js";
+import type { ProvenFacts } from "../../contracts/facts.js";
 import { dirname, relative, sep } from "node:path";
 import {
   CYC_BUF,
@@ -707,11 +709,11 @@ export interface LlvmTargetOptions {
   supportClosure?: boolean;
   /** Omit `@main` / runtime init glue (used with `--keep-exports` on obj/asm/llvm). */
   omitMain?: boolean;
-  /** Verified `scriptc-proof-cert/v1` proof certificate (span-attested bounds,
-   * disjoint parameter pairs, non-zero divisors, proven index ranges). */
-  proofCert?: LoadedProofCert;
+  /** The caller's proven facts (contracts/facts.ts): bounds, disjoint
+   * parameters, non-zero divisors, proven index ranges, step-local sites. */
+  facts?: ProvenFacts;
   /** Strict proof mode: never use blanket `findAllBytesAccesses`; elide bounds
-   * checks ONLY for locally proven or span-attested accesses. */
+   * checks ONLY for locally proven or fact-covered accesses. */
   requireProofs?: boolean;
   /** Emit live-object audit notes in emitted new/free helpers. Only the
    * sanitized lane's SCR_RC_AUDIT runtime counts them; production plain
@@ -1781,10 +1783,10 @@ export class LlEmitter {
   readonly omitMain: boolean;
   readonly exportedFunctions: ReadonlySet<string>;
   readonly checkFreeFunctions: ReadonlySet<string>;
-  readonly proofCertIndex: ProofCertIndex | null;
+  readonly factsIndex: FactsIndex | null;
   readonly requireProofs: boolean;
-  /** `bigint.div` / `bigint.mod` nodes in the current function attested non-zero
-   * by the active proof certificate. */
+  /** `bigint.div` / `bigint.mod` nodes in the current function whose
+   * divisor the facts prove non-zero. */
   attestedNonZeroDivisors: ReadonlySet<IrExpr> = new Set();
   readonly elfProbeSemaphores = new Set<string>();
   currentCheckFree = false;
@@ -2781,16 +2783,16 @@ export class LlEmitter {
     this.omitMain = options.omitMain === true;
     this.exportedFunctions = new Set(mod.exportedFunctions ?? []);
     this.checkFreeFunctions = new Set(mod.contracts?.checkFree ?? []);
-    this.proofCertIndex =
-      options.proofCert !== undefined
-        ? new ProofCertIndex(
-            options.proofCert,
+    this.factsIndex =
+      options.facts !== undefined
+        ? new FactsIndex(
+            options.facts,
             this.writtenPositions ??
               new SourceLocations(options.debugSources ?? new Map(), undefined, mod.writtenSources),
             mod.classes,
           )
         : null;
-    this.requireProofs = options.requireProofs === true || this.proofCertIndex !== null;
+    this.requireProofs = options.requireProofs === true || this.factsIndex !== null;
     if (this.omitMain) this.stackTraces = false;
     this.detachedExit = options.detachedExit === true;
     this.stdoutBuffering = options.stdoutBuffering === true;
@@ -2861,7 +2863,7 @@ export class LlEmitter {
       stackChecks: !this.wasi && mod.lib === undefined && !windows,
       published: this.publishedTypes,
       nodes: this.nodeIndex,
-      ...(this.proofCertIndex !== null ? { proofCert: this.proofCertIndex } : {}),
+      ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
     });
     this.mayThrow = mt.fns;
     this.unwindAbi =
@@ -10557,14 +10559,14 @@ export class LlEmitter {
   /** The step-local sites of `fn` (a function as emitted) that the module's
    * step constructors cover. */
   lentSitesOf(fn: IrFunction): ReadonlySet<IrExpr> {
-    const index = this.proofCertIndex;
+    const index = this.factsIndex;
     const shapes = this.shapeHost.lentShapes;
     const classes = this.shapeHost.lentClasses;
     if (index === null || (shapes === undefined && classes === undefined)) return new Set();
-    const certFn = index.functionFor(fn);
-    if (certFn === null) return new Set();
+    const facts = index.functionFor(fn);
+    if (facts === null) return new Set();
     const out = new Set<IrExpr>();
-    for (const e of index.attestedStepLocal(fn, certFn))
+    for (const e of index.attestedStepLocal(fn, facts))
       if (
         e.type.kind === "record"
           ? shapes?.has(e.type.shapeId) === true
@@ -10625,15 +10627,15 @@ export class LlEmitter {
   /** The record shapes and classes that get a step constructor: those of the
    * module's attested step-local allocations that the region can hold. */
   private planLentRegion(): void {
-    const index = this.proofCertIndex;
+    const index = this.factsIndex;
     if (index === null || this.mod.lifetimeRegions === true) return;
     const shapes = new Set<string>();
     const classes = new Set<string>();
     const ending = new Set<string>();
     for (const fn of this.mod.functions) {
-      const certFn = index.functionFor(fn);
-      if (certFn === null) continue;
-      for (const e of index.attestedStepLocal(fn, certFn)) {
+      const facts = index.functionFor(fn);
+      if (facts === null) continue;
+      for (const e of index.attestedStepLocal(fn, facts)) {
         if (e.type.kind === "record") {
           if (!this.lentRecord(e.type.shapeId)) continue;
           shapes.add(e.type.shapeId);

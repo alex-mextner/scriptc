@@ -2,6 +2,7 @@ import type { TypePatchCommandRequest } from "../frontend/type-patches/command.j
 import type { CoverageMode } from "../compile-types.js";
 import { rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import type { ProvenFacts } from "../contracts/facts.js";
 import { parseArgs } from "node:util";
 import { isExactExternalTypeSpecifier } from "../frontend/program.js";
 import { renderDiagnostics } from "../diagnostics/render.js";
@@ -56,6 +57,31 @@ class CliExit extends Error {
 function fail(msg: string): never {
   process.stderr.write(msg + "\n");
   throw new CliExit(1);
+}
+
+/** \`--facts <module> [--facts-input <file>]\`, loaded by the host. */
+async function factsOption(
+  host: CliHost,
+  modulePath: string | undefined,
+  inputPath: string | undefined,
+): Promise<{ facts?: ProvenFacts }> {
+  if (modulePath === undefined) {
+    if (inputPath !== undefined) fail("scriptc: --facts-input needs --facts <module>");
+    return {};
+  }
+  let facts: ProvenFacts;
+  try {
+    facts = await host.loadFacts(
+      resolve(modulePath),
+      inputPath === undefined ? undefined : resolve(inputPath),
+    );
+  } catch (error) {
+    fail(`scriptc: --facts ${modulePath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!(facts.identity instanceof Uint8Array) || typeof facts.module !== "function") {
+    fail(`scriptc: --facts ${modulePath}: the module did not make proven facts`);
+  }
+  return { facts };
 }
 
 /** `--define` arguments: `process.env.NAME=<JSON string>`. */
@@ -281,7 +307,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values.out ? { outPath: resolve(values.out) } : {}),
       emitIr: values["emit-ir"],
       sanitize: values.sanitize,
-      ...(values.proofs !== undefined ? { proofsPath: resolve(values.proofs) } : {}),
+      ...(await factsOption(host, values.facts, values["facts-input"])),
       ...(values["require-proofs"] ? { requireProofs: true } : {}),
     });
     if (!result.ok) {
@@ -736,8 +762,8 @@ async function main(args: string[], host: CliHost): Promise<number> {
         : {}),
       ...(values["artifact-origins"] ? { artifactOrigins: true } : {}),
       ...(values["support-closure"] ? { supportClosure: true } : {}),
-      ...(values.proofs !== undefined ? { proofsPath: resolve(values.proofs) } : {}),
-      ...(values["require-proofs"] || values.proofs !== undefined ? { requireProofs: true } : {}),
+      ...(await factsOption(host, values.facts, values["facts-input"])),
+      ...(values["require-proofs"] || values.facts !== undefined ? { requireProofs: true } : {}),
       ...(tier !== undefined ? { tier } : {}),
       ...(values["emit-lowered"] === undefined
         ? {}

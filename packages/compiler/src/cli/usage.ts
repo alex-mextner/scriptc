@@ -47,7 +47,8 @@ export const CLI_OPTIONS = {
   "init-bodies": { type: "string" },
   "support-closure": { type: "boolean", default: false },
   "artifact-origins": { type: "boolean", default: false },
-  proofs: { type: "string" },
+  facts: { type: "string" },
+  "facts-input": { type: "string" },
   "require-proofs": { type: "boolean", default: false },
   "provenance-sources": { type: "boolean", default: false },
   "external-types": { type: "string", multiple: true },
@@ -569,15 +570,23 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
-  proofs: {
+  facts: {
     entries: [
       {
-        term: "--proofs <path>",
+        term: "--facts <module>",
         help: [
-          "path to an scriptc-proof-cert/v1 JSON proof certificate;",
-          "verifies source BLAKE3 hashes and elides only span-attested",
-          "bounds checks (implies --require-proofs)",
+          "a module whose default export makes the proven facts",
+          "(ProvenFacts) from the bytes of --facts-input; checks are",
+          "dropped only where a fact covers the site (implies --require-proofs)",
         ],
+      },
+    ],
+  },
+  "facts-input": {
+    entries: [
+      {
+        term: "--facts-input <file>",
+        help: ["the bytes the --facts module reads its facts from"],
       },
     ],
   },
@@ -587,7 +596,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
         term: "--require-proofs",
         help: [
           "fail closed with SC7005 on any @checkfree / CheckFree<T>",
-          "function without a BLAKE3-matched proof certificate",
+          "function the --facts provider does not prove CheckFree",
         ],
       },
     ],
@@ -852,7 +861,8 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "init-bodies",
   "support-closure",
   "artifact-origins",
-  "proofs",
+  "facts",
+  "facts-input",
   "require-proofs",
   "provenance-sources",
   "tier",
@@ -963,7 +973,16 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       },
     ],
     positionals: [],
-    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "proofs", "require-proofs"],
+    options: [
+      "profile",
+      "out",
+      "emit-ir",
+      "sanitize",
+      "keep-llvm",
+      "facts",
+      "facts-input",
+      "require-proofs",
+    ],
     toleratedOptions: [
       "libnode",
       "shape-overlay",

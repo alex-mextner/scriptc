@@ -1,12 +1,12 @@
-/* The host's lent step region (runtime
- * scr_lent_region.h): where an allocation a verified certificate attests
- * step-local is placed while the host has a step region bound on the thread.
+/* The host's lent step region (runtime scr_lent_region.h): where an
+ * allocation the caller's facts prove step-local is placed while the host
+ * has a step region bound on the thread.
  *
  * The host reserves the region's bytes (8-aligned, committed as touched, so
  * the base never moves), binds it before a step runs and resets it when the
- * step ends or yields; a reset is one store of the top. An attested site
- * calls the step constructor `<new>.s`:
- * - no region bound: the heap constructor, as without the certificate;
+ * step ends or yields; a reset is one store of the top. A site proven
+ * step-local calls the step constructor `<new>.s`:
+ * - no region bound: the heap constructor, as without the fact;
  * - room: a pointer bump at the top, the object zeroed and given the
  *   immortal count (its retains and releases change nothing, and nothing
  *   frees it singly), the interval's peak and the region's high-water mark

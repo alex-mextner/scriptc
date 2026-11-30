@@ -59,6 +59,7 @@ function stubHost(platform = "linux"): CliHost {
     typePatches: reach("typePatches"),
     run: reach("run"),
     reinvoke: (args) => ({ file: process.execPath, args }),
+    loadFacts: async () => ({ identity: new Uint8Array(), module: () => undefined }),
   };
 }
 
@@ -96,7 +97,8 @@ const SAMPLES: Record<string, Json> = {
   from_lowered: join(scratch, "main.lowered"),
   from_lowered_accept: ["compiler"],
   ffi: join(scratch, "ffi.json"),
-  proofs: join(scratch, "proofs.json"),
+  facts: join(scratch, "facts.mjs"),
+  facts_input: join(scratch, "facts.bin"),
   npm_static: ["auto"],
   define: ['process.env.NODE_ENV="production"'],
   external_types: [`host-module=${declaration}`],
