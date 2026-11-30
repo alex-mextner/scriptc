@@ -141,6 +141,7 @@ import {
   type IntegerRanges,
 } from "../../ir/integer-ranges.js";
 import { unshareNodes } from "../../ir/unshare.js";
+import { shareDataViewWindows } from "../../ir/data-view-windows.js";
 import { rollLiteralTables } from "../../ir/literal-tables.js";
 import { runPairedWhileLoopsAsFor } from "../../ir/paired-while-loops.js";
 import { copyStableCaptures } from "../../ir/capture-values.js";
@@ -981,7 +982,13 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                       freezeInitOnlyGlobals(
                                         holdCharLocalsAsUnits(
                                           dropUnwrittenPropertyBags(
-                                            encodeHexAppendLoops(runPairedWhileLoopsAsFor(mod, nodes), nodes),
+                                            encodeHexAppendLoops(
+                                              runPairedWhileLoopsAsFor(
+                                                shareDataViewWindows(mod, nodes),
+                                                nodes,
+                                              ),
+                                              nodes,
+                                            ),
                                             nodes,
                                           ),
                                           nodes,

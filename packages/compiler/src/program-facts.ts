@@ -567,7 +567,8 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "ir",
     scope: "runtime-build",
     setBy: "one resizable, growable or detachable ArrayBuffer operation in a JavaScript source",
-    gates: "the views registry is armed and every view's length is recomputed",
+    gates:
+      "the views registry is armed, every view's length is recomputed, and every exact DataView window is built as a view of its own",
     narrower: "the buffer",
     tracked: "designs/t262-dc",
     lowererFields: [],
