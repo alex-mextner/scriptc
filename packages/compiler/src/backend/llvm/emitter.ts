@@ -449,6 +449,7 @@ import {
   type ArenaPlan,
 } from "./arenas.js";
 import { lentNewSym, SCR_EXC_TERMINATE } from "./lent-region.js";
+import { columnLoanExports } from "./region-groups.js";
 import { children, type Node } from "./region-ir.js";
 import {
   LlDyn,
@@ -1831,6 +1832,8 @@ export class LlEmitter {
   readonly supportClosure: boolean;
   readonly omitMain: boolean;
   readonly exportedFunctions: ReadonlySet<string>;
+  /** Kept exports also emitted under their loan name (columnLoanExports). */
+  readonly columnLoans: ReadonlySet<string>;
   readonly checkFreeFunctions: ReadonlySet<string>;
   readonly factsIndex: FactsIndex | null;
   readonly requireProofs: boolean;
@@ -2829,6 +2832,7 @@ export class LlEmitter {
     this.supportClosure = options.supportClosure === true;
     this.omitMain = options.omitMain === true;
     this.exportedFunctions = new Set(mod.exportedFunctions ?? []);
+    this.columnLoans = this.keepExports ? columnLoanExports(mod) : new Set();
     this.checkFreeFunctions = new Set(mod.contracts?.checkFree ?? []);
     this.factsIndex = moduleFacts(mod, options, this.writtenPositions);
     this.requireProofs = options.requireProofs === true || this.factsIndex !== null;

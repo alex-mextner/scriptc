@@ -604,6 +604,28 @@ interface UseInfo {
   target?: string | null;
 }
 
+/** The suffix of a kept export's second name, the one a caller that lends it
+ * column lists links against (emit-function.ts). */
+export const COLUMN_LOAN_SUFFIX = "$scr_loan";
+
+/** The kept exports a caller may lend column lists: each takes an array of
+ * typed arrays, and every such parameter is both lent (`loan`: nothing the
+ * function reaches keeps any of it past the call) and immutable
+ * (`contracts.immutableParams`: nothing writes any of it). */
+export function columnLoanExports(mod: IrModule): ReadonlySet<string> {
+  const lists = (fn: IrFunction): number[] =>
+    fn.params.flatMap((p, i) =>
+      p.type.kind === "array" && p.type.elem.kind === "bytes" ? [i] : [],
+    );
+  const kept = new Set(mod.exportedFunctions ?? []);
+  const candidates = mod.functions.filter((fn) => kept.has(fn.name) && lists(fn).length > 0);
+  if (candidates.length === 0) return new Set();
+  const immutable = new Set(mod.contracts?.immutableParams ?? []);
+  const { loan } = analyzeRegionGroups(mod);
+  const lends = (fn: IrFunction): boolean =>
+    lists(fn).every((i) => loan.get(fn.name)?.has(i) === true && immutable.has(`${fn.name}\0${i}`));
+  return new Set(candidates.filter(lends).map((fn) => fn.name));
+}
 export function analyzeRegionGroups(mod: IrModule): RegionGroups {
   const fns = new Map<string, IrFunction>();
   for (const fn of mod.functions) fns.set(fn.name, fn);

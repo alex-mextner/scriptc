@@ -21,6 +21,7 @@ import { byteNumberAccess } from "../../ir/byte-numbers.js";
 import { spendable } from "../../contracts/facts-index.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
+import { COLUMN_LOAN_SUFFIX } from "./region-groups.js";
 import { jsImmediates } from "./jsval.js";
 import { BlockBuilder } from "./blocks.js";
 import { findPrivateSplitLocals } from "./split-loops.js";
@@ -75,14 +76,7 @@ import {
 } from "../mangle.js";
 import { InternalCompilerError } from "../../errors.js";
 import { classEnvironmentIndex } from "./classes.js";
-import {
-  FN_ATTRS,
-  boxNewCall,
-  releaseSym,
-  retainSym,
-  traceArg,
-  vAdapters,
-} from "./shapes.js";
+import { FN_ATTRS, boxNewCall, releaseSym, retainSym, traceArg, vAdapters } from "./shapes.js";
 import type { LlValue } from "./expr-context.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
 import { findUnboxedRecordUnionLocals, type RecordUnionLayout } from "./record-union-abi.js";
@@ -1206,6 +1200,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) ${attrs}${personality}${debug} { ; ${fn.name}\n${B.render()}\n}`;
   if (int32Abi) body += "\n" + emitter.emitInt32AbiWrapper(fn, symbol, int32Abi);
   if (emitter.keepExports && emitter.exportedFunctions.has(fn.name)) {
+    let entry: (sym: string) => string;
     const extSym = /^[A-Za-z_][A-Za-z0-9_]*$/.test(fn.name) ? fn.name : `"${fn.name}"`;
     // A kept export lends its pointer arguments: its caller keeps its own
     // reference. A body that consumes a parameter (not in its borrowed set
@@ -1241,7 +1236,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         `  %r = tail call ${extRet} @${symbol}(${extArgs.join(", ")})`,
         `  ret ${extRet} %r`,
       );
-      body += `\ndefine ${extRet} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
+      entry = (sym) =>
+        `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
     } else {
       const extParams = fn.params.map((p, index) =>
         int32Abi?.params[index]
@@ -1284,8 +1280,14 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})`,
           `  ret ${ret} %r`,
         );
-      body += `\ndefine ${ret} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
+      entry = (sym) =>
+        `\ndefine ${ret} @${sym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
     }
+    body += entry(extSym);
+    // The loan name exists only on an object whose own lowering proved that
+    // this function keeps and writes none of its column lists, so a binding
+    // that lends them links against nothing else.
+    if (emitter.columnLoans.has(fn.name)) body += entry(`"${fn.name}${COLUMN_LOAN_SUFFIX}"`);
     // An export that returns a program class hands its caller the instance
     // with its own reference; later exports borrow it (their wrappers call
     // the borrowed body). `<export>.retire` releases that one reference, so
