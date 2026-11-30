@@ -1233,6 +1233,14 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           : `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})\n  ret ${ret} %r`;
       body += `\ndefine ${ret} @${extSym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${callLine}\n}`;
     }
+    // An export that returns a program class hands its caller the instance
+    // with the +1 it returns; later exports borrow it (their wrappers call
+    // the borrowed body). `<export>.retire` releases that one reference, so
+    // the caller ends the instance it holds.
+    const returned =
+      fn.returnType.kind === "object" ? emitter.classMeta.get(fn.returnType.className) : undefined;
+    if (returned !== undefined && returned.def.runtime !== true)
+      body += `\ndefine void @"${fn.name}.retire"(ptr %instance) ${FN_ATTRS} {\nentry:\n  call void ${releaseSym(emitter.shapeHost, fn.returnType)}(ptr %instance)\n  ret void\n}`;
   }
   if (emitter.integerClones.members.has(fn.name)) {
     const cloneHost = emitter.integerCloneHost();
