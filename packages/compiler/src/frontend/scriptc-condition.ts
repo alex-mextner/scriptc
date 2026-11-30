@@ -2,8 +2,11 @@
  * compiles under a `scriptc` key of its "exports" or "imports" condition
  * objects; every world scriptc resolves selects that branch before node,
  * import, require and default, whatever order the object lists its keys in.
- * In a world that matches types, a types entry leads the scriptc branch, so
- * the package's declarations type the code that branch supplies.
+ * In a world that matches types, a types entry leads a scriptc branch that
+ * names other code (JavaScript, a nested condition), so the package's
+ * declarations type the code that branch supplies. A branch that names a
+ * TypeScript source is its own declarations: it leads alone, so the checker
+ * types the very file scriptc lowers.
  *
  * resolve.ts applies the order itself. The checker matches only its own
  * bundler conditions in key order, so the package.json text the checker's
@@ -15,17 +18,29 @@
 export const SCRIPTC_CONDITION = "scriptc";
 
 /** A condition object's entries with the scriptc entry first, preceded by
- * the types entry in a world that matches types. Unchanged without a
- * scriptc entry. */
+ * the types entry in a world that matches types unless the scriptc entry
+ * names a TypeScript source. Unchanged without a scriptc entry. */
 export function scriptcConditionFirst(
   entries: [string, unknown][],
   matchesTypes: boolean,
 ): [string, unknown][] {
   const scriptc = entries.find(([key]) => key === SCRIPTC_CONDITION);
   if (scriptc === undefined) return entries;
-  const types = matchesTypes ? entries.find(([key]) => key === "types") : undefined;
+  const types =
+    matchesTypes && !isTypeScriptSource(scriptc[1])
+      ? entries.find(([key]) => key === "types")
+      : undefined;
   const lead = types === undefined ? [scriptc] : [types, scriptc];
   return [...lead, ...entries.filter((entry) => !lead.includes(entry))];
+}
+
+/** Whether a condition target names TypeScript source (not declarations). */
+function isTypeScriptSource(target: unknown): boolean {
+  return (
+    typeof target === "string" &&
+    /\.(?:ts|tsx|mts|cts)$/.test(target) &&
+    !/\.d\.(?:ts|mts|cts)$/.test(target)
+  );
 }
 
 /** The keys the checker matches for a package import (its bundler

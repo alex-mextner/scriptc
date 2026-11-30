@@ -24,6 +24,27 @@ test("the scriptc entry leads, behind a types entry where types is matched", () 
   expect(scriptcConditionFirst(without, true)).toBe(without);
 });
 
+test("a scriptc entry that names TypeScript source leads alone: it is its own declarations", () => {
+  const entries: [string, unknown][] = [
+    ["types", "./dist/index.d.ts"],
+    ["scriptc", "./src/index.ts"],
+    ["import", "./dist/index.js"],
+  ];
+  expect(scriptcConditionFirst(entries, true).map(([key]) => key)).toEqual([
+    "scriptc",
+    "types",
+    "import",
+  ]);
+  const declarations: [string, unknown][] = [
+    ["types", "./dist/index.d.ts"],
+    ["scriptc", "./dist/index.d.ts"],
+  ];
+  expect(scriptcConditionFirst(declarations, true).map(([key]) => key)).toEqual([
+    "types",
+    "scriptc",
+  ]);
+});
+
 test("the served manifest answers the scriptc target under the checker's keys", () => {
   const served = scriptcConditionManifest(
     JSON.stringify({
