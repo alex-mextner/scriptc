@@ -1499,6 +1499,10 @@ export interface IrContracts {
    * drops their reference count and frees a subtree through its owner. A
    * class the proof rejects is a compile error (SC7010). */
   singleOwner?: string[];
+  /** Parameters of kept exports that are arrays of typed arrays and that no
+   * write and no unchecked escape reaches through any reference
+   * (`${function}\0${index}`): contracts/check.ts checkImmutableParams. */
+  immutableParams?: string[];
 }
 
 export type IrFfiValueParamClass =

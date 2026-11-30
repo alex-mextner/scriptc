@@ -207,6 +207,18 @@ const EMPTY_ANNOTATIONS: ContractAnnotations = {
   diagnostics: [],
   count: 0,
 };
+/** An array of typed arrays: what checkImmutableParams proves of a kept
+ * export's parameter. */
+const isColumnList = (type: IrType): boolean => type.kind === "array" && type.elem.kind === "bytes";
+
+/** Whether a kept export takes a column list, so the contracts run although
+ * no annotation asks for them. */
+export function keepsColumnLists(mod: IrModule): boolean {
+  const kept = new Set(mod.exportedFunctions ?? []);
+  return mod.functions.some(
+    (fn) => kept.has(fn.name) && fn.params.some((p) => isColumnList(p.type)),
+  );
+}
 export function checkContracts(
   mod: IrModule,
   annotations: ContractAnnotations | undefined,
@@ -413,6 +425,7 @@ class ContractChecker {
     this.checkNoThrow();
     const immutable = new ImmutableContracts(this);
     immutable.run();
+    this.checkImmutableParams();
     if (this.diagnostics.length > 0)
       return { diagnostics: this.diagnostics, warnings: this.warnings, contracts: null };
     const c = this.contracts;
@@ -426,6 +439,28 @@ class ContractChecker {
     this.recorded = true;
   }
 
+  /** The parameters of kept exports that are arrays of typed arrays, and that
+   * no write reaches through any reference: not the array, not an element,
+   * not a buffer or a view over one. A binding may lend such a parameter as a
+   * shared slice of slices (a host never hands a shared slice to code that
+   * writes it); `readonly` in the type says nothing about the elements.
+   * Inferred, never annotated: a parameter some
+   * write or unchecked escape reaches is recorded nowhere and reports
+   * nothing. */
+  private checkImmutableParams(): void {
+    const proven: string[] = [];
+    for (const name of this.mod.exportedFunctions ?? []) {
+      const fn = this.functions.get(name);
+      if (fn === undefined) continue;
+      fn.params.forEach((param, index) => {
+        if (!isColumnList(param.type)) return;
+        const pass = new ImmutableContracts(this, `l:${fn.name}\0${param.localId}`);
+        pass.run();
+        if (pass.reachesNoWrite()) proven.push(`${fn.name}\0${index}`);
+      });
+    }
+    this.record("immutableParams", proven);
+  }
   /* ── ProgramLifetime ── */
 
   /** `class C implements ProgramLifetime`: a memory-only promise, so no
@@ -1643,6 +1678,53 @@ const OBSERVE = new Set<IrExpr["kind"]>([
 ]);
 /** Library calls that only read their arguments (console output). */
 const LIB_READS = /^(console\.|inspect\.|json\.stringify)/;
+/** Typed-array methods that write their receiver's bytes. */
+const BYTES_WRITES: ReadonlySet<string> = new Set([
+  "copyWithin",
+  "sortNumeric",
+  "sortCompare",
+  "setFrom",
+  "setFromDyn",
+  "writeNum",
+  "writeNumVar",
+  "fill",
+  "fillNum",
+  "fillStr",
+  "fillElem",
+  "swap16",
+  "swap32",
+  "swap64",
+  "writeStr",
+  "dvSetUint8",
+  "dvSetInt8",
+  "dvSetUint16",
+  "dvSetInt16",
+  "dvSetUint32",
+  "dvSetInt32",
+  "dvSetFloat16",
+  "dvSetFloat32",
+  "dvSetFloat64",
+]);
+/** Typed-array methods whose result shares the receiver's bytes: its buffer,
+ * a view over them, or the receiver itself. */
+const BYTES_ALIASES: ReadonlySet<string> = new Set([
+  "buffer",
+  "subarray",
+  "dataViewNew",
+  "copyWithin",
+  "sortNumeric",
+  "sortCompare",
+  "fill",
+  "fillNum",
+  "fillStr",
+  "fillElem",
+  "swap16",
+  "swap32",
+  "swap64",
+]);
+/** `new DataView(buffer, …)` and the typed-array views over a buffer: the
+ * result shares the buffer's bytes. */
+const isBufferView = (fn: string): boolean => fn.startsWith("arrayBuffer.view");
 
 class ImmutableContracts {
   /** Annotated slots: storing into them requires a fresh or immutable value. */
@@ -1657,9 +1739,24 @@ class ImmutableContracts {
   /** freshLocalsOf results, valid once the factory set is final. */
   private readonly freshLocalsCache = new Map<string, Set<string>>();
   private factoriesFinal = false;
+  /** With a seed: the writes and unchecked escapes the final pass met, in
+   * place of diagnostics. */
+  private readonly hits: string[] | null;
 
-  constructor(private readonly c: ContractChecker) {
+  /** `seed`: check the one slot instead of the annotations, and record what
+   * reaches it instead of reporting it (checkImmutableParams). */
+  constructor(
+    private readonly c: ContractChecker,
+    private readonly seed: string | null = null,
+  ) {
     this.slots = new Int32Slots(c.classes);
+    this.hits = seed === null ? null : [];
+  }
+
+  /** With a seed, after run(): whether no write and no unchecked escape
+   * reaches a value that may come from it. */
+  reachesNoWrite(): boolean {
+    return this.hits !== null && this.hits.length === 0;
   }
 
   private refuse(note: ContractNote, why: string, hint: string): void {
@@ -1672,8 +1769,9 @@ class ImmutableContracts {
   }
 
   run(): void {
-    this.bind();
-    if (this.annotated.size === 0) return;
+    if (this.seed === null) this.bind();
+    else this.mayHold.add(this.seed);
+    if (this.annotated.size === 0 && this.seed === null) return;
     for (const key of this.annotated.keys()) this.mayHold.add(key);
     this.computeFreshFunctions();
     // Grow the may-hold set to a fixpoint, then report from the final pass.
@@ -1683,7 +1781,7 @@ class ImmutableContracts {
       if (this.mayHold.size === before) break;
     }
     this.pass(true);
-    this.immortalGlobals();
+    if (this.seed === null) this.immortalGlobals();
   }
 
   private bind(): void {
@@ -2155,6 +2253,10 @@ class ImmutableContracts {
       };
       const mutate = (target: IrExpr, at: SrcLoc, what: string): void => {
         if (!report || !derived(target)) return;
+        if (this.hits !== null) {
+          this.hits.push(`${what} at ${c.where(at)}`);
+          return;
+        }
         const shown = c.text(target.loc);
         const origin = this.originOf(fn, target);
         const subject =
@@ -2168,6 +2270,10 @@ class ImmutableContracts {
       };
       const escape = (value: IrExpr, at: SrcLoc, what: string): void => {
         if (!report || !derived(value)) return;
+        if (this.hits !== null) {
+          this.hits.push(`${what} at ${c.where(at)}`);
+          return;
+        }
         c.report(
           "SC7005",
           at,
@@ -2314,7 +2420,18 @@ class ImmutableContracts {
               });
               return;
             }
+            // A typed array's own operations read it, write it, or make a
+            // view of it (derivedExpr); none hands it to unchecked code.
+            case "bytesIntrinsic":
+              if (BYTES_WRITES.has(e.method)) mutate(e.receiver, e.loc, `'${c.text(e.loc)}'`);
+              // `source.copy(target, …)` writes its target.
+              if (e.method === "copy" && e.args[0] !== undefined)
+                mutate(e.args[0], e.loc, `'${c.text(e.loc)}'`);
+              return;
+            case "bytesNew":
+              return;
             case "libCall":
+              if (isBufferView(e.fn)) return;
               if (!LIB_READS.test(e.fn) && !ALWAYS_THROW_LIB_FNS.has(e.fn))
                 for (const a of e.args) escape(a, a.loc, `the library call ${e.fn}`);
               return;
@@ -2466,6 +2583,12 @@ class ImmutableContracts {
         return derived(e.left) || derived(e.right);
       case "seqExpr":
         return derived(e.result);
+      case "bytesIntrinsic":
+        return BYTES_ALIASES.has(e.method) && derived(e.receiver);
+      case "bytesNew":
+        return e.source !== null && derived(e.source);
+      case "libCall":
+        return isBufferView(e.fn) && e.args[0] !== undefined && derived(e.args[0]);
       case "assignExpr":
         return derived(e.value);
       case "upcast":

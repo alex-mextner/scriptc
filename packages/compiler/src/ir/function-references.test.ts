@@ -245,6 +245,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "contracts.programLifetime[]": "other",
   "contracts.inlineArrays[]": "other",
   "contracts.singleOwner[]": "other",
+  "contracts.immutableParams[]": "other",
   "wasmModules[].sha256": "other",
   "wasmModules[].bytes": "other",
   "wasmUntranslated[].sha256": "other",

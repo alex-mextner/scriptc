@@ -23,7 +23,7 @@ import {
 import { compilerCrashDiag, isCompilerCrash } from "../diagnostics/crash-site.js";
 import type { IrModule, SrcLoc } from "../ir/ir.js";
 import { validateModule } from "../ir/validate.js";
-import { checkContracts } from "../contracts/check.js";
+import { checkContracts, keepsColumnLists } from "../contracts/check.js";
 import {
   fenceSpeculativeWasiFunctions,
   moduleWasiUnavailableSurface,
@@ -779,7 +779,12 @@ function prepareRound(
     const proofsRequired =
       opts.facts !== undefined ||
       (opts.allowUnverifiedCheckFree !== true && opts.requireProofs === true);
-    if (lowered.contracts || opts.facts !== undefined || proofsRequired) {
+    if (
+      lowered.contracts ||
+      opts.facts !== undefined ||
+      proofsRequired ||
+      keepsColumnLists(lowered.module)
+    ) {
       const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts, {
         ...(opts.facts !== undefined ? { facts: opts.facts } : {}),
         requireProofs: proofsRequired,
