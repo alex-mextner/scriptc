@@ -2596,3 +2596,246 @@ console.log(\`\${r1},\${r2},\${b[2]},\${b[5]},\${ov[1]},\${ov[4]},\${oobThrew}\`
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("CheckFree grants only what facts cover: mutable headers reload, unproved Buffer BigInt writes keep range check, and unattested BigInt/Buffer ops keep checks and throws", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-checkfree-facts-only-"));
+  try {
+    await linkScriptcTypes(dir);
+
+    // 1. Resizable ArrayBuffer: CheckFree must neither hoist headers across calls nor attach !invariant.load.
+    const resizeEntry = join(dir, "resize.ts");
+    const resizeSource = `import type { CheckFree } from "@scriptc/types";
+const ab = new ArrayBuffer(4, { maxByteLength: 16 });
+const view = new Uint8Array(ab);
+view[0] = 10;
+view[3] = 20;
+function grow(): void {
+  ab.resize(8);
+  view[7] = 77;
+}
+export function readAfterGrow(buf: Uint8Array): CheckFree<number> {
+  const before = buf.length;
+  grow();
+  const after = buf.length;
+  return before * 100 + after + buf[7]!;
+}
+console.log(readAfterGrow(view));
+`;
+    await writeFile(resizeEntry, resizeSource);
+    const resizeFacts = literalFacts([
+      {
+        file: resizeEntry,
+        text: resizeSource,
+        functions: [
+          {
+            name: "readAfterGrow",
+            span: spanOf(resizeSource, "export function readAfterGrow"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(resizeSource, "buf[7]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "buf",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    const resizeLlPath = join(dir, "resize.ll");
+    const resizeLlRes = await compile(resizeEntry, {
+      outDir: dir,
+      outPath: resizeLlPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: resizeFacts,
+      requireProofs: true,
+    });
+    if (!resizeLlRes.ok) {
+      throw new Error(resizeLlRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const resizeFnLl = extractFn(await readFile(resizeLlPath, "utf8"), "readAfterGrow");
+    expect(resizeFnLl).not.toContain("!invariant.load");
+
+    const resizeBin = join(dir, "resize-bin");
+    const resizeBinRes = await compile(resizeEntry, {
+      outDir: dir,
+      outPath: resizeBin,
+      outputKind: "exe",
+      optimization: "release",
+      facts: resizeFacts,
+      requireProofs: true,
+    });
+    if (!resizeBinRes.ok) {
+      throw new Error(resizeBinRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const resizeRun = spawnSync(resizeBin, { encoding: "utf8" });
+    expect(resizeRun.status, resizeRun.stderr).toBe(0);
+    expect(resizeRun.stdout.trim()).toBe("485");
+
+    // 2. Unproved Buffer BigInt write + unattested BigInt DataView + unattested Buffer number ops:
+    //    each keeps its runtime check and its throw (refuses NoThrow and propagates to caller).
+    const checksEntry = join(dir, "checks.ts");
+    const checksSource = `import type { CheckFree } from "@scriptc/types";
+export function writeUnprovedBig(buf: Buffer, val: bigint): CheckFree<number> {
+  return buf.writeBigUInt64LE(val, 0);
+}
+export function readUnattestedDvBig(view: DataView, off: number): CheckFree<bigint> {
+  return view.getBigUint64(off, true);
+}
+export function readUnattestedBufNum(buf: Buffer, off: number): CheckFree<number> {
+  return buf.readUInt32LE(off);
+}
+const b = Buffer.alloc(8);
+const dv = new DataView(new ArrayBuffer(8));
+let c1 = "ok";
+try { writeUnprovedBig(b, -1n); } catch { c1 = "threw"; }
+let c2 = "ok";
+try { readUnattestedDvBig(dv, 4); } catch { c2 = "threw"; }
+let c3 = "ok";
+try { readUnattestedBufNum(b, 6); } catch { c3 = "threw"; }
+console.log(c1, c2, c3);
+`;
+    await writeFile(checksEntry, checksSource);
+    const checksFacts = literalFacts([
+      {
+        file: checksEntry,
+        text: checksSource,
+        functions: [
+          {
+            name: "writeUnprovedBig",
+            span: spanOf(checksSource, "export function writeUnprovedBig"),
+            checkFree: true,
+            requirements: null,
+            // Even with the offset access attested, `val` is an arbitrary bigint, not UInt64.
+            accesses: [
+              {
+                span: spanOf(checksSource, "buf.writeBigUInt64LE(val, 0)"),
+                kind: "bufferWrite",
+                width: 8,
+                receiver: "buf",
+              },
+            ],
+          },
+          {
+            name: "readUnattestedDvBig",
+            span: spanOf(checksSource, "export function readUnattestedDvBig"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+          {
+            name: "readUnattestedBufNum",
+            span: spanOf(checksSource, "export function readUnattestedBufNum"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+        ],
+      },
+    ]);
+    const checksLlPath = join(dir, "checks.ll");
+    const checksLlRes = await compile(checksEntry, {
+      outDir: dir,
+      outPath: checksLlPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: checksFacts,
+      requireProofs: true,
+    });
+    if (!checksLlRes.ok) {
+      throw new Error(checksLlRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const checksLl = await readFile(checksLlPath, "utf8");
+    expect(extractFn(checksLl, "writeUnprovedBig")).toContain("@scr_bigint_buffer_write");
+    expect(extractFn(checksLl, "readUnattestedDvBig")).toContain("@scr_bigint_dataview_get");
+    expect(extractFn(checksLl, "readUnattestedBufNum")).toContain("bytes.number.slow");
+
+    // Execute natively to prove every throw propagates into the caller's catch handlers.
+    const checksBin = join(dir, "checks-bin");
+    const checksBinRes = await compile(checksEntry, {
+      outDir: dir,
+      outPath: checksBin,
+      outputKind: "exe",
+      optimization: "release",
+      facts: checksFacts,
+      requireProofs: true,
+    });
+    if (!checksBinRes.ok) {
+      throw new Error(checksBinRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const checksRun = spawnSync(checksBin, { encoding: "utf8" });
+    expect(checksRun.status, checksRun.stderr).toBe(0);
+    expect(checksRun.stdout.trim()).toBe("threw threw threw");
+
+    // 3. NoThrow refuses all three under --facts --require-proofs.
+    const noThrowEntry = join(dir, "nothrow.ts");
+    const noThrowSource = `import type { CheckFree, NoThrow } from "@scriptc/types";
+export function writeUnprovedBig(buf: Buffer, val: bigint): CheckFree<NoThrow<number>> {
+  return buf.writeBigUInt64LE(val, 0);
+}
+export function readUnattestedDvBig(view: DataView, off: number): CheckFree<NoThrow<bigint>> {
+  return view.getBigUint64(off, true);
+}
+export function readUnattestedBufNum(buf: Buffer, off: number): CheckFree<NoThrow<number>> {
+  return buf.readUInt32LE(off);
+}
+`;
+    await writeFile(noThrowEntry, noThrowSource);
+    const noThrowFacts = literalFacts([
+      {
+        file: noThrowEntry,
+        text: noThrowSource,
+        functions: [
+          {
+            name: "writeUnprovedBig",
+            span: spanOf(noThrowSource, "export function writeUnprovedBig"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(noThrowSource, "buf.writeBigUInt64LE(val, 0)"),
+                kind: "bufferWrite",
+                width: 8,
+                receiver: "buf",
+              },
+            ],
+          },
+          {
+            name: "readUnattestedDvBig",
+            span: spanOf(noThrowSource, "export function readUnattestedDvBig"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+          {
+            name: "readUnattestedBufNum",
+            span: spanOf(noThrowSource, "export function readUnattestedBufNum"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+        ],
+      },
+    ]);
+    const noThrowRes = await compile(noThrowEntry, {
+      outDir: dir,
+      outPath: join(dir, "nothrow.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+      facts: noThrowFacts,
+      requireProofs: true,
+    });
+    expect(noThrowRes.ok).toBe(false);
+    if (!noThrowRes.ok) {
+      const msgs = noThrowRes.diagnostics.filter((d) => d.code === "SC7001").map((d) => d.message);
+      expect(msgs.some((m) => m.includes("writeUnprovedBig"))).toBe(true);
+      expect(msgs.some((m) => m.includes("readUnattestedDvBig"))).toBe(true);
+      expect(msgs.some((m) => m.includes("readUnattestedBufNum"))).toBe(true);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

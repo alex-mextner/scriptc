@@ -434,3 +434,62 @@ test("the options lowering reads leave out the outputs and the file itself", () 
     }),
   ).toEqual({ tier: "static-only", sanitize: true });
 });
+
+test("--from-lowered-accept=options cannot replay lowered IR across changed proof facts or proof options", async () => {
+  const factsA = { identity: Buffer.from("facts-a"), module: () => undefined };
+  const factsB = { identity: Buffer.from("facts-b"), module: () => undefined };
+  const withFacts = join(out, "with-facts.lowered");
+  const emitted = await build("emit-facts", {
+    emitLowered: withFacts,
+    facts: factsA,
+    requireProofs: true,
+  });
+  expect(emitted.ok).toBe(true);
+
+  // Same facts identity resumes cleanly.
+  const sameFacts = await build("same-facts", {
+    fromLowered: withFacts,
+    facts: factsA,
+    requireProofs: true,
+  });
+  expect(sameFacts.ok).toBe(true);
+
+  // Changed facts identity is refused even with --from-lowered-accept=options.
+  const changedFacts = messages(
+    await build("changed-facts", {
+      fromLowered: withFacts,
+      facts: factsB,
+      requireProofs: true,
+      fromLoweredAccept: ["options"],
+    }),
+  );
+  expect(changedFacts).toHaveLength(1);
+  expect(changedFacts[0]).toContain("cannot be reused across changed proof facts");
+  expect(changedFacts[0]).toContain("factsDigest");
+
+  // Changed requireProofs is refused even with --from-lowered-accept=options.
+  const changedProofsMode = messages(
+    await build("changed-proofs-mode", {
+      fromLowered: lowered,
+      requireProofs: true,
+      fromLoweredAccept: ["options"],
+    }),
+  );
+  expect(changedProofsMode).toHaveLength(1);
+  expect(changedProofsMode[0]).toContain("cannot be reused across changed proof facts");
+  expect(changedProofsMode[0]).toContain("requireProofs");
+
+  // A raw IR artifact without a manifest cannot be replayed into a requireProofs build even with all accepts.
+  const artifact = join(out, "proofs.ir.json");
+  const ir = await compile(entry, { outDir: out, outPath: artifact, outputKind: "ir" });
+  expect(ir.ok).toBe(true);
+  const rawIrRefused = messages(
+    await build("raw-ir-proofs", {
+      fromLowered: artifact,
+      requireProofs: true,
+      fromLoweredAccept: ["compiler", "options", "inputs"],
+    }),
+  );
+  expect(rawIrRefused).toHaveLength(1);
+  expect(rawIrRefused[0]).toContain("cannot be reused across changed proof facts");
+}, 120_000);

@@ -244,8 +244,7 @@ function conversionMode(host: LlvmEmitterContext, number: IrExpr): UInt64Mode | 
     number.receiver.type.kind === "bytes"
   ) {
     const elem = number.receiver.type.elem;
-    if (!isIntegerBytesElem(elem) || !(host.currentCheckFree || host.bytesBounds.has(number)))
-      return null;
+    if (!isIntegerBytesElem(elem) || !host.bytesBounds.has(number)) return null;
     return elem === "i8" || elem === "i16" || elem === "i32" ? "wrap" : "exact";
   }
   const range = host.integerRanges.get(number);
@@ -911,12 +910,17 @@ function emitBytesWriteU64(host: LlvmEmitterContext, e: LibCallExpr): LlValue | 
   const offExpr = isDv ? e.args[1]! : e.args[2]!;
   const valExpr = isDv ? e.args[2]! : e.args[1]!;
   const leExpr = isDv ? e.args[3]! : e.args[4]!;
-  if (
-    !isUInt64Expr(host, valExpr) &&
-    bigintLiteralValue(valExpr) === null &&
-    !host.currentCheckFree
-  )
+  const valLit = bigintLiteralValue(valExpr);
+  if (isBuf) {
+    // Buffer.writeBigUInt64* range-checks its value to [0, 2^64 - 1]
+    // (scr_bigint_buffer_write -> bi_buffer_value -> ERR_OUT_OF_RANGE).
+    // CheckFree proves bounds, not BigInt value range, so an unproved value
+    // must keep the runtime range check.
+    if (!isUInt64Expr(host, valExpr) && (valLit === null || valLit < 0n || valLit > U64_MAX))
+      return null;
+  } else if (!isUInt64Expr(host, valExpr) && valLit === null && !host.currentCheckFree) {
     return null;
+  }
   const B = host.B;
   const size = host.sizeType;
   const recv = host.canBorrowCallArgument(recvExpr)

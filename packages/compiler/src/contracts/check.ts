@@ -832,6 +832,7 @@ class ContractChecker {
       stackChecks: "everyCycleMember",
       explain: true,
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
+      ...(this.requireProofs ? { requireProofs: true } : {}),
     });
     const proven: string[] = [];
     for (const { fn, note } of targets) {

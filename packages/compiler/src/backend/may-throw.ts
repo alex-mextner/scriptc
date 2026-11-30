@@ -4,7 +4,7 @@ import type { IrExpr, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
 import { isFfiCallbackParam, MAY_THROW_ARR_METHODS, MAY_THROW_BYTES_METHODS } from "../ir/ir.js";
 import { MAY_THROW_LIB_FNS } from "../ir/builtin-effects.js";
 import type { IrLibFn } from "../ir/builtin-signatures.js";
-import { isDataViewNumberMethod } from "../ir/byte-numbers.js";
+import { byteNumberAccess, byteNumberRange, isDataViewNumberMethod } from "../ir/byte-numbers.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
@@ -18,7 +18,13 @@ import {
   type IntegerRanges,
 } from "../ir/integer-ranges.js";
 import { Int32Slots } from "../ir/int32-slots.js";
-import { provenNonZeroBigInt } from "../ir/uint64-trees.js";
+import {
+  bigintLiteralValue,
+  isUInt64Value,
+  provenNonZeroBigInt,
+  uint64Mode,
+  type UInt64Leaf,
+} from "../ir/uint64-trees.js";
 import type { FactsIndex } from "../contracts/facts-index.js";
 
 /** The longest typed array every target allocates. The wasm32 runtime (scr_bytes.c) throws a
@@ -69,6 +75,9 @@ export function computeMayThrow(
     /** The caller's proven facts bound to the IR (supplies proven non-zero
      * divisors and proven in-bounds accesses). */
     facts?: FactsIndex;
+    /** When true (or whenever `facts` is provided), CheckFree drops a bounds
+     * throw only for accesses proven locally or attested by `facts`. */
+    requireProofs?: boolean;
     /** Answer which functions may end a host's step instead (llvm/
      * lent-region.ts): the named functions do, through the same call,
      * construction and indirect edges, and no handler stops it. Nothing
@@ -215,11 +224,18 @@ export function computeMayThrow(
   // and so does the end of a step.
   const endsStep = options.endsStep;
   const handlersCatchAll = mod.workers !== true && endsStep === undefined;
+  const strictProofs = options.requireProofs === true || options.facts !== undefined;
   const checkFreeSet = new Set(mod.contracts?.checkFree ?? []);
   const int32ParamsSet = new Set(mod.contracts?.int32Params ?? []);
   const int32LocalsSet = new Set(mod.contracts?.int32Locals ?? []);
   const int32ReturnsSet = new Set(mod.contracts?.int32Returns ?? []);
   const int32FieldsSet = new Set(mod.contracts?.int32Fields ?? []);
+  const uint64ParamsSet = new Set(mod.contracts?.uint64Params ?? []);
+  const uint64LocalsSet = new Set(mod.contracts?.uint64Locals ?? []);
+  const uint64ReturnsSet = new Set(mod.contracts?.uint64Returns ?? []);
+  const uint64FieldsSet = new Set(mod.contracts?.uint64Fields ?? []);
+  const I64_MIN = -(1n << 63n);
+  const I64_MAX = (1n << 63n) - 1n;
   const int32Slots = int32FieldsSet.size > 0 ? new Int32Slots(classes) : null;
   const isCheckFree = (name: string): boolean => {
     if (checkFreeSet.has(name)) return true;
@@ -238,6 +254,44 @@ export function computeMayThrow(
         ? options.facts.attestedNonZeroDivisors(fn, fnFacts)
         : null;
     let strictBounds: ReadonlySet<IrExpr | IrStmt> | undefined;
+    const getStrictBounds = (): ReadonlySet<IrExpr | IrStmt> =>
+      (strictBounds ??= verifiedBytesBounds(
+        fn,
+        getFnRanges(),
+        mod.bytesHeadersMutable === true,
+        fnFacts !== null && options.facts !== undefined
+          ? options.facts.attestedAccesses(fn, fnFacts)
+          : undefined,
+      ));
+    const uint64Leaf: UInt64Leaf = (e) => {
+      switch (e.kind) {
+        case "varRef":
+        case "assignExpr":
+          return uint64LocalsSet.has(`${fn.name}\0${e.localId}`) ||
+            uint64ParamsSet.has(`${fn.name}\0${e.localId}`) ||
+            uint64LocalsSet.has(`\0${e.localId}`)
+            ? "exact"
+            : null;
+        case "recordGet":
+          return uint64FieldsSet.has(`${e.shapeId}\0${e.field}`) ? "exact" : null;
+        case "call":
+          return uint64ReturnsSet.has(e.callee) ? "exact" : null;
+        case "libCall": {
+          if (e.fn !== "bigint.fromF64" || e.args.length !== 1) return null;
+          const arg = e.args[0]!;
+          if (arg.kind === "numLit") {
+            if (!Number.isSafeInteger(arg.value)) return null;
+            return arg.value >= 0 ? "exact" : "wrap";
+          }
+          const r = getFnRanges().get(arg);
+          if (r == null || !Number.isSafeInteger(r.min) || !Number.isSafeInteger(r.max))
+            return null;
+          return r.min >= 0 ? "exact" : "wrap";
+        }
+        default:
+          return null;
+      }
+    };
     let fnRanges: IntegerRanges | null = null;
     const getFnRanges = (): IntegerRanges => {
       if (fnRanges !== null) return fnRanges;
@@ -480,7 +534,8 @@ export function computeMayThrow(
                 rec.args[0].receiver.type.kind === "bytes" &&
                 rec.args[0].receiver.type.elem !== "f16" &&
                 rec.args[0].receiver.type.elem !== "f32" &&
-                rec.args[0].receiver.type.elem !== "f64") ||
+                rec.args[0].receiver.type.elem !== "f64" &&
+                (!strictProofs || getStrictBounds().has(rec.args[0]))) ||
               isProvenIntForBigInt(rec.args[0]))
           )
             break;
@@ -521,12 +576,30 @@ export function computeMayThrow(
             break;
           if (
             fnCheckFree &&
-            (rec.fn === "bigint.shl" ||
-              rec.fn === "bigint.shr" ||
-              rec.fn === "bigint.dataViewGet" ||
+            (rec.fn === "bigint.shl" || rec.fn === "bigint.shr") &&
+            (!strictProofs || uint64Mode(rec, uint64Leaf) !== null)
+          )
+            break;
+          if (
+            fnCheckFree &&
+            (rec.fn === "bigint.dataViewGet" ||
               rec.fn === "bigint.dataViewSet" ||
-              rec.fn === "bigint.bufferRead" ||
-              rec.fn === "bigint.bufferWrite")
+              rec.fn === "bigint.bufferRead") &&
+            (!strictProofs || getStrictBounds().has(rec))
+          )
+            break;
+          if (
+            fnCheckFree &&
+            rec.fn === "bigint.bufferWrite" &&
+            rec.args.length === 5 &&
+            (!strictProofs || getStrictBounds().has(rec)) &&
+            rec.args[3]?.kind === "boolLit" &&
+            (rec.args[3].value === false
+              ? isUInt64Value(rec.args[1]!, uint64Leaf)
+              : (() => {
+                  const lit = bigintLiteralValue(rec.args[1]!);
+                  return lit !== null && lit >= I64_MIN && lit <= I64_MAX;
+                })())
           )
             break;
           if (MAY_THROW_LIB_FNS.has(rec.fn)) f.throws = true;
@@ -553,39 +626,38 @@ export function computeMayThrow(
           }
           break;
         }
-        case "bytesIntrinsic":
-          if (fnCheckFree && options.facts && isDataViewNumberMethod(rec.method)) {
-            strictBounds ??= verifiedBytesBounds(
-              fn,
-              getFnRanges(),
-              mod.bytesHeadersMutable === true,
-              fnFacts ? options.facts.attestedAccesses(fn, fnFacts) : undefined,
-            );
-            if (!strictBounds.has(rec)) f.throws = true;
+        case "bytesIntrinsic": {
+          // Numeric DataView and Buffer read/write operations throw catchable
+          // RangeErrors unless both their offset bounds are proven (covered by
+          // CheckFree, and attested or locally proven under strict proofs) and,
+          // for Buffer integer writes, the written value is proven within the
+          // target width's range (byte-numbers.ts). Other MAY_THROW_BYTES_METHODS
+          // (setFrom, swap*, copy, fill, dataViewNew, bufferView, etc.) are
+          // never discharged by CheckFree.
+          const numAccess = byteNumberAccess(rec);
+          if (numAccess !== null) {
+            const boundsOk = fnCheckFree && (!strictProofs || getStrictBounds().has(rec));
+            let valueOk = true;
+            if (numAccess.write && !numAccess.dataView && !numAccess.floating) {
+              const valueRange = byteNumberRange(numAccess);
+              const knownValue = valueRange
+                ? getFnRanges().get(rec.args[numAccess.valueArg]!)
+                : null;
+              valueOk =
+                valueRange === null ||
+                (knownValue !== undefined &&
+                  knownValue !== null &&
+                  knownValue.min >= valueRange.min &&
+                  knownValue.max <= valueRange.max);
+            }
+            if (!boundsOk || !valueOk) f.throws = true;
             break;
           }
-          // setFrom and the numeric read/write families throw catchable
-          // RangeErrors (Node's bounds discipline); the rest trap or
-          // cannot fail. In CheckFree functions, numeric/DataView reads
-          // and writes omit bounds checks and cannot throw. A view's
-          // construction over a buffer (dataViewNew, bufferView) checks its
-          // offset and length whatever the function's contract: no bounds
-          // proof covers it.
-          if (
-            MAY_THROW_BYTES_METHODS.has(rec.method) &&
-            !(
-              fnCheckFree &&
-              rec.method !== "setFrom" &&
-              rec.method !== "setFromDyn" &&
-              rec.method !== "with" &&
-              rec.method !== "toStringVar" &&
-              rec.method !== "dataViewNew" &&
-              rec.method !== "bufferView"
-            )
-          ) {
+          if (MAY_THROW_BYTES_METHODS.has(rec.method)) {
             f.throws = true;
           }
           break;
+        }
         case "arrIntrinsic":
           if (MAY_THROW_ARR_METHODS.has(rec.method)) {
             f.throws = true;

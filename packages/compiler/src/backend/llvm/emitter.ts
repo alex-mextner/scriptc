@@ -2907,6 +2907,7 @@ export class LlEmitter {
       published: this.publishedTypes,
       nodes: this.nodeIndex,
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
+      ...(this.requireProofs ? { requireProofs: true } : {}),
     });
     this.mayThrow = mt.fns;
     this.unwindAbi =

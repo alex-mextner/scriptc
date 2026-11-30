@@ -58,9 +58,7 @@ function hoistFieldHeaders(
     if (objLocal.mutable && !parameters.has(id)) continue;
     const B = emitter.B;
     const obj = B.tmp();
-    B.line(
-      `${obj} = load ptr, ptr ${emitter.binding(id).slot}${emitter.slotAlias(id)}`,
-    );
+    B.line(`${obj} = load ptr, ptr ${emitter.binding(id).slot}${emitter.slotAlias(id)}`);
     const { ptr, type, inline } = emitter.classFieldPtr(
       obj,
       ref.className,
@@ -155,7 +153,9 @@ export function emitFunctionBytesHeaders(
   emitter: LlEmitter,
   fn: IrFunction,
 ): BytesHeaderScope | null {
-  if (emitter.mod.bytesHeadersMutable === true && !emitter.currentCheckFree) return null;
+  // An in-bounds proof proves no header stability: when any buffer in the
+  // module can resize, grow or detach, never hoist header loads across calls.
+  if (emitter.mod.bytesHeadersMutable === true) return null;
   const paramIds = new Set(fn.params.map((p) => p.localId));
   const bytesParamSet = new Set(
     fn.params.filter((p) => p.type.kind === "bytes").map((p) => p.localId),

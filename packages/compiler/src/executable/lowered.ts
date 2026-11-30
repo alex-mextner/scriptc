@@ -510,6 +510,31 @@ function writeLoweredProgram(path: string, bytes: Buffer): void {
   invalidateTrackedPath(path);
 }
 
+const PROOF_OPTION_KEYS = ["factsDigest", "requireProofs", "allowUnverifiedCheckFree"] as const;
+
+/** A proof/facts contract mismatch between the lowered artifact and the
+ * current build, or null when they match. Resuming from lowered IR skips
+ * `checkContracts`, so `--from-lowered-accept=options` must never waive this. */
+function loweredProofMismatch(
+  program: LoweredProgram,
+  current: Pick<LoweredManifest, "options">,
+  options: CompileRequestOptions,
+): string | null {
+  if (program.manifest === null) {
+    if (options.facts !== undefined || options.requireProofs === true) {
+      return "the file holds only an IR module without recorded proof facts";
+    }
+    return null;
+  }
+  const differing: string[] = [];
+  for (const key of PROOF_OPTION_KEYS) {
+    if (JSON.stringify(program.manifest.options[key]) !== JSON.stringify(current.options[key])) {
+      differing.push(key);
+    }
+  }
+  return differing.length === 0 ? null : `differs in ${differing.join(", ")}`;
+}
+
 function fromLoweredProgram(
   entryPath: string,
   options: CompileRequestOptions,
@@ -534,6 +559,14 @@ function fromLoweredProgram(
     compiler: build.compiler,
     outputs: [...build.outputs, path],
   });
+  const proofMismatch = loweredProofMismatch(program, current, options);
+  if (proofMismatch !== null) {
+    return refusal(
+      entryPath,
+      `--from-lowered: ${path} cannot be reused across changed proof facts (${proofMismatch})`,
+      "lower the program again with --emit-lowered so contracts are checked against the current facts",
+    );
+  }
   const accepted = new Set<string>(options.fromLoweredAccept ?? []);
   const mismatches = loweredMismatches(program, current);
   const refused = mismatches.filter((mismatch) => !accepted.has(mismatch.kind));

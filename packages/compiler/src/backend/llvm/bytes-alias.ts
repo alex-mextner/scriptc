@@ -22,20 +22,22 @@ export function bytesHeaderAlias(host: LlvmEmitterContext): string {
   // (IrModule.bytesHeadersMutable): a view's length and data pointer can
   // change under any call, so the header keeps its alias tag and loses the
   // invariance. Calls alias every category, so a reload is never hoisted
-  // across the call that changed the length.
-  if (host.mod.bytesHeadersMutable === true && !host.currentCheckFree) return tag;
+  // across the call that changed the length. CheckFree proves bounds only,
+  // never header stability.
+  if (host.mod.bytesHeadersMutable === true) return tag;
   return `${tag}, !invariant.load !{}`;
 }
 
 /** A header load whose value the program reads (`length`, `byteLength`)
  * keeps the alias tag only by default, because a local temporary view may
  * be released before the length's last use. When `invariant` is true
- * (borrowed parameters, readonly class fields, or CheckFree functions), the
- * view outlives the call and the load carries `!invariant.load !{}`. */
+ * (borrowed parameters or readonly class fields) and headers are immutable
+ * across the module, the view outlives the call and the load carries
+ * `!invariant.load !{}`. */
 export function bytesHeaderValueAlias(host: LlvmEmitterContext, invariant = false): string {
   const tag = host.memoryAliasAttachment("bytes:header");
   if (tag === "") return "";
-  if (invariant && (host.mod.bytesHeadersMutable !== true || host.currentCheckFree)) {
+  if (invariant && host.mod.bytesHeadersMutable !== true) {
     return `${tag}, !invariant.load !{}`;
   }
   return tag;
