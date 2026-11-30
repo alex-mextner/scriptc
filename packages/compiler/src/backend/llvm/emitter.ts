@@ -156,6 +156,7 @@ import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
 import { freezeInitOnlyGlobals } from "../../ir/init-only-globals.js";
 import { hoistFinalFieldReads } from "../../ir/field-values.js";
 import { holdCharLocalsAsUnits } from "../../ir/char-unit-locals.js";
+import { encodeHexAppendLoops } from "../../ir/hex-append-loops.js";
 import { versionUnionArmLoops } from "../../ir/union-arm-loops.js";
 import { unitSafeFunctions, type UnitSafeFunctions } from "./string-unit-versions.js";
 import { stringScanInline } from "./string-reads.js";
@@ -973,7 +974,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                       freezeInitOnlyGlobals(
                                         holdCharLocalsAsUnits(
                                           dropUnwrittenPropertyBags(
-                                            runPairedWhileLoopsAsFor(mod, nodes),
+                                            encodeHexAppendLoops(runPairedWhileLoopsAsFor(mod, nodes), nodes),
                                             nodes,
                                           ),
                                           nodes,

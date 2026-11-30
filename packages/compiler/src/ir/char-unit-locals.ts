@@ -66,7 +66,7 @@ export function holdCharLocalsAsUnits(mod: IrModule, nodes?: IrNodeIndex): IrMod
 /** The read of `s[i]` for an index not proven in bounds: temps for the
  * string and the index, then the string's charAt when the index is an
  * integer in [0, length) and undefined otherwise. */
-interface OptionalCharRead {
+export interface OptionalCharRead {
   /** The temps' declarations, and whether both operands are plain (local
    * reads and literals), which the unit read may evaluate in place. */
   temps: [IrStmt & { kind: "varDecl" }, IrStmt & { kind: "varDecl" }];
@@ -78,7 +78,7 @@ interface OptionalCharRead {
   undefinedTag: number;
 }
 
-function optionalCharRead(e: IrExpr): OptionalCharRead | null {
+export function optionalCharRead(e: IrExpr): OptionalCharRead | null {
   if (e.kind !== "seqExpr" || e.stmts.length !== 2 || e.diverges) return null;
   const [str, idx] = e.stmts;
   if (str?.kind !== "varDecl" || idx?.kind !== "varDecl" || !str.init || !idx.init) return null;

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/bytes-hex-append-loops.ts"
+ ],
+ "diags": []
+}

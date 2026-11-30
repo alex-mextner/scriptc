@@ -1,4 +1,4 @@
-import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
+import type { IrExpr, IrFunction, IrGlobal, IrModule, IrStmt } from "./ir.js";
 import {
   eachNodeOfKinds,
   type IrNodeIndex,
@@ -28,48 +28,20 @@ type Literal = (IrExpr & { kind: "numLit" }) | (IrExpr & { kind: "boolLit" });
  * the bodies. */
 export function foldConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): IrModule {
   if (mod.lib || !mod.globals?.length) return mod;
-  const candidates = new Set<string>();
-  for (const g of mod.globals)
-    if (
-      !g.mutable &&
-      g.tdz !== true &&
-      g.initFlag === undefined &&
-      (g.type.kind === "f64" || g.type.kind === "bool")
-    )
-      candidates.add(g.id);
-  if (candidates.size === 0) return mod;
-
-  const writes = new Map<string, number>();
-  const values = new Map<string, Literal>();
-  const write = (id: string, value: IrExpr | null): void => {
-    if (!candidates.has(id)) return;
-    writes.set(id, (writes.get(id) ?? 0) + 1);
-    if (value && (value.kind === "numLit" || value.kind === "boolLit")) values.set(id, value);
-    else values.delete(id);
-  };
   // Per function, the candidates it reads: the rewrite below visits only the
   // functions that read a constant.
   const readsByFunction = new Map<IrFunction, Set<string>>();
-  const scan = nodes?.scan(BINDING_KINDS);
-  for (const fn of mod.functions) {
-    let read: Set<string> | undefined;
-    // Every node other than a read that names the binding is a write
-    // (assignments, loop and catch bindings, compound updates); only a
-    // plain assignment or declaration contributes a value.
-    eachNodeOfKinds(fn, scan, (node) => {
-      if (node.kind === "assign") write(node.localId, node.value);
-      else if (node.kind === "varDecl") write(node.localId, node.init);
-      else if (node.kind === "varRef") {
-        if (candidates.has(node.localId)) {
-          if (read === undefined) read = new Set();
-          read.add(node.localId);
-        }
-      } else if ("localId" in node && typeof node.localId === "string") write(node.localId, null);
-    });
-    if (read !== undefined) readsByFunction.set(fn, read);
-  }
-  const constants = new Map<string, Literal>();
-  for (const [id, value] of values) if (writes.get(id) === 1) constants.set(id, value);
+  const constants = singleLiteralGlobals(
+    mod,
+    (g) => g.type.kind === "f64" || g.type.kind === "bool",
+    (value): Literal | null => (value.kind === "numLit" || value.kind === "boolLit" ? value : null),
+    nodes,
+    (fn, id) => {
+      let read = readsByFunction.get(fn);
+      if (read === undefined) readsByFunction.set(fn, (read = new Set()));
+      read.add(id);
+    },
+  );
   if (constants.size === 0) return mod;
 
   const rewriteExpr = (e: IrExpr): IrExpr => {
@@ -88,4 +60,50 @@ export function foldConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): IrModul
     return { ...fn, body: fn.body.map(rewriteStmt) };
   });
   return changed ? { ...mod, functions } : mod;
+}
+
+/** The module globals whose every read sees one literal, by id, each with
+ * what `literal` makes of that literal. Such a global is immutable, carries
+ * neither a TDZ sentinel nor an initialization flag (the frontend gives one
+ * to every binding a read can reach before its store), passes `admits`, and
+ * has exactly one write in the program, whose value `literal` answers
+ * non-null for. `onRead` hears each read of a global that `admits` passed,
+ * with the function that makes it. `nodes`, an index of `mod`, gives the
+ * reads and writes without walking the bodies. */
+export function singleLiteralGlobals<T>(
+  mod: IrModule,
+  admits: (global: IrGlobal) => boolean,
+  literal: (value: IrExpr) => T | null,
+  nodes?: IrNodeIndex,
+  onRead?: (fn: IrFunction, id: string) => void,
+): Map<string, T> {
+  const literals = new Map<string, T>();
+  const candidates = new Set<string>();
+  for (const g of mod.globals ?? [])
+    if (!g.mutable && g.tdz !== true && g.initFlag === undefined && admits(g)) candidates.add(g.id);
+  if (candidates.size === 0) return literals;
+
+  const writes = new Map<string, number>();
+  const values = new Map<string, T>();
+  const write = (id: string, value: IrExpr | null): void => {
+    if (!candidates.has(id)) return;
+    writes.set(id, (writes.get(id) ?? 0) + 1);
+    const held = value === null ? null : literal(value);
+    if (held !== null) values.set(id, held);
+    else values.delete(id);
+  };
+  const scan = nodes?.scan(onRead === undefined ? LOCAL_BINDING_KINDS : BINDING_KINDS);
+  for (const fn of mod.functions)
+    // Every node other than a read that names the binding is a write
+    // (assignments, loop and catch bindings, compound updates); only a
+    // plain assignment or declaration contributes a value.
+    eachNodeOfKinds(fn, scan, (node) => {
+      if (node.kind === "assign") write(node.localId, node.value);
+      else if (node.kind === "varDecl") write(node.localId, node.init);
+      else if (node.kind === "varRef") {
+        if (onRead !== undefined && candidates.has(node.localId)) onRead(fn, node.localId);
+      } else if ("localId" in node && typeof node.localId === "string") write(node.localId, null);
+    });
+  for (const [id, value] of values) if (writes.get(id) === 1) literals.set(id, value);
+  return literals;
 }
