@@ -380,8 +380,8 @@ test("only a thread-instanced object answers to the per-thread initializer", asy
     expect(ir).not.toMatch(/thread_local/);
     const threaded = await buildClosure(dir, TALLY, "llvm", { threadInstances: true });
     if (!threaded.ok) throw new Error(threaded.messages.join("\n"));
-    expect(await readFile(threaded.path, "utf8")).toContain(
-      `@"${INIT}.per_thread" = alias i32 (), ptr @${INIT}`,
+    expect(await readFile(threaded.path, "utf8")).toMatch(
+      new RegExp(`^@"?${INIT}\\.per_thread"? = alias i32 \\(\\), ptr @${INIT}$`, "m"),
     );
     const entry = join(dir, "plain.ts");
     await writeFile(entry, TALLY);

@@ -46,6 +46,7 @@ export const CLI_OPTIONS = {
   "export-init": { type: "string" },
   "init-bodies": { type: "string" },
   "support-closure": { type: "boolean", default: false },
+  "thread-instances": { type: "boolean", default: false },
   "artifact-origins": { type: "boolean", default: false },
   facts: { type: "string" },
   "facts-input": { type: "string" },
@@ -563,6 +564,18 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  "thread-instances": {
+    entries: [
+      {
+        term: "--thread-instances",
+        help: [
+          "with --support-closure, one runtime instance per thread: module",
+          "values and runtime state are thread-local, and each thread runs",
+          "the initializer as <export-init>.per_thread before it calls in",
+        ],
+      },
+    ],
+  },
   "artifact-origins": {
     entries: [
       {
@@ -861,6 +874,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "export-init",
   "init-bodies",
   "support-closure",
+  "thread-instances",
   "artifact-origins",
   "facts",
   "facts-input",

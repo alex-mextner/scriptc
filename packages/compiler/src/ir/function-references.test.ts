@@ -406,7 +406,6 @@ const REFERENCE_FIXTURES: Record<string, () => IrModule> = {
       sinkRegisterSymbol: "ref_sink",
       collectSymbol: null,
       resultResetSymbol: null,
-      threadInstances: false,
       exports: [{ symbol: "ref_target", fnName: TARGET, params: ["f64"], returns: "void" }],
       trapOverlays: [],
     },

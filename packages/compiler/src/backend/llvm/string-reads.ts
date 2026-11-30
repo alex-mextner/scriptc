@@ -142,9 +142,7 @@ function loadLength(sz: string): string[] {
  * global storage, or, in worker executables, from the thread's static TLS
  * block (executableTls). */
 export function stringScanInline(host: LlvmEmitterContext): boolean {
-  return (
-    host.executableTls || (host.mod.workers !== true && host.mod.lib?.threadInstances !== true)
-  );
+  return host.executableTls || (host.mod.workers !== true && host.mod.threadInstances !== true);
 }
 
 /** The runtime's ScrStrScan record and the declaration naming it. */

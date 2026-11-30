@@ -30,7 +30,6 @@ test("the library module emits the same large field-alias table", () => {
         sinkRegisterSymbol: "sc_large_sink",
         collectSymbol: null,
         resultResetSymbol: null,
-        threadInstances: false,
         exports: [],
         trapOverlays: [],
       },

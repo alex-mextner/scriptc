@@ -76,7 +76,9 @@ async function factsOption(
       inputPath === undefined ? undefined : resolve(inputPath),
     );
   } catch (error) {
-    fail(`scriptc: --facts ${modulePath}: ${error instanceof Error ? error.message : String(error)}`);
+    fail(
+      `scriptc: --facts ${modulePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
   if (
     typeof facts !== "object" ||
@@ -767,6 +769,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
         : {}),
       ...(values["artifact-origins"] ? { artifactOrigins: true } : {}),
       ...(values["support-closure"] ? { supportClosure: true } : {}),
+      ...(values["thread-instances"] ? { threadInstances: true } : {}),
       ...(await factsOption(host, values.facts, values["facts-input"])),
       ...(values["require-proofs"] || values.facts !== undefined ? { requireProofs: true } : {}),
       ...(tier !== undefined ? { tier } : {}),

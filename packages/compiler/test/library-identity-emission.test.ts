@@ -16,7 +16,6 @@ const libraryModule = (): IrModule => ({
     sinkRegisterSymbol: "ie_set_sink",
     collectSymbol: null,
     resultResetSymbol: null,
-    threadInstances: false,
     exports: [],
     trapOverlays: [],
     identity: {

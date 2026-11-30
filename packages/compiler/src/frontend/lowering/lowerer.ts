@@ -1374,6 +1374,9 @@ export interface LowerOptions {
   /** `--keep-exports`: seed reachability with every entry-module `export function`
    * and record their IR function names on `IrModule.exportedFunctions`. */
   keepExports?: boolean;
+  /** `--thread-instances`: the kept-export module is thread-instanced
+   * (`IrModule.threadInstances`). */
+  threadInstances?: boolean;
   /** Outbound native FFI declarations from a validated format-1 manifest.
    * Calls of their exact ambient TypeScript bindings lower to direct C ABI
    * imports; without this option ambient declarations keep Node's ordinary
@@ -2439,6 +2442,8 @@ function lowerToIrWithIslands(
     }
     if (exportedUnits.length > 0) result.module.exportedFunctions = exportedUnits;
   }
+  if (options.threadInstances === true && result.module !== null)
+    result.module.threadInstances = true;
   // Divergence warnings over the program's own modules: computed once,
   // after lowering, from the same checker (never part of a failure).
   // Width copies are read off the functions of the pass whose result

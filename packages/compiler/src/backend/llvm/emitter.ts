@@ -3157,7 +3157,7 @@ export class LlEmitter {
         pointerBits: options.pointerBits,
         wasi: options.wasi,
         targetTriple: options.targetTriple,
-        threadInstances: mod.lib?.threadInstances === true,
+        threadInstances: mod.threadInstances === true,
       }),
       // Worker programs keep one allocator per script thread: the inline
       // paths address its thread-local state.
@@ -3235,7 +3235,7 @@ export class LlEmitter {
       pendingTestLines: (dest) => this.pendingTestLines(dest),
       closureNames: () => this.closureNames(),
       closureSources: () => this.closureSources(),
-      threadLocalState: mod.workers === true || mod.lib?.threadInstances === true,
+      threadLocalState: mod.workers === true || mod.threadInstances === true,
       pendingBailReleaseLines: (type, value) => this.pendingBailReleaseLines(type, value),
       virtualEntry: (implFn) => this.virtualEntry(implFn),
       programLifetime: this.programLifetime,
@@ -3873,7 +3873,7 @@ export class LlEmitter {
         ret === "void" ? `  ${call}` : `  %r = ${call}`,
         ret === "void" ? `  ret void` : `  ret ${ret} %r`,
         `}`,
-        `@${mangleFnClosure(name)} = internal ${this.mod.workers === true || this.mod.lib?.threadInstances === true ? "thread_local " : ""}global %ScrClosure { ${this.sizeType} -1, ptr @${mangleWrapper(name)}, ${this.sizeType} 0, ptr null, i32 ${this.closureFunctionKind(fn)}, i32 0, ptr null, ptr ${lending ? `@${mangleBorrowingWrapper(name)}` : "null"} }`,
+        `@${mangleFnClosure(name)} = internal ${this.mod.workers === true || this.mod.threadInstances === true ? "thread_local " : ""}global %ScrClosure { ${this.sizeType} -1, ptr @${mangleWrapper(name)}, ${this.sizeType} 0, ptr null, i32 ${this.closureFunctionKind(fn)}, i32 0, ptr null, ptr ${lending ? `@${mangleBorrowingWrapper(name)}` : "null"} }`,
         ``,
       );
       if (lending)

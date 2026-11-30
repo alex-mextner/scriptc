@@ -358,7 +358,6 @@ export function emitterInputCases(): EmitterInputCase[] {
     sinkRegisterSymbol: "native_sink",
     collectSymbol: "native_collect",
     resultResetSymbol: "native_reset",
-    threadInstances: false,
     exports: [],
     trapOverlays: [],
     identity: {
@@ -371,7 +370,8 @@ export function emitterInputCases(): EmitterInputCase[] {
   add("library entry points and identity constants", library);
 
   const threaded = module();
-  threaded.lib = { ...library.lib, threadInstances: true };
+  threaded.lib = library.lib;
+  threaded.threadInstances = true;
   threaded.globals = [{ id: "%g.counter", name: "counter", type: F64, mutable: true }];
   threaded.functions[0]!.body = [
     { kind: "assign", localId: "%g.counter", value: numLit(0, loc), loc },

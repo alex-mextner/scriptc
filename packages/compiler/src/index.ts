@@ -1478,6 +1478,9 @@ async function prepareExecutableInput(
         const bitcode = await compileLibrarySupportBitcode(
           {
             optimization: opts.optimization === "dev" ? "dev" : "release",
+            // The closure's runtime state matches the module's statics: one
+            // instance per thread exactly when the module is thread-instanced.
+            ...(mod.threadInstances === true ? { threadInstances: true } : {}),
             regex: features.regex,
             assert: features.assert,
             inspect: features.inspect,
@@ -2200,6 +2203,19 @@ async function compileTracked(
       sourceTexts: new Map(),
     };
   }
+  if (opts.threadInstances === true && opts.supportClosure !== true) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--thread-instances makes a kept-export artifact's runtime one instance per thread, and only an artifact that carries that runtime (--support-closure) owns it: it requires --support-closure",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
   if (
     opts.supportClosure === true &&
     (opts.keepExports !== true ||
@@ -2496,6 +2512,7 @@ async function compileTracked(
       ...(jsIcWays === null ? {} : { jsIcWays }),
       ...(dynIndexFastpath() ? { dynIndexFastpath: true as const } : {}),
       ...(opts.keepExports === true ? { keepExports: true as const } : {}),
+      ...(opts.threadInstances === true ? { threadInstances: true as const } : {}),
       ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
       ...(opts.artifactOrigins ? { artifactOrigins: true as const } : {}),
       ...(proofsCacheKey !== undefined ? { proofs: proofsCacheKey } : {}),

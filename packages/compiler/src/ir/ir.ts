@@ -1419,6 +1419,14 @@ export interface IrModule {
   /** `--keep-exports`: entry module's exported function names kept alive and
    * emitted as global symbols in `--emit=obj`/`--emit=asm`/`--emit=llvm`. */
   exportedFunctions?: string[];
+  /** Thread-instanced state: the program TU's mutable statics — module
+   * globals, run-once guards, and the lazily-compiled regex literal caches —
+   * are thread-local storage, matching the runtime units compiled with
+   * -DSCR_THREAD_INSTANCES: one full runtime instance per thread, each
+   * initialized by its own call of the module's initializer. Set from a
+   * library profile's abi.instance_per_thread, or for a kept-export artifact
+   * that carries its support closure (--thread-instances). */
+  threadInstances?: true;
 }
 
 /** A WebAssembly module whose bytes the build saw, validated within the
@@ -1772,12 +1780,6 @@ export interface IrLibSection {
   /** The declared result-arena reset entry; null selects the auto-reset
    * posture (every entry prologue resets the arena). */
   resultResetSymbol: string | null;
-  /** Thread-instanced state (the profile's abi.instance_per_thread): both
-   * backends emit the program TU's mutable statics — module globals,
-   * run-once guards, and the lazily-compiled regex literal caches — as
-   * thread-local storage, matching the runtime objects compiled with
-   * -DSCR_THREAD_INSTANCES: one full instance per embedder thread. */
-  threadInstances: boolean;
   /** The host-callback registration symbol; present exactly when
    * `callbacks` is (the profile pairs them — SC4001 otherwise). Both
    * fields stay ABSENT on callback-free profiles so their serialized IR

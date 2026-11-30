@@ -849,6 +849,13 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   // the out-of-line scr_exc_pending call; per-call checks inline the
   // test (pendingTestLines).
   if (entryMayThrow || runsLoop) emitter.declare(`declare zeroext i1 @scr_exc_pending()`);
+  // An artifact that carries its support closure owns the runtime's
+  // exception state, internal to it: its host reads and clears a throw
+  // through the initializer's two accessors (emitted with it below).
+  if (emitter.supportClosure && emitter.omitMain && emitter.exportInit !== null) {
+    emitter.declare(`declare zeroext i1 @scr_exc_pending()`);
+    emitter.declare(`declare void @scr_exc_clear()`);
+  }
   // A synchronous program that reads the loop milestones marks the loop's
   // start and end around its exit listeners (main's epilogue below); a
   // program that runs the loop marks the start before it and the loop's
@@ -1126,9 +1133,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   // data (string literals, unit arms, template arrays, vtables) stays
   // shared.
   const tl =
-    emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
-      ? "thread_local "
-      : "";
+    emitter.mod.workers === true || emitter.mod.threadInstances === true ? "thread_local " : "";
   out.push(
     ``,
     `@scr_error_vts = external ${tl}global [${RUNTIME_ERROR_CLASSES.size} x %ScrVt]`,
@@ -1163,9 +1168,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   const flushedDecls = new Set(emitter.decls);
   {
     const tl =
-      emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
-        ? "thread_local "
-        : "";
+      emitter.mod.workers === true || emitter.mod.threadInstances === true ? "thread_local " : "";
     out.push(...threadSlotsBlockDefinitions(emitter.threadSlotsBlocks, tl !== ""));
     for (let site = 0; site < emitter.dynReadIcSites; site++)
       out.push(
@@ -1532,6 +1535,34 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
         `}`,
         ``,
       );
+      if (emitter.supportClosure) {
+        // The exception state the closure keeps internal: a host learns of
+        // an export's throw, and clears it, through these, as a host of the
+        // process runtime calls scr_exc_pending and scr_exc_clear.
+        out.push(
+          `define zeroext i1 @"${emitter.exportInit}.exc_pending"() ${FN_ATTRS} {`,
+          `entry:`,
+          `  %p = call zeroext i1 @scr_exc_pending()`,
+          `  ret i1 %p`,
+          `}`,
+          ``,
+          `define void @"${emitter.exportInit}.exc_clear"() ${FN_ATTRS} {`,
+          `entry:`,
+          `  call void @scr_exc_clear()`,
+          `  ret void`,
+          `}`,
+          ``,
+        );
+      }
+      // A thread-instanced artifact's initializer evaluates the calling
+      // thread's instance. The alias is its name as that: a host that runs
+      // the initializer once per thread binds it, so it cannot link against
+      // an artifact whose one instance is the process's.
+      if (emitter.mod.threadInstances === true)
+        out.push(
+          `@"${emitter.exportInit}.per_thread" = alias i32 (), ptr @${emitter.exportInit}`,
+          ``,
+        );
     }
     if (emitter.supportClosure) {
       // The library trap funnel the closure links consults the overlay

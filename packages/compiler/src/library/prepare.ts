@@ -318,7 +318,6 @@ function resolveLibrarySection(
     sinkRegisterSymbol: profile.sinkRegisterSymbol,
     collectSymbol: profile.collectSymbol,
     resultResetSymbol: profile.resultResetSymbol,
-    threadInstances: profile.instancePerThread,
     // Host-callback channels: declaration order is the runtime slot
     // assignment, and the unregistered-call trap text is assembled HERE,
     // once, for consistent constant bytes (a DETECTED
@@ -757,6 +756,7 @@ export function prepareLibrary(
   const fenced = evaluateLibraryFences(mod, profile);
   if (fenced.length > 0) return fail(fenced);
   mod.lib = resolved.lib;
+  if (profile.instancePerThread) mod.threadInstances = true;
   if (lowered.contracts || proofs !== undefined) {
     const checked = checkContracts(mod, lowered.contracts, sourceTexts, proofs);
     timing("contracts");

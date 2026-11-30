@@ -171,6 +171,13 @@ export interface CompileBaseOptions {
    * the library flavor (`--lib`'s units and flags), so the graph must be
    * async_free. */
   supportClosure?: boolean;
+  /** `--thread-instances`: with `supportClosure`, the artifact holds one
+   * runtime instance per thread rather than one per process. Its module
+   * values and the support closure's runtime state are thread-local
+   * (`-DSCR_THREAD_INSTANCES`, the library flavor's instance_per_thread), and
+   * each thread initializes its instance through the initializer's
+   * `<export-init>.per_thread` alias, which only such an artifact defines. */
+  threadInstances?: boolean;
   /** Attach declaration and instruction origins to LLVM for an external native object audit. */
   artifactOrigins?: boolean;
   /** The caller's proven facts (contracts/facts.ts): checks are dropped
