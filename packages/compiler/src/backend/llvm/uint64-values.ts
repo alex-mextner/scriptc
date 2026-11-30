@@ -33,6 +33,8 @@ import { emitUnboxedUInt64Get, isUnboxedUInt64Get } from "./record-union-abi.js"
 import { mangleLocal } from "../mangle.js";
 
 const U64_MAX = (1n << 64n) - 1n;
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
 /** Largest unsigned integer exact in IEEE-754 binary64: every integer in
  * `[0, 2^53]` converts via `Number(u64)` with zero rounding, so `ToInt32(Number(u64))`
  * equals `trunc i64 %v to i32` bit-for-bit. Above `2^53` (e.g. `2^53 + 1`),
@@ -498,16 +500,28 @@ function emitBytesIdxOrToUInt64(
   return out;
 }
 
-/** Emit an unboxed 64-bit little/big-endian unsigned read from a DataView or
- * Buffer (`bigint.dataViewGet` / `bigint.bufferRead`, `sign === false`) as a
- * direct `load i64` (+ `llvm.bswap.i64` for big-endian), falling back to the
- * runtime call only on out-of-bounds offsets. */
-function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | null {
+/** Whether `e` is a signed 64-bit DataView or Buffer read (`getBigInt64`,
+ * `readBigInt64LE`, `readBigInt64BE`) eligible for direct `load i64`. */
+function isSignedInt64BytesRead(host: LlvmEmitterContext, e: IrExpr): e is LibCallExpr {
+  return (
+    !host.mod.workers &&
+    e.kind === "libCall" &&
+    (e.fn === "bigint.dataViewGet" || e.fn === "bigint.bufferRead") &&
+    e.args.length === 4 &&
+    e.args[2]?.kind === "boolLit" &&
+    e.args[2].value === true
+  );
+}
+
+/** Emit an unboxed 64-bit little/big-endian read from a DataView or Buffer
+ * (`bigint.dataViewGet` / `bigint.bufferRead`) as a direct `load i64`
+ * (+ `llvm.bswap.i64` for big-endian), falling back to the runtime call
+ * only on out-of-bounds offsets. */
+function emitBytesRead64(host: LlvmEmitterContext, e: LibCallExpr, signed: boolean): string | null {
   if (host.mod.workers) return null;
   if ((e.fn !== "bigint.dataViewGet" && e.fn !== "bigint.bufferRead") || e.args.length !== 4)
     return null;
-  // Unsigned 64-bit only (`getBigUint64`, `readBigUInt64LE`, `readBigUInt64BE`).
-  if (e.args[2]?.kind !== "boolLit" || e.args[2].value !== false) return null;
+  if (e.args[2]?.kind !== "boolLit" || e.args[2].value !== signed) return null;
   const B = host.B;
   const size = host.sizeType;
   const recvExpr = e.args[0]!;
@@ -520,6 +534,7 @@ function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | nu
   const off = host.emitExpr(offExpr);
   const leConst =
     leExpr.kind === "boolLit" ? (leExpr.value ? "true" : "false") : host.emitExpr(leExpr).name;
+  const signConst = signed ? "true" : "false";
   const integer = exactInteger(host, off, offExpr);
   const emitLoad64 = (idxSize: string): string => {
     const outerScope = host.bytesAccessScope;
@@ -555,7 +570,7 @@ function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | nu
     host.declare(`declare ptr @${sym}(ptr, double, i1 zeroext, i1 zeroext)`);
     const boxed = B.tmp();
     B.line(
-      `${boxed} = call ptr @${sym}(ptr ${recv.name}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
+      `${boxed} = call ptr @${sym}(ptr ${recv.name}, double ${off.name}, i1 zeroext ${signConst}, i1 zeroext ${leConst})`,
     );
     host.emitPendingCheck();
     const val = unboxUInt64(host, boxed);
@@ -603,7 +618,7 @@ function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | nu
   host.declare(`declare ptr @${sym}(ptr, double, i1 zeroext, i1 zeroext)`);
   const boxed = B.tmp();
   B.line(
-    `${boxed} = call ptr @${sym}(ptr ${recv.name}, double ${off.name}, i1 zeroext false, i1 zeroext ${leConst})`,
+    `${boxed} = call ptr @${sym}(ptr ${recv.name}, double ${off.name}, i1 zeroext ${signConst}, i1 zeroext ${leConst})`,
   );
   host.emitPendingCheck();
   const slowVal = unboxUInt64(host, boxed);
@@ -615,6 +630,12 @@ function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | nu
   const out = B.tmp();
   B.line(`${out} = phi i64 [ ${fastVal}, %${fastEnd} ], [ ${slowVal}, %${slowEnd} ]`);
   return out;
+}
+
+/** Emit an unboxed 64-bit little/big-endian unsigned read from a DataView or
+ * Buffer (`bigint.dataViewGet` / `bigint.bufferRead`, `sign === false`). */
+function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | null {
+  return emitBytesRead64(host, e, false);
 }
 
 /** Only the unboxed scalar leaves a conditional arm. Release anything the
@@ -848,20 +869,58 @@ function canCompareWithUInt64(host: LlvmEmitterContext, e: IrExpr): boolean {
 }
 
 /** Emit an unboxed `bigint.cmp(l, r) <op> 0` relational comparison when at
- * least one side is a UInt64 expression and the other is UInt64 or a literal. */
+ * least one side is a UInt64 expression (or signed 64-bit bytes read) and
+ * the other is matching or a constant literal. */
 export function emitUInt64Compare(
   host: LlvmEmitterContext,
   op: "<" | "<=" | ">" | ">=" | "===" | "!==",
   leftExpr: IrExpr,
   rightExpr: IrExpr,
 ): string | null {
+  const B = host.B;
+  const lI64 = isSignedInt64BytesRead(host, leftExpr);
+  const rI64 = isSignedInt64BytesRead(host, rightExpr);
+  if (lI64 || rI64) {
+    const lLit = !lI64 ? bigintLiteralValue(leftExpr) : null;
+    const rLit = !rI64 ? bigintLiteralValue(rightExpr) : null;
+    if ((lI64 || lLit !== null) && (rI64 || rLit !== null)) {
+      if (rLit !== null && (rLit < I64_MIN || rLit > I64_MAX)) {
+        emitBytesRead64(host, leftExpr as LibCallExpr, true);
+        const res =
+          rLit < I64_MIN
+            ? op === ">" || op === ">=" || op === "!=="
+            : op === "<" || op === "<=" || op === "!==";
+        return res ? "true" : "false";
+      }
+      if (lLit !== null && (lLit < I64_MIN || lLit > I64_MAX)) {
+        emitBytesRead64(host, rightExpr as LibCallExpr, true);
+        const res =
+          lLit < I64_MIN
+            ? op === "<" || op === "<=" || op === "!=="
+            : op === ">" || op === ">=" || op === "!==";
+        return res ? "true" : "false";
+      }
+      const l = lI64 ? emitBytesRead64(host, leftExpr, true)! : lLit!.toString();
+      const r = rI64 ? emitBytesRead64(host, rightExpr, true)! : rLit!.toString();
+      const preds: Record<typeof op, string> = {
+        "<": "slt",
+        "<=": "sle",
+        ">": "sgt",
+        ">=": "sge",
+        "===": "eq",
+        "!==": "ne",
+      };
+      const cmp = B.tmp();
+      B.line(`${cmp} = icmp ${preds[op]} i64 ${l}, ${r}`);
+      return cmp;
+    }
+  }
   const lU64 = isUInt64Expr(host, leftExpr);
   const rU64 = isUInt64Expr(host, rightExpr);
   if (!lU64 && !rU64) return null;
   if (!canCompareWithUInt64(host, leftExpr) || !canCompareWithUInt64(host, rightExpr)) return null;
   const lLit = !lU64 ? bigintLiteralValue(leftExpr) : null;
   const rLit = !rU64 ? bigintLiteralValue(rightExpr) : null;
-  const B = host.B;
   // Handle literals outside [0, 2^64 - 1] exactly (e.g. `r === -1n`).
   if (rLit !== null && (rLit < 0n || rLit > U64_MAX)) {
     emitUInt64(host, leftExpr); // preserve evaluation / side effects
@@ -918,7 +977,12 @@ function emitBytesWriteU64(host: LlvmEmitterContext, e: LibCallExpr): LlValue | 
     // must keep the runtime range check.
     if (!isUInt64Expr(host, valExpr) && (valLit === null || valLit < 0n || valLit > U64_MAX))
       return null;
-  } else if (!isUInt64Expr(host, valExpr) && valLit === null && !host.currentCheckFree) {
+  } else if (
+    !isUInt64Expr(host, valExpr) &&
+    !isSignedInt64BytesRead(host, valExpr) &&
+    valLit === null &&
+    !host.currentCheckFree
+  ) {
     return null;
   }
   const B = host.B;
@@ -928,7 +992,9 @@ function emitBytesWriteU64(host: LlvmEmitterContext, e: LibCallExpr): LlValue | 
     : host.emitExpr(recvExpr);
   noteBytesReceiver(host, recvExpr, recv.name);
   const off = host.emitExpr(offExpr);
-  const val64 = emitUInt64(host, valExpr);
+  const val64 = isSignedInt64BytesRead(host, valExpr)
+    ? emitBytesRead64(host, valExpr, true)!
+    : emitUInt64(host, valExpr);
   const leConst =
     leExpr.kind === "boolLit" ? (leExpr.value ? "true" : "false") : host.emitExpr(leExpr).name;
   const integer = exactInteger(host, off, offExpr);
@@ -1089,6 +1155,23 @@ export function emitUInt64ToUint32(host: LlvmEmitterContext, e: IrExpr): string 
  * stay in unboxed `i64` registers and avoid heap allocation. */
 export function emitUInt64LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue | null {
   const B = host.B;
+  if (
+    !host.mod.workers &&
+    (e.fn === "bigint.dataViewGet" || e.fn === "bigint.bufferRead") &&
+    e.args.length === 4 &&
+    e.args[2]?.kind === "boolLit" &&
+    host.bytesBounds.has(e)
+  ) {
+    const signed = e.args[2].value;
+    const raw = emitBytesRead64(host, e, signed);
+    if (raw !== null) {
+      const ctor = signed ? "scr_bigint_from_i64" : "scr_bigint_from_u64";
+      host.declare(`declare ptr @${ctor}(i64)`);
+      const boxed = B.tmp();
+      B.line(`${boxed} = call ptr @${ctor}(i64 ${raw})`);
+      return host.own({ name: boxed, type: e.type });
+    }
+  }
   if (e.fn === "bigint.dataViewSet" || e.fn === "bigint.bufferWrite") {
     return emitBytesWriteU64(host, e);
   }

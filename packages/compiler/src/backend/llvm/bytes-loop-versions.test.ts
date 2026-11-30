@@ -1,6 +1,13 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "vitest";
+import { compile } from "../../index.js";
 import {
+  BIGINT_T,
   BOOL,
+  BYTES_U8,
   F64,
   VOID,
   type IrExpr,
@@ -1150,4 +1157,179 @@ test("a cast index of a worker program tests shared storage beside its signed ra
   const fast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.fast\.shared\d+:$/m.exec(body)![0];
   expect(fast).not.toContain("bytes.index");
   expect(fast).not.toContain("bytes.shared");
+});
+
+test("linear counted-loop DataView 64-bit reads and writes version without slow or exception checks", () => {
+  const dvGet = (view: IrExpr, off: IrExpr, signed: boolean): IrExpr => ({
+    kind: "libCall",
+    fn: "bigint.dataViewGet",
+    args: [
+      view,
+      off,
+      { kind: "boolLit", value: signed, type: BOOL, loc },
+      { kind: "boolLit", value: true, type: BOOL, loc },
+    ],
+    type: BIGINT_T,
+    loc,
+  });
+  const dvSet = (view: IrExpr, off: IrExpr, value: IrExpr): IrStmt => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "bigint.dataViewSet",
+      args: [view, off, value, { kind: "boolLit", value: true, type: BOOL, loc }],
+      type: VOID,
+      loc,
+    },
+    loc,
+  });
+  const off = bin("+", ref("k"), bin("*", ref("i"), num(8)));
+  const loop = wrapCounted([
+    dvSet(ref("dst", BYTES_U8), off, dvGet(ref("src", BYTES_U8), off, false)),
+  ]);
+  const kernel: IrFunction = {
+    name: "kernel",
+    params: [
+      { localId: "src", name: "src", type: BYTES_U8 },
+      { localId: "dst", name: "dst", type: BYTES_U8 },
+      { localId: "k", name: "k", type: F64 },
+      { localId: "n", name: "n", type: F64 },
+    ],
+    returnType: VOID,
+    locals: [
+      local("src", BYTES_U8),
+      local("dst", BYTES_U8),
+      local("k", F64),
+      local("n", F64),
+      local("i", F64, true),
+    ],
+    body: [loop],
+    loc,
+  };
+  const version = match(kernel, loop)!;
+  expect(version).not.toBeNull();
+  expect(version.affine.map((c) => [c.scale, c.minOffset, c.maxEnd])).toEqual([
+    [8, 0, 7],
+    [8, 0, 7],
+  ]);
+  expect(version.scopes).not.toBeNull();
+  expect(version.scopes!.receivers).toEqual([0, 1]);
+  const body = kernelBody(kernel);
+  const fast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.done\d+:$/m.exec(body)![0];
+  expect(fast).not.toContain("u64.read.slow");
+  expect(fast).not.toContain("u64.write.slow");
+  expect(fast).not.toContain("@scr_bigint_dataview_");
+  expect(fast).not.toContain("scr_exc_active");
+  expect(fast).toContain("load i64, ptr");
+  expect(fast).toContain("store i64 ");
+  expect(fast).toContain("!alias.scope");
+  const slow = body.slice(body.search(/^bytes\.version\.slow\d+:$/m), body.indexOf(fast));
+  expect(slow).toContain("@scr_bigint_dataview_get");
+});
+
+test("counted-loop DataView bounds elision handles 64-bit and 32-bit accesses and preserves RangeError on OOB", async () => {
+  const source = `
+export function scanU64(view: DataView, base: number, cap: number): number {
+  let count = 0;
+  for (let pos = 0; pos < cap; pos = (pos + 1) | 0) {
+    if (view.getBigUint64(base + pos * 8, true) > 100n) count = (count + 1) | 0;
+  }
+  return count;
+}
+
+export function scanI64(view: DataView, base: number, cap: number): number {
+  let count = 0;
+  for (let pos = 0; pos < cap; pos = (pos + 1) | 0) {
+    if (view.getBigInt64(base + pos * 8, true) < 0n) count = (count + 1) | 0;
+  }
+  return count;
+}
+
+export function copyU64(src: DataView, srcBase: number, dst: DataView, dstBase: number, cap: number): void {
+  for (let pos = 0; pos < cap; pos = (pos + 1) | 0) {
+    dst.setBigUint64(dstBase + pos * 8, src.getBigUint64(srcBase + pos * 8, true), true);
+  }
+}
+
+export function copyU32(src: DataView, srcBase: number, dst: DataView, dstBase: number, cap: number): number {
+  let sum = 0;
+  for (let pos = 0; pos < cap; pos = (pos + 1) | 0) {
+    const v = src.getUint32(srcBase + pos * 4, true);
+    dst.setUint32(dstBase + pos * 4, v, true);
+    sum = (sum + src.getInt32(srcBase + pos * 4, true)) | 0;
+  }
+  return sum;
+}
+
+const raw = new Uint8Array(256);
+const outRaw = new Uint8Array(256);
+const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+const out = new DataView(outRaw.buffer, outRaw.byteOffset, outRaw.byteLength);
+for (let i = 0; i < 32; i++) {
+  view.setBigInt64(i * 8, i < 5 ? -BigInt(i + 1) : BigInt(i * 20), true);
+}
+copyU64(view, 0, out, 0, 32);
+const u64Count = scanU64(out, 0, 32);
+const i64Count = scanI64(out, 0, 32);
+// Overlapping same-buffer copy must fall back to the slow loop cleanly.
+const overlapRaw = new Uint8Array(64);
+const ovA = new DataView(overlapRaw.buffer, 0, 48);
+const ovB = new DataView(overlapRaw.buffer, 8, 48);
+for (let i = 0; i < 6; i++) ovA.setBigUint64(i * 8, BigInt(i + 1), true);
+copyU64(ovA, 0, ovB, 0, 5);
+const overlapLast = ovB.getBigUint64(32, true);
+const u32Raw = new Uint8Array(32);
+const u32Out = new Uint8Array(32);
+const u32View = new DataView(u32Raw.buffer);
+const u32Dst = new DataView(u32Out.buffer);
+for (let i = 0; i < 8; i++) u32View.setInt32(i * 4, i - 2, true);
+const u32Sum = copyU32(u32View, 0, u32Dst, 0, 8);
+let oobName = "none";
+try {
+  scanU64(out, 0, 33);
+} catch (e) {
+  oobName = (e as Error).name;
+}
+let negName = "none";
+try {
+  scanU64(out, -8, 4);
+} catch (e) {
+  negName = (e as Error).name;
+}
+console.log(u64Count, i64Count, overlapLast.toString(), u32Sum, oobName, negName);
+`;
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-dv-linear-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    const binPath = join(dir, "main");
+    await writeFile(entry, source);
+    const llRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(llRes.ok).toBe(true);
+    const ll = await readFile(llPath, "utf8");
+    for (const name of ["scanU64", "scanI64", "copyU64", "copyU32"]) {
+      const fnBody = new RegExp(`^define [^\\n]*@sc_b?f_[^\\n(]*${name}[^]*?^}`, "m").exec(ll)![0];
+      const fast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.done\d+:$/m.exec(fnBody)![0];
+      expect(fast).not.toContain("u64.read.slow");
+      expect(fast).not.toContain("u64.write.slow");
+      expect(fast).not.toContain("bytes.number.slow");
+      expect(fast).not.toContain("@scr_bigint_dataview_");
+      expect(fast).not.toContain("scr_exc_active");
+    }
+    const binRes = await compile(entry, { outDir: dir, outPath: binPath });
+    expect(binRes.ok).toBe(true);
+    const stdout = execFileSync(binPath, [], { encoding: "utf8", timeout: 10000 }).trim();
+    // u64Count: i=0..4 are negative (unsigned > 2^63 > 100n -> 5), i=6..31 have i*20 >= 120 > 100n (26) => 31
+    // i64Count: i=0..4 are negative => 5
+    // overlapLast: ovB[i] = ovA[i] propagates 1n across all 5 slots => 1
+    // u32Sum: (-2 + -1 + 0 + 1 + 2 + 3 + 4 + 5) = 12
+    expect(stdout).toBe("31 5 1 12 RangeError RangeError");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

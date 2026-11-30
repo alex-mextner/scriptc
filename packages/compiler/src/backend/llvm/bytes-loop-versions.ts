@@ -1216,6 +1216,16 @@ function findWhileCounterAccesses(
       e.args[0]
     )
       record(e, e.args[0], clean);
+    if (
+      e.kind === "libCall" &&
+      (e.fn === "bigint.dataViewGet" || e.fn === "bigint.bufferRead") &&
+      e.args.length === 4
+    )
+      record(e, e.args[1]!, clean);
+    if (e.kind === "libCall" && e.fn === "bigint.dataViewSet" && e.args.length === 4)
+      record(e, e.args[1]!, clean);
+    if (e.kind === "libCall" && e.fn === "bigint.bufferWrite" && e.args.length === 5)
+      record(e, e.args[2]!, clean);
     if (e.kind === "logical" && e.op === "&&") {
       expr(e.left, clean);
       expr(e.right, withFacts(clean, e.left));
@@ -1897,6 +1907,7 @@ export function visitByteLoopAccess(
     const numeric = byteNumberAccess(node);
     if (numeric) {
       access?.(node, node.receiver, node.args[numeric.offsetArg]!, numeric.width);
+      scope?.(node, node.receiver, numeric.write);
       return true;
     }
     if (node.method === "get" && node.args[0]) {
@@ -1904,6 +1915,30 @@ export function visitByteLoopAccess(
       scope?.(node, node.receiver, false);
       return true;
     }
+  } else if (
+    node.kind === "libCall" &&
+    (node.fn === "bigint.dataViewGet" || node.fn === "bigint.bufferRead") &&
+    node.args.length === 4
+  ) {
+    access?.(node, node.args[0]!, node.args[1]!, 8);
+    scope?.(node, node.args[0]!, false);
+    return true;
+  } else if (
+    node.kind === "libCall" &&
+    node.fn === "bigint.dataViewSet" &&
+    node.args.length === 4
+  ) {
+    access?.(node, node.args[0]!, node.args[1]!, 8);
+    scope?.(node, node.args[0]!, true);
+    return true;
+  } else if (
+    node.kind === "libCall" &&
+    node.fn === "bigint.bufferWrite" &&
+    node.args.length === 5
+  ) {
+    access?.(node, node.args[0]!, node.args[2]!, 8);
+    scope?.(node, node.args[0]!, true);
+    return true;
   } else if (
     node.kind === "call" &&
     node.callee.startsWith("%bytes.idxOr.") &&

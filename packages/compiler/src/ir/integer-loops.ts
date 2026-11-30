@@ -492,6 +492,16 @@ export function matchIntegerCountedForLoop(
       e.args.some(counter)
     )
       useful = true;
+    if (
+      e.kind === "libCall" &&
+      (((e.fn === "bigint.dataViewGet" ||
+        e.fn === "bigint.bufferRead" ||
+        e.fn === "bigint.dataViewSet") &&
+        e.args.length === 4 &&
+        counter(e.args[1]!)) ||
+        (e.fn === "bigint.bufferWrite" && e.args.length === 5 && counter(e.args[2]!)))
+    )
+      useful = true;
     // A string read at the counter indexes with the integer directly.
     if (
       e.kind === "strIntrinsic" &&
