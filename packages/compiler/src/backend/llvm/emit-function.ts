@@ -72,6 +72,7 @@ import {
   mangleGenSpawn,
   mangleGlobal,
   mangleLocal,
+  mangleRecordStruct,
   mangleTrampoline,
 } from "../mangle.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -81,7 +82,8 @@ import type { LlValue } from "./expr-context.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
 import { findUnboxedRecordUnionLocals, type RecordUnionLayout } from "./record-union-abi.js";
 import { f64Lit } from "./common.js";
-import { RESULT_ENTRY_PREFIX } from "./record-results.js";
+import { EXPORT_INTO_SUFFIX, RESULT_ENTRY_PREFIX, resultEntryName } from "./record-results.js";
+import { SHAPE_WORD_INDEX } from "./nullable-unions.js";
 import { emitIntegerClone, emitIntegerDispatcher } from "./integer-clones.js";
 import { beginFunctionLoops, LOOPS } from "./loop-state.js";
 import { beginFunctionLanes } from "./lanes.js";
@@ -1288,6 +1290,114 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     // this function keeps and writes none of its column lists, so a binding
     // that lends them links against nothing else.
     if (emitter.columnLoans.has(fn.name)) body += entry(`"${fn.name}${COLUMN_LOAN_SUFFIX}"`);
+    if (emitter.exportIntoFunctions.has(fn.name) && fn.returnType.kind === "record") {
+      const shapeId = fn.returnType.shapeId;
+      const shape = emitter.recordShape(shapeId);
+      const struct = mangleRecordStruct(shapeId);
+      const intoName = resultEntryName(fn.name);
+      const intoBorrowed = emitter.callLifetimes.borrowed.get(intoName);
+      const intoInt32Abi = emitter.int32Abis.get(intoName);
+      const intoSymbol = intoBorrowed ? mangleBorrowedFunction(intoName) : mangleFunction(intoName);
+      // Match the ordinary export's parameter ABI (`0..n-1`) and append the
+      // caller's destination slot pointer last (`ptr %dst`). Call the i32
+      // entry of `%into.<name>` when its parameter widths are compatible.
+      const useIntoI32 =
+        intoInt32Abi !== undefined &&
+        fn.params.every(
+          (_p, i) =>
+            (!intoInt32Abi.params[i] || int32Abi?.params[i] === true) &&
+            (intoInt32Abi.uint64Params?.[i] === true) === (int32Abi?.uint64Params?.[i] === true),
+        );
+      const intoTargetSym = `${intoSymbol}${useIntoI32 ? INT32_ABI_SUFFIX : ""}`;
+      const intoExtParams = [
+        ...fn.params.map((p, index) =>
+          int32Abi?.params[index]
+            ? `i32 %a${index}`
+            : int32Abi?.uint64Params?.[index]
+              ? `i64 %a${index}`
+              : `${emitter.llType(p.type)} %a${index}`,
+        ),
+        "ptr %dst",
+      ];
+      const intoLines: string[] = [
+        // Initialize the record header to immortal (-1) and its shape number
+        // when tagged, matching the boxed record's layout.
+        `  store ${emitter.sizeType} -1, ptr %dst`,
+      ];
+      const shapeNumber = emitter.nullableUnions.shapeNumber(shapeId);
+      if (shapeNumber !== 0) {
+        intoLines.push(
+          `  %dst.shp = getelementptr inbounds %${struct}, ptr %dst, i64 0, i32 ${SHAPE_WORD_INDEX}`,
+          `  store i32 ${shapeNumber}, ptr %dst.shp`,
+        );
+      }
+      const fieldBase = emitter.nullableUnions.fieldBase(shapeId);
+      const refFields: { index: number; type: IrType }[] = [];
+      shape.fields.forEach((field, index) => {
+        if (!isRefCounted(field.type) || emitter.inlineUnions.record(field.type)) return;
+        refFields.push({ index: index + fieldBase, type: field.type });
+      });
+      const unwindRefs = refFields.length > 0 && emitter.mayThrow.has(intoName);
+      if (unwindRefs) {
+        for (const [i, f] of refFields.entries()) {
+          intoLines.push(
+            `  %dst.f${i} = getelementptr inbounds %${struct}, ptr %dst, i64 0, i32 ${f.index}`,
+            `  store ptr null, ptr %dst.f${i}`,
+          );
+        }
+      }
+      const intoArgs: string[] = [];
+      fn.params.forEach((p, index) => {
+        const isI32 = int32Abi?.params[index] === true;
+        const isU64 = int32Abi?.uint64Params?.[index] === true;
+        if (!isI32 && !isU64 && isRefCounted(p.type) && intoBorrowed?.has(index) !== true) {
+          if (emitter.llType(p.type) === "ptr") {
+            intoLines.push(
+              `  %a${index}.some = icmp ne ptr %a${index}, null`,
+              `  br i1 %a${index}.some, label %a${index}.own, label %a${index}.lent`,
+              `a${index}.own:`,
+              `  call ptr ${retainSym(emitter.shapeHost, p.type)}(ptr %a${index})`,
+              `  br label %a${index}.lent`,
+              `a${index}.lent:`,
+            );
+          }
+        }
+        if (isI32) {
+          if (useIntoI32 && intoInt32Abi?.params[index]) {
+            intoArgs.push(`i32 %a${index}`);
+          } else {
+            intoLines.push(`  %a${index}.f = sitofp i32 %a${index} to double`);
+            intoArgs.push(`double %a${index}.f`);
+          }
+        } else if (isU64) {
+          intoArgs.push(`i64 %a${index}`);
+        } else {
+          intoArgs.push(`${emitter.llType(p.type)} %a${index}`);
+        }
+      });
+      intoArgs.push("ptr %dst");
+      if (!unwindRefs) {
+        intoLines.push(`  tail call void @${intoTargetSym}(${intoArgs.join(", ")})`, `  ret void`);
+      } else {
+        intoLines.push(
+          `  call void @${intoTargetSym}(${intoArgs.join(", ")})`,
+          ...emitter.pendingTestLines("%pend"),
+          `  br i1 %pend, label %unwind, label %ok`,
+          `ok:`,
+          `  ret void`,
+          `unwind:`,
+        );
+        for (const [i, f] of refFields.entries()) {
+          intoLines.push(
+            `  %u${i} = load ptr, ptr %dst.f${i}`,
+            `  call void ${releaseSym(emitter.shapeHost, f.type)}(ptr %u${i})`,
+            `  store ptr null, ptr %dst.f${i}`,
+          );
+        }
+        intoLines.push(`  ret void`);
+      }
+      body += `\ndefine void @"${fn.name}${EXPORT_INTO_SUFFIX}"(${intoExtParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${intoLines.join("\n")}\n}`;
+    }
     // An export that returns a program class hands its caller the instance
     // with its own reference; later exports borrow it (their wrappers call
     // the borrowed body). `<export>.retire` releases that one reference, so

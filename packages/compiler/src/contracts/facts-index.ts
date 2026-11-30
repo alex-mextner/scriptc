@@ -1,6 +1,7 @@
 /* The caller's proven facts (facts.ts) bound to this build's IR. */
 
 import type { SourceLocations } from "../backend/source-locations.js";
+import { RESULT_ENTRY_PREFIX } from "../backend/result-slots.js";
 import { byteNumberAccess } from "../ir/byte-numbers.js";
 import { BYTES_ELEMENT_SIZE } from "../ir/ir.js";
 import type { IrClassDef, IrExpr, IrFunction, IrLocal, IrStmt, SrcLoc } from "../ir/ir.js";
@@ -151,8 +152,11 @@ export class FactsIndex {
     // The class declaration owns its instance method's IR binding.
     const method = this.methodNames.get(fn.name);
     if (method !== undefined) return mod.function({ ...at, names: [method], method: true }) ?? null;
-    const baseName = fn.name.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
-    const names = new Set<string>([fn.name, baseName]);
+    const rawName = fn.name.startsWith(RESULT_ENTRY_PREFIX)
+      ? fn.name.slice(RESULT_ENTRY_PREFIX.length)
+      : fn.name;
+    const baseName = rawName.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
+    const names = new Set<string>([fn.name, rawName, baseName]);
     if (fn.sourceName) names.add(fn.sourceName);
     return mod.function({ ...at, names: [...names], method: false }) ?? null;
   }

@@ -125,6 +125,12 @@ export interface FunctionFacts {
   /** The loop at `site` is a byte search `fact` describes; undefined when
    * no fact covers it or more than one could be meant. */
   byteSearch(site: LoopSite): ByteSearchFact | undefined;
+  /** Whether a kept export returning a closed record opts into an
+   * external-linkage destination-slot C-ABI entry (`<name>$scr_into`),
+   * writing the returned record directly into caller-provided record
+   * storage (matching the boxed record layout) as its final `ptr`
+   * parameter. Ineligible shapes or bodies fail closed and emit no entry. */
+  readonly exportInto?: boolean;
 }
 
 /** The facts of one source file. */

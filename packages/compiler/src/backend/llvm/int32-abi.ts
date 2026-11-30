@@ -7,6 +7,7 @@ import {
 } from "../../ir/ir.js";
 import type { Int32Slots } from "../../ir/int32-slots.js";
 import { everyStmtList } from "../../ir/traverse.js";
+import { RESULT_ENTRY_PREFIX } from "../result-slots.js";
 import type { RecordUnionLayout } from "./record-union-abi.js";
 
 /** The i32 entry of a function: which number parameters it receives as
@@ -74,10 +75,20 @@ export function findInt32Abis(mod: IrModule, slots: Int32Slots): Map<string, Int
     if (fn.async || fn.generator || fn.captures !== undefined) continue;
     const uint64Result = fn.returnType.kind === "bigint" && uint64ReturnsSet.has(fn.name);
     const uint64Params = fn.params.map(
-      (param) => param.type.kind === "bigint" && uint64ParamsSet.has(`${fn.name}\0${param.localId}`),
+      (param) =>
+        param.type.kind === "bigint" && uint64ParamsSet.has(`${fn.name}\0${param.localId}`),
     );
     const hasU64 = uint64Result || uint64Params.includes(true);
-    if (!slots.called.has(fn.name) && !hasU64 && !exportedSet.has(fn.name)) continue;
+    const origName = fn.name.startsWith(RESULT_ENTRY_PREFIX)
+      ? fn.name.slice(RESULT_ENTRY_PREFIX.length)
+      : fn.name;
+    if (
+      !slots.called.has(fn.name) &&
+      !hasU64 &&
+      !exportedSet.has(fn.name) &&
+      !exportedSet.has(origName)
+    )
+      continue;
     const ret = fn.returnType.kind === "f64" && slots.hasReturn(fn.name);
     const union = scalarUnionResult(fn, unions);
     let params = fn.params.map(

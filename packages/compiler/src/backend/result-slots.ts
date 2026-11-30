@@ -5,6 +5,11 @@ import type { IrStmt } from "../ir/ir.js";
  * (llvm/record-results.ts). */
 export const RESULT_ENTRY_PREFIX = "%into.";
 
+/** Suffix of a kept export's external-linkage destination-slot C-ABI entry:
+ * `<name>$scr_into(...params, dst)` writes the returned record directly into
+ * caller-provided record storage (emit-function.ts). */
+export const EXPORT_INTO_SUFFIX = "$scr_into";
+
 export function resultEntryName(name: string): string {
   return `${RESULT_ENTRY_PREFIX}${name}`;
 }

@@ -49,6 +49,7 @@ export interface LiteralFunction {
   readonly nonZeroDivisors?: readonly LiteralSpan[];
   readonly stepLocal?: readonly LiteralSpan[];
   readonly byteSearches?: readonly LiteralByteSearch[];
+  readonly exportInto?: boolean;
 }
 
 export interface LiteralModule {
@@ -110,6 +111,7 @@ function functionFacts(fn: LiteralFunction): FunctionFacts {
         ? { width: matches[0]!.width, tail: matches[0]!.tail }
         : undefined;
     },
+    ...(fn.exportInto === true ? { exportInto: true } : {}),
   };
 }
 

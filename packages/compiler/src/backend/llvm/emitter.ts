@@ -1836,6 +1836,8 @@ export class LlEmitter {
   readonly exportedFunctions: ReadonlySet<string>;
   /** Kept exports also emitted under their loan name (columnLoanExports). */
   readonly columnLoans: ReadonlySet<string>;
+  /** Kept exports opted into an external destination-slot entry (`<name>$scr_into`). */
+  readonly exportIntoFunctions: ReadonlySet<string>;
   readonly checkFreeFunctions: ReadonlySet<string>;
   readonly factsIndex: FactsIndex | null;
   readonly requireProofs: boolean;
@@ -3563,6 +3565,7 @@ export class LlEmitter {
       }
     }
     this.planLentRegion();
+    this.exportIntoFunctions = this.planExportIntoFunctions();
     // Arena shapes are known only now; the plan's target set is shared by
     // every host that copied the shape host, so dropping them here reaches
     // all of them.
@@ -10666,6 +10669,35 @@ export class LlEmitter {
       for (const line of lines) this.B.line(line);
       this.B.line(`store ptr ${saved}, ptr ${cur}`);
     }
+  }
+
+  /** Kept exports whose proven facts opt into an external destination-slot
+   * entry (`<name>$scr_into`) and whose record result can be written
+   * directly into caller-provided record storage. Ineligible shapes or
+   * bodies fail closed by emitting no entry. */
+  private planExportIntoFunctions(): ReadonlySet<string> {
+    const out = new Set<string>();
+    if (!this.keepExports || this.factsIndex === null) return out;
+    for (const fn of this.mod.functions) {
+      if (!this.exportedFunctions.has(fn.name)) continue;
+      if (fn.returnType.kind !== "record") continue;
+      if (!this.fnByName.has(resultEntryName(fn.name))) continue;
+      const facts = this.factsIndex.functionFor(fn);
+      if (facts?.exportInto !== true) continue;
+      const shapeId = fn.returnType.shapeId;
+      const shape = this.recordsById.get(shapeId);
+      if (
+        shape === undefined ||
+        shape.indexValue !== undefined ||
+        shape.freezable === true ||
+        this.publishedTypes?.recordGuarded(shapeId) === true ||
+        this.shapeHost.tracedShapes.has(`record:${shapeId}`) ||
+        this.shapeHost.recordViews?.partialTargets.has(shapeId) === true
+      )
+        continue;
+      out.add(fn.name);
+    }
+    return out;
   }
 
   /** The step-local sites (lent-region.ts) of the function being emitted:
