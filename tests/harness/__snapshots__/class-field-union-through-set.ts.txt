@@ -1,7 +1,7 @@
 class-field-union-through-set.ts:7:3 - error SC2009: values of type 'Bag' cannot be compiled: the union shape is supported, but its arm 'Set<Bag>' does not compile: the record shape is supported, but its member 'add(value).add' has type '(value: Bag) => Set<Bag>', which does not compile: the function shape is supported, but its parameter 'value' has type 'Bag', which does not compile
 
   6 | class Shelf {
-  7 |   top: Bag = "empty";
+  7 |   top: Bag = new URL("https://example.com");
     |   ^~~
   8 | }
 

@@ -630,3 +630,126 @@ describe("pure array-extending interfaces", () => {
     }
   });
 });
+
+describe("recursive union collection keys", () => {
+  test("compiles and runs recursive Set/Map unions including self-nested cycles, nullable set keys, and class fields", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-rec-collection-key-"));
+    try {
+      const entry = join(dir, "main.ts");
+      const exe = join(dir, "main");
+      writeFileSync(
+        entry,
+        [
+          "type Bag = string | Set<Bag>;",
+          "class Shelf {",
+          "  top: Bag = 'empty';",
+          "}",
+          "type NullSet = null | Set<NullSet>;",
+          "type AnyVal =",
+          "  | null",
+          "  | undefined",
+          "  | boolean",
+          "  | number",
+          "  | bigint",
+          "  | string",
+          "  | Uint8Array",
+          "  | AnyVal[]",
+          "  | Set<AnyVal>",
+          "  | Map<AnyVal, AnyVal>",
+          "  | { [key: string]: AnyVal };",
+          "",
+          "function runCycle(): string {",
+          "  const shelf = new Shelf();",
+          "  const selfBag = new Set<Bag>();",
+          "  selfBag.add('leaf');",
+          "  selfBag.add(selfBag);",
+          "  shelf.top = selfBag;",
+          "  const hasSelf = selfBag.has(selfBag);",
+          "  const hasLeaf = selfBag.has('leaf');",
+          "",
+          "  const ns = new Set<NullSet>();",
+          "  ns.add(null);",
+          "  ns.add(ns);",
+          "  const nsCheck = `${ns.size}:${ns.has(null)}:${ns.has(ns)}`;",
+          "",
+          "  const recMap = new Map<AnyVal, AnyVal>();",
+          "  const recSet = new Set<AnyVal>();",
+          "  recSet.add(1);",
+          "  recSet.add(2n);",
+          "  recSet.add(null);",
+          "  recSet.add(undefined);",
+          "  recSet.add(recMap);",
+          "  recMap.set('k', recSet);",
+          "  recMap.set(recSet, recMap);",
+          "  recMap.set(recMap, 'self');",
+          "  const gotSelf = recMap.get(recMap);",
+          "  const gotSelfText = typeof gotSelf === 'string' ? gotSelf : 'bad';",
+          "  const gotMap = recMap.get(recSet);",
+          "  const mapCheck = `${recMap.size}:${recSet.size}:${gotSelfText}:${gotMap === recMap}`;",
+          "",
+          "  return `${typeof shelf.top}:${hasSelf}:${hasLeaf}|${nsCheck}|${mapCheck}`;",
+          "}",
+          "console.log(runCycle());",
+        ].join("\n"),
+      );
+      const res = await compile(entry, { outDir: dir, outPath: exe, tier: "static-only" });
+      expect(
+        res.ok,
+        res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+      if (res.ok) {
+        const stdout = execFileSync(exe, [], { encoding: "utf8" }).trim();
+        expect(stdout).toBe("object:true:true|2:true:true|3:5:self:true");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses recursive Set/Map union keys when any finalized arm is outside the supported key domain", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-rec-collection-key-neg-"));
+    try {
+      const badSet = join(dir, "bad-set.ts");
+      writeFileSync(
+        badSet,
+        [
+          "type BadSet = URL | Set<BadSet>;",
+          "export function f(x: BadSet): string { return typeof x; }",
+          "console.log(f);",
+        ].join("\n"),
+      );
+      const badSetRes = await compile(badSet, {
+        outDir: dir,
+        outPath: join(dir, "bad-set.ll"),
+        outputKind: "llvm",
+        tier: "static-only",
+      });
+      expect(badSetRes.ok).toBe(false);
+      if (!badSetRes.ok) {
+        expect(badSetRes.diagnostics.some((d) => d.code === "SC2009")).toBe(true);
+      }
+
+      const badMap = join(dir, "bad-map.ts");
+      writeFileSync(
+        badMap,
+        [
+          "type BadMap = URL | Map<BadMap, number>;",
+          "export function g(x: BadMap): string { return typeof x; }",
+          "console.log(g);",
+        ].join("\n"),
+      );
+      const badMapRes = await compile(badMap, {
+        outDir: dir,
+        outPath: join(dir, "bad-map.ll"),
+        outputKind: "llvm",
+        tier: "static-only",
+      });
+      expect(badMapRes.ok).toBe(false);
+      if (!badMapRes.ok) {
+        expect(badMapRes.diagnostics.some((d) => d.code === "SC2009")).toBe(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

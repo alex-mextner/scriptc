@@ -1312,6 +1312,11 @@ export class UnionRegistry {
    * folding one-level unfoldings in). */
   private readonly recIds = new Map<ts.Type, string>();
   private readonly pendingRec = new Set<string>();
+  /** Pending recursive union placeholders provisionally accepted as a Map key
+   * or Set element while their outer union frame is still mapping. Validated
+   * against isSupportedMapKey before finalizeRecursive and cleared when the
+   * outer union frame unwinds. */
+  private readonly pendingCollectionKeys = new Set<string>();
 
   /** The union id a back-reference to an in-progress union resolves to:
    * reuses the type's persistent recursive id or mints a PLACEHOLDER
@@ -1349,6 +1354,33 @@ export class UnionRegistry {
    * known yet (its outer frame is still mapping, or failed). */
   isPendingPlaceholder(unionId: string): boolean {
     return this.pendingRec.has(unionId);
+  }
+
+  /** Records that a pending recursive union placeholder was accepted
+   * provisionally as a Map key or Set element, so its outer union frame must
+   * verify all finalized arms are supported collection keys. */
+  notePendingCollectionKey(unionId: string): void {
+    this.pendingCollectionKeys.add(unionId);
+  }
+
+  /** Whether the pending placeholder for `t` was used as a Map key or Set
+   * element during its mapping frame. */
+  hasPendingCollectionKey(t: ts.Type): boolean {
+    const id = this.recIds.get(t);
+    return id !== undefined && this.pendingCollectionKeys.has(id);
+  }
+
+  /** Clears the pending collection-key mark for `t` when its mapping frame
+   * unwinds. */
+  clearPendingCollectionKey(t: ts.Type): void {
+    const id = this.recIds.get(t);
+    if (id !== undefined) this.pendingCollectionKeys.delete(id);
+  }
+
+  /** The recursive placeholder id for `t`, if one has been minted. */
+  pendingIdFor(t: ts.Type): string | undefined {
+    const id = this.recIds.get(t);
+    return id !== undefined && this.pendingRec.has(id) ? id : undefined;
   }
 
   /** Completes a recursive placeholder with its canonical arm list and
@@ -5765,11 +5797,18 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     const args = checker.getTypeArguments(widened as ts.TypeReference);
     if (args.length !== 2) return null;
     const key = (args[0]!.flags & ts.TypeFlags.Any) !== 0 ? DYN : mapType(args[0]!, ctx);
-    if (
-      !key ||
+    if (!key) return null;
+    if (key.kind === "union" && ctx.unions.isPendingPlaceholder(key.unionId)) {
+      // Recursive union keys (`type V = string | Map<V, V>`) have no arms yet
+      // while the outer union is mapping; defer the key-domain check to
+      // finalizeRecursive so every finalized arm is validated before the union
+      // becomes visible.
+      ctx.unions.notePendingCollectionKey(key.unionId);
+    } else if (
       !isSupportedMapKey(key, key.kind === "union" ? ctx.unions.get(key.unionId)?.arms : undefined)
-    )
+    ) {
       return null;
+    }
     const value = (args[1]!.flags & ts.TypeFlags.Any) !== 0 ? DYN : mapType(args[1]!, ctx);
     if (!value || !isSupportedMapValue(value)) return null;
     return mapOf(key, value);
@@ -5788,14 +5827,17 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     const args = checker.getTypeArguments(widened as ts.TypeReference);
     if (args.length !== 1) return null;
     const elem = (args[0]!.flags & ts.TypeFlags.Any) !== 0 ? DYN : mapType(args[0]!, ctx);
-    if (
-      !elem ||
+    if (!elem) return null;
+    if (elem.kind === "union" && ctx.unions.isPendingPlaceholder(elem.unionId)) {
+      ctx.unions.notePendingCollectionKey(elem.unionId);
+    } else if (
       !isSupportedSetElem(
         elem,
         elem.kind === "union" ? ctx.unions.get(elem.unionId)?.arms : undefined,
       )
-    )
+    ) {
       return null;
+    }
     return setOf(elem);
   }
   const collectionView = mapCollectionView(widened, ctx);
@@ -8374,6 +8416,14 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         // same ts.Type answers differently per instantiation — so
         // recursive generic-open unions stay fenced.
         if (contextResolutions !== sensitivityAtEntry) return null;
+        const pendingId = unions.pendingIdFor(widened);
+        if (
+          pendingId !== undefined &&
+          unions.hasPendingCollectionKey(widened) &&
+          !isSupportedMapKey({ kind: "union", unionId: pendingId }, mergedArms)
+        ) {
+          return null;
+        }
         return {
           kind: "union",
           unionId: unions.finalizeRecursive(widened, mergedArms, discriminant),
@@ -8381,6 +8431,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       }
       return { kind: "union", unionId: unions.intern(mergedArms, discriminant) };
     } finally {
+      unions.clearPendingCollectionKey(widened);
       unions.inProgress.delete(widened);
       walkLeave(progress);
     }
