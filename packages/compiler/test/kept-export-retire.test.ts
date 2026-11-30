@@ -44,6 +44,14 @@ export function step(s: Scratch, add: number): number {
 export function reset(s: Scratch): number {
   return (s = new Scratch(1)).count;
 }
+// The same consumed argument behind the boxed record-union result wrapper:
+// the direct internal call keeps the unboxed body, the export the boxed one.
+export function resetResult(s: Scratch): { ok: true; count: number } | { ok: false } {
+  return (s = new Scratch(1)).count === 0 ? { ok: true, count: 0 } : { ok: false };
+}
+export function resetOk(s: Scratch): boolean {
+  return resetResult(s).ok;
+}
 `;
 
 /** The kept-exports object of `source`. `audited` counts its objects and
@@ -94,6 +102,11 @@ test("an export that returns a class instance has a retire export that releases 
     expect(reset![0]).toMatch(
       /call ptr @sc_retain_Scratch\(ptr %a0\)[\s\S]*call double @sc_\w+reset/,
     );
+    const boxed = /^define ptr @resetResult\(ptr %(\w+)\)[^\n]*\{[\s\S]*?^\}/m.exec(ll);
+    expect(boxed).not.toBeNull();
+    expect(boxed![0]).toMatch(
+      /call ptr @sc_retain_Scratch\(ptr %a0\)[\s\S]*call ptr @sc_\w+resetResult/,
+    );
   });
 });
 
@@ -107,6 +120,7 @@ extern int main_init(void);
 extern void *open(double cap);
 extern double step(void *s, double add);
 extern double reset(void *s);
+extern void *resetResult(void *s);
 extern void open_retire(void *s) __asm__(LABEL(__USER_LABEL_PREFIX__, "open.retire"));
 extern bool scr_exc_pending(void);
 extern void scr_exc_clear(void);
@@ -135,11 +149,17 @@ int main(void) {
   /* A call whose body consumes its argument leaves the caller's reference. */
   if (reset(a) != 0) return 17;
   if (step(a, 0) != 6012) return 18;
+  /* So does the boxed record-union wrapper. Its result is the caller's, and
+   * this host never releases it. */
+  long unreleased = scr_obj_live_count();
+  if (resetResult(a) == NULL) return 19;
+  unreleased = scr_obj_live_count() - unreleased;
+  if (step(a, 0) != 6012) return 20;
   /* Each retire releases the caller's one reference. */
   open_retire(a);
   if (step(b, 40) != 100200) return 15;
   open_retire(b);
-  if (scr_obj_live_count() != before) return 16;
+  if (scr_obj_live_count() != before + unreleased) return 16;
   printf("ok\n");
   return 0;
 }
