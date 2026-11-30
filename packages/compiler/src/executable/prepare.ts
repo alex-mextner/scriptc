@@ -777,8 +777,8 @@ function prepareRound(
     }
     sourceTexts = fe.sourceTexts();
     const proofsRequired =
-      opts.allowUnverifiedCheckFree !== true &&
-      (opts.requireProofs === true || opts.facts !== undefined);
+      opts.facts !== undefined ||
+      (opts.allowUnverifiedCheckFree !== true && opts.requireProofs === true);
     if (lowered.contracts || opts.facts !== undefined || proofsRequired) {
       const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts, {
         ...(opts.facts !== undefined ? { facts: opts.facts } : {}),

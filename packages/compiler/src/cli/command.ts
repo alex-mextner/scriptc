@@ -78,7 +78,12 @@ async function factsOption(
   } catch (error) {
     fail(`scriptc: --facts ${modulePath}: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (!(facts.identity instanceof Uint8Array) || typeof facts.module !== "function") {
+  if (
+    typeof facts !== "object" ||
+    facts === null ||
+    !(facts.identity instanceof Uint8Array) ||
+    typeof facts.module !== "function"
+  ) {
     fail(`scriptc: --facts ${modulePath}: the module did not make proven facts`);
   }
   return { facts };

@@ -390,7 +390,7 @@ export function readWord(buf: Buffer): number {
   }
 });
 
-test("open entry requirements grant nothing: no llvm.assume, no alias scopes, every bounds check stays", async () => {
+test("open entry requirements grant nothing: the body compiles as with no facts, every bounds check stays", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-open-requirements-"));
   try {
     await linkScriptcTypes(dir);
@@ -409,12 +409,12 @@ export function copyChecked(src: Uint32Array, dst: Uint32Array, n: Int32): Int32
 }
 `;
     await writeFile(entry, source);
-    const build = async (name: string, established: boolean) => {
+    const build = async (name: string, established: boolean | null) => {
       const facts = literalFacts([
         {
           path: entry,
           text: source,
-          functions: [
+          functions: established === null ? [] : [
             {
               name: "copyChecked",
               span: spanOf(source, "export function copyChecked"),
@@ -482,9 +482,9 @@ export function copyChecked(src: Uint32Array, dst: Uint32Array, n: Int32): Int32
 
     // An obligation some caller does not establish leaves the body open.
     const open = await build("open", false);
+    const none = await build("none", null);
+    expect(open).toBe(none);
     expect(open).not.toContain("call void @llvm.assume(i1");
-    expect(open).not.toContain("!alias.scope");
-    expect(open).not.toContain("!noalias");
     expect(open).toContain("bytes.index.invalid");
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -554,6 +554,310 @@ export function loadOne(buf: Uint32Array, i: Int32): CheckFree<NoThrow<Int32>> {
     expect(await refusals("unproven", false, true)).toEqual(
       expect.arrayContaining([expect.stringMatching(/requires a proven CheckFree fact/)]),
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("an access fact at another width than the compiled write keeps its bounds check", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-write-width-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `export function store(buf: Uint32Array, i: number, v: number): void {
+  buf[i] = v >>> 0;
+}
+
+export function storeWord(view: DataView, v: number): void {
+  view.setUint32(0, v, true);
+}
+`;
+    await writeFile(entry, source);
+    const build = async (name: string, elementWidth: number, wordWidth: number) => {
+      const facts = literalFacts([
+        {
+          path: entry,
+          text: source,
+          functions: [
+            {
+              name: "store",
+              span: spanOf(source, "export function store("),
+              checkFree: true,
+              accesses: [
+                {
+                  span: spanOf(source, "buf[i] = v >>> 0"),
+                  kind: "typedArraySet",
+                  receiver: "buf",
+                  width: elementWidth,
+                },
+              ],
+            },
+            {
+              name: "storeWord",
+              span: spanOf(source, "export function storeWord"),
+              checkFree: true,
+              accesses: [
+                {
+                  span: spanOf(source, "view.setUint32(0, v, true)"),
+                  kind: "dataViewSet",
+                  receiver: "view",
+                  width: wordWidth,
+                },
+              ],
+            },
+          ],
+        },
+      ]);
+      const llPath = join(dir, `${name}.ll`);
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        keepExports: true,
+        facts,
+      });
+      if (!res.ok) {
+        throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+      return readFile(llPath, "utf8");
+    };
+
+    // Control: facts at the compiled writes' own widths elide their checks.
+    const exact = await build("exact", 4, 4);
+    expect(extractFn(exact, "store")).not.toContain("bytes.index.invalid");
+    expect(extractFn(exact, "storeWord")).not.toContain("bytes.number.slow");
+
+    // The same facts at another width cover nothing: the checks stay.
+    const narrow = await build("narrow", 1, 2);
+    expect(extractFn(narrow, "store")).toContain("bytes.index.invalid");
+    expect(extractFn(narrow, "storeWord")).toContain("bytes.number.slow");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// `counts[i] ?? d` calls the %bytes.idxOr helper whatever the facts say, so the
+// fact is only visible where the read is consumed in place: `BigInt(counts[i])`.
+test("an element fact at another width keeps the checked %bytes.idxOr read behind BigInt(counts[i])", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-idxor-width-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `import type { UInt64 } from "@scriptc/types";
+
+export function widen(counts: Uint32Array, i: number): UInt64 {
+  return BigInt(counts[i]);
+}
+`;
+    await writeFile(entry, source);
+    const build = async (name: string, width: number) => {
+      const facts = literalFacts([
+        {
+          path: entry,
+          text: source,
+          functions: [
+            {
+              name: "widen",
+              span: spanOf(source, "export function widen"),
+              checkFree: true,
+              accesses: [
+                {
+                  span: spanOf(source, "counts[i]"),
+                  kind: "typedArrayGet",
+                  receiver: "counts",
+                  width,
+                },
+              ],
+            },
+          ],
+        },
+      ]);
+      const llPath = join(dir, `${name}.ll`);
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        keepExports: true,
+        facts,
+      });
+      if (!res.ok) {
+        throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+      return extractFn(await readFile(llPath, "utf8"), "widen");
+    };
+
+    // Control: at the element's own width the read is a plain load.
+    const exact = await build("exact", 4);
+    expect(exact).not.toMatch(/_bytes_idxOr_/);
+    expect(exact).not.toContain("bigint_scalar");
+
+    // At another width the checked read through the helper stays.
+    const narrow = await build("narrow", 1);
+    expect(narrow).toMatch(/_bytes_idxOr_/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a bulk copy takes no element fact: dst.set(src, off) keeps its checked fallback", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-set-from-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `import type { Int32 } from "@scriptc/types";
+
+export function copyWithSet(dst: Uint32Array, src: Uint32Array, off: Int32): Int32 {
+  dst.set(src, off);
+  return dst[off]! | 0;
+}
+`;
+    await writeFile(entry, source);
+    const build = async (name: string, stated: boolean) => {
+      const facts = literalFacts([
+        {
+          path: entry,
+          text: source,
+          functions: [
+            {
+              name: "copyWithSet",
+              span: spanOf(source, "export function copyWithSet"),
+              checkFree: true,
+              accesses: stated
+                ? [
+                    {
+                      span: spanOf(source, "dst.set(src, off)"),
+                      kind: "typedArraySet",
+                      receiver: "dst",
+                      width: 4,
+                    },
+                  ]
+                : [],
+            },
+          ],
+        },
+      ]);
+      const llPath = join(dir, `${name}.ll`);
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        keepExports: true,
+        facts,
+      });
+      if (!res.ok) {
+        throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+      return extractFn(await readFile(llPath, "utf8"), "copyWithSet");
+    };
+
+    // An element's fact on the copy's exact span, at the element's width, grants nothing.
+    const stated = await build("stated", true);
+    expect(stated).toContain("bytes.set.fast");
+    expect(stated).toContain("@scr_bytes_set_from");
+    expect(stated).toBe(await build("unstated", false));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a nonZero fact on a literal zero divisor is contradicted: the division keeps its guard", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-zero-divisor-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `import type { UInt64 } from "@scriptc/types";
+
+export function div(a: UInt64): UInt64 {
+  return a / 0n;
+}
+`;
+    await writeFile(entry, source);
+    const facts = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "div",
+            span: spanOf(source, "export function div"),
+            checkFree: true,
+            nonZeroDivisors: [spanOf(source, "a / 0n")],
+          },
+        ],
+      },
+    ]);
+    const llPath = join(dir, "main.ll");
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts,
+    });
+    if (!res.ok) throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    expect(extractFn(await readFile(llPath, "utf8"), "div")).toContain("u64.divzero");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("a DataView offset proven in bounds reads where ToIndex reads", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-dataview-toindex-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `/** @checkfree */
+export function at(v: DataView, o: number): number {
+  return v.getUint8(o);
+}
+const view = new DataView(new ArrayBuffer(8));
+for (let i = 0; i < 8; i++) view.setUint8(i, 10 + i);
+console.log(at(view, NaN), at(view, 4.5), at(view, -0));
+`;
+    await writeFile(entry, source);
+    const facts = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "at",
+            span: spanOf(source, "export function at"),
+            checkFree: true,
+            accesses: [
+              {
+                span: spanOf(source, "v.getUint8(o)"),
+                kind: "dataViewGet",
+                receiver: "v",
+                width: 1,
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+
+    // NaN reads offset 0, 4.5 reads offset 4, -0 reads offset 0: ToIndex, as in Node.
+    const outPath = join(dir, "out");
+    const built = await compile(entry, { outDir: dir, outPath, facts, requireProofs: true });
+    if (!built.ok) {
+      throw new Error(built.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const expected = execFileSync(process.execPath, [entry], { encoding: "utf8" });
+    expect(expected).toBe("10 14 10\n");
+    expect(execFileSync(outPath, { encoding: "utf8" })).toBe(expected);
+
+    // The proven access drops its bounds check and keeps the NaN normalisation.
+    const llPath = join(dir, "main.ll");
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts,
+    });
+    if (!res.ok) throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const body = extractFn(await readFile(llPath, "utf8"), "at");
+    expect(body).not.toContain("bytes.number.slow");
+    expect(body).toContain("fcmp uno");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -641,7 +945,6 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
       kind: "typedArrayGet",
       width: 4,
       receiver: "buf",
-      indexRange: { min: 0, max: 1024 },
     };
     const mismatchedReceiver: LiteralAccess = {
       span: spanOf(source, "buf[j]"),
@@ -675,7 +978,6 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
       kind: "typedArrayGet",
       width: 4,
       receiver: "buf",
-      indexRange: { min: 0, max: 1024 },
     };
     const llFullPath = join(dir, "full.ll");
     const fullRes = await compile(entry, {
@@ -1572,7 +1874,6 @@ export function readOne(buf: Uint32Array, i: Int32): Int32 {
                 kind: "typedArrayGet",
                 width: 4,
                 receiver: "buf",
-                indexRange: { min: 0, max: 1024 },
               },
             ],
           },
@@ -1659,7 +1960,7 @@ define i32 @caller(ptr %buf) {
   }
 });
 
-test("facts disjointParams emit LLVM !alias.scope / !noalias metadata and facts indexRange keep unproven offsets integer", async () => {
+test("facts disjointParams emit LLVM !alias.scope / !noalias metadata", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-proof-disjoint-"));
   try {
     await linkScriptcTypes(dir);
@@ -1688,21 +1989,18 @@ test("facts disjointParams emit LLVM !alias.scope / !noalias metadata and facts 
                 kind: "typedArraySet",
                 width: 4,
                 receiver: "dst",
-                indexRange: { min: 0, max: 1024 },
               },
               {
                 span: spanOf(source, "dst[idx]"),
                 kind: "typedArrayGet",
                 width: 4,
                 receiver: "dst",
-                indexRange: { min: 0, max: 1024 },
               },
               {
                 span: spanOf(source, "src[idx]"),
                 kind: "typedArrayGet",
                 width: 4,
                 receiver: "src",
-                indexRange: { min: 0, max: 1024 },
               },
             ],
           },
@@ -1726,8 +2024,6 @@ test("facts disjointParams emit LLVM !alias.scope / !noalias metadata and facts 
     expect(body).toContain("call void @llvm.experimental.noalias.scope.decl");
     expect(body).toMatch(/load i32, ptr %\w+, align 1[^\n]*!alias\.scope[^\n]*!noalias/);
     expect(body).toMatch(/store i32 %\w+, ptr %\w+, align 1[^\n]*!alias\.scope[^\n]*!noalias/);
-    // Attested indexRange keeps offsets exact without runtime bounds checks
-    expect(body).not.toContain("bytes.index.invalid");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1824,28 +2120,24 @@ export function keepRealDataIntersection(v: { x: number } & { extra: number }): 
         kind: "dataViewGet",
         width: 4,
         receiver: "src",
-        indexRange: { min: 0, max: 0 },
       },
       {
         span: spanOf(source, "src.getUint32(4, true)"),
         kind: "dataViewGet",
         width: 4,
         receiver: "src",
-        indexRange: { min: 4, max: 4 },
       },
       {
         span: spanOf(source, "dst.setUint32(0, w0, true)"),
         kind: "dataViewSet",
         width: 4,
         receiver: "dst",
-        indexRange: { min: 0, max: 0 },
       },
       {
         span: spanOf(source, "dst.setUint32(4, w1, true)"),
         kind: "dataViewSet",
         width: 4,
         receiver: "dst",
-        indexRange: { min: 4, max: 4 },
       },
     ];
 

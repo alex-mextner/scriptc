@@ -371,12 +371,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     fnFacts !== null && emitter.factsIndex !== null
       ? emitter.factsIndex.attestedNonZeroDivisors(numericFn, fnFacts)
       : new Set();
-  const rangeFacts = analyzeIntegerRangeFacts(
-    numericFn,
-    attested !== null && attested.indexRanges.size > 0
-      ? { ...slotFacts, exprRanges: attested.indexRanges }
-      : slotFacts,
-  );
+  const rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
   emitter.integerRanges = rangeFacts.ranges;
   emitter.finiteU32Inputs = rangeFacts.finiteU32Inputs;
   emitter.integerLoopRanges = rangeFacts.loopRanges;
@@ -399,7 +394,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       numericFn,
       emitter.integerRanges,
       emitter.mod.bytesHeadersMutable === true,
-      attested?.nodes,
+      attested ?? undefined,
     );
   } else {
     emitter.bytesBounds = emitter.currentCheckFree

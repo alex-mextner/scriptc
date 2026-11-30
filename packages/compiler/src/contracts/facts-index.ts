@@ -2,7 +2,6 @@
 
 import type { SourceLocations } from "../backend/source-locations.js";
 import { byteNumberAccess } from "../ir/byte-numbers.js";
-import type { IntegerRange } from "../ir/integer-ranges.js";
 import { BYTES_ELEMENT_SIZE } from "../ir/ir.js";
 import type { IrClassDef, IrExpr, IrFunction, IrStmt, SrcLoc } from "../ir/ir.js";
 import { everyStmtList } from "../ir/traverse.js";
@@ -58,6 +57,18 @@ function wellFormed(fact: EntryFact): boolean {
   );
 }
 
+/** Whether `e` is a BigInt literal zero (`0n`, `-0n`): a divisor the IR
+ * knows is zero contradicts any fact that it is not. */
+function zeroBigIntLiteral(e: IrExpr | undefined): boolean {
+  if (e?.kind === "libCall" && e.fn === "bigint.neg" && e.args.length === 1)
+    return zeroBigIntLiteral(e.args[0]);
+  if (e?.kind !== "libCall" || e.fn !== "bigint.parse" || e.args[0]?.kind !== "strLit") return false;
+  try {
+    return BigInt(e.args[0].value) === 0n;
+  } catch {
+    return false;
+  }
+}
 /** The bytes one access of `recv`'s element reads or writes; 0 for a
  * receiver that is no TypedArray, which no fact covers. */
 function elementWidth(recv: IrExpr | undefined): number {
@@ -140,14 +151,10 @@ export class FactsIndex {
   }
 
   /** Every TypedArray / DataView / Buffer access node in `fn` the facts
-   * prove in bounds, with the proven range of each index expression. */
-  attestedAccesses(
-    fn: IrFunction,
-    facts: FunctionFacts,
-  ): { nodes: Set<IrExpr | IrStmt>; indexRanges: Map<IrExpr, IntegerRange> } {
+   * prove in bounds. */
+  attestedAccesses(fn: IrFunction, facts: FunctionFacts): Set<IrExpr | IrStmt> {
     const nodes = new Set<IrExpr | IrStmt>();
-    const indexRanges = new Map<IrExpr, IntegerRange>();
-    if (fn.async || fn.generator || !spendable(facts)) return { nodes, indexRanges };
+    if (fn.async || fn.generator || !spendable(facts)) return nodes;
 
     const localNames = new Map<string, string>();
     for (const l of fn.locals) localNames.set(l.id, l.name);
@@ -171,39 +178,12 @@ export class FactsIndex {
       recv: IrExpr | undefined,
       kind: AccessKind,
       width: number,
-      indexExpr: IrExpr | undefined,
       statement = false,
     ): void => {
       const receiver = receiverNames(recv);
       if (receiver.length === 0) return;
-      const fact = facts.inBounds({
-        ...this.bytesOf(loc),
-        kind,
-        width,
-        receiver,
-        statement,
-      });
-      if (fact === undefined) return;
-      // A range that is not an integer interval proves nothing: the check stays.
-      const range = fact.index;
-      if (
-        range !== undefined &&
-        (!Number.isSafeInteger(range.min) ||
-          !Number.isSafeInteger(range.max) ||
-          range.min > range.max)
-      )
-        return;
-      nodes.add(node);
-      if (indexExpr === undefined || fact.index === undefined) return;
-      const prev = indexRanges.get(indexExpr);
-      const next = fact.index;
-      if (prev === undefined) {
-        indexRanges.set(indexExpr, { min: next.min, max: next.max });
-      } else {
-        const min = Math.max(prev.min, next.min);
-        const max = Math.min(prev.max, next.max);
-        if (min <= max) indexRanges.set(indexExpr, { min, max });
-      }
+      if (facts.inBounds({ ...this.bytesOf(loc), kind, width, receiver, statement }))
+        nodes.add(node);
     };
 
     everyStmtList(fn.body, {
@@ -212,7 +192,7 @@ export class FactsIndex {
           const bn = byteNumberAccess(e);
           // A bulk copy (setFrom) takes no fact: an element's proof does not cover it.
           if (e.method === "get") {
-            prove(e, e.loc, e.receiver, "typedArrayGet", elementWidth(e.receiver), e.args[0]);
+            prove(e, e.loc, e.receiver, "typedArrayGet", elementWidth(e.receiver));
           } else if (bn !== null) {
             const kind: AccessKind = bn.write
               ? bn.dataView
@@ -221,30 +201,26 @@ export class FactsIndex {
               : bn.dataView
                 ? "dataViewGet"
                 : "bufferRead";
-            prove(e, e.loc, e.receiver, kind, bn.width, e.args[bn.offsetArg]);
+            prove(e, e.loc, e.receiver, kind, bn.width);
           }
         } else if (e.kind === "call" && e.callee.startsWith("%bytes.idxOr.")) {
-          prove(e, e.loc, e.args[0], "typedArrayGet", elementWidth(e.args[0]), e.args[1]);
+          prove(e, e.loc, e.args[0], "typedArrayGet", elementWidth(e.args[0]));
         } else if (e.kind === "libCall") {
-          if (e.fn === "bigint.dataViewGet")
-            prove(e, e.loc, e.args[0], "dataViewGet", 8, e.args[1]);
-          else if (e.fn === "bigint.bufferRead")
-            prove(e, e.loc, e.args[0], "bufferRead", 8, e.args[1]);
-          else if (e.fn === "bigint.dataViewSet")
-            prove(e, e.loc, e.args[0], "dataViewSet", 8, e.args[1]);
-          else if (e.fn === "bigint.bufferWrite")
-            prove(e, e.loc, e.args[0], "bufferWrite", 8, e.args[2]);
+          if (e.fn === "bigint.dataViewGet") prove(e, e.loc, e.args[0], "dataViewGet", 8);
+          else if (e.fn === "bigint.bufferRead") prove(e, e.loc, e.args[0], "bufferRead", 8);
+          else if (e.fn === "bigint.dataViewSet") prove(e, e.loc, e.args[0], "dataViewSet", 8);
+          else if (e.fn === "bigint.bufferWrite") prove(e, e.loc, e.args[0], "bufferWrite", 8);
         }
         return true;
       },
       stmt: (s) => {
         if (s.kind === "bytesSet")
-          prove(s, s.loc, s.arr, "typedArraySet", elementWidth(s.arr), s.index, true);
+          prove(s, s.loc, s.arr, "typedArraySet", elementWidth(s.arr), true);
         return true;
       },
     });
 
-    return { nodes, indexRanges };
+    return nodes;
   }
 
   /** Every `bigint.div` / `bigint.mod` node of `fn` whose divisor the facts
@@ -258,6 +234,7 @@ export class FactsIndex {
           e.kind === "libCall" &&
           (e.fn === "bigint.div" || e.fn === "bigint.mod") &&
           e.args.length === 2 &&
+          !zeroBigIntLiteral(e.args[1]) &&
           (facts.nonZero(this.bytesOf(e.loc)) || facts.nonZero(this.bytesOf(e.args[1]!.loc)))
         )
           out.add(e);

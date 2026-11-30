@@ -12,7 +12,7 @@
  * wrong.
  *
  * Whether the region can hold the object is the backend's question, not
- * the certificate's: a layout it cannot hold keeps the heap
+ * the facts': a layout it cannot hold keeps the heap
  * (LlEmitter.lentRecord, lentClass). */
 import type { IrExpr, IrFunction } from "../ir/ir.js";
 import { storeOf, storeTarget } from "../backend/llvm/region-groups.js";

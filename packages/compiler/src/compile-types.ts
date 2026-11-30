@@ -175,13 +175,13 @@ export interface CompileBaseOptions {
   artifactOrigins?: boolean;
   /** The caller's proven facts (contracts/facts.ts): checks are dropped
    * only where they cover the site and the IR does not contradict them.
-   * Implies `requireProofs: true` unless `allowUnverifiedCheckFree: true`. */
+   * Implies `requireProofs: true`, whatever `allowUnverifiedCheckFree` says. */
   facts?: ProvenFacts;
   /** `--require-proofs`: refuse any `@checkfree` / `CheckFree<T>` function
    * the facts do not prove CheckFree, with SC7005. */
   requireProofs?: boolean;
-  /** Explicit opt-out allowing unverified `@checkfree` annotations without a
-   * proof certificate. */
+  /** Explicit opt-out allowing unverified `@checkfree` annotations when no
+   * facts are given. */
   allowUnverifiedCheckFree?: boolean;
 }
 

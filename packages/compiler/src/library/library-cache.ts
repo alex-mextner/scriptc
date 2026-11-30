@@ -104,7 +104,7 @@ export interface EarlyLibraryCacheOptions {
    * frontend classification. */
   nodeVersion: string;
   implementation: string;
-  /** A certificate hash, or "none" when --require-proofs has no certificate. */
+  /** The digest of the facts' identity, or "none" when --require-proofs has no facts. */
   proofs?: string;
 }
 

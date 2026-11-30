@@ -270,8 +270,8 @@ export interface IntegerSlotFacts {
    * always throws yields no value. Only modules with int32 array candidates
    * (ir/int32-arrays.ts) set it, so no other program's ranges change. */
   narrowedReads?: boolean;
-  /** Proven integer ranges of index expressions from the caller's facts
-   * (contracts/facts.ts AccessFact.index), keyed by index expression node. */
+  /** Integer ranges of expression nodes another analysis proved
+   * (contracts/check.ts), keyed by expression node. */
   exprRanges?: ReadonlyMap<IrExpr, IntegerRange>;
 }
 

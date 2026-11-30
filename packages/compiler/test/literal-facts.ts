@@ -3,7 +3,6 @@
  * whose text differs is refused, as a provider refuses facts proven on
  * other text. */
 import type {
-  AccessFact,
   AccessKind,
   EntryRequirements,
   FunctionFacts,
@@ -24,7 +23,6 @@ export interface LiteralAccess {
   readonly kind: AccessKind;
   readonly receiver: string;
   readonly width: number;
-  readonly indexRange?: { readonly min: number; readonly max: number };
 }
 
 export interface LiteralFunction {
@@ -68,8 +66,8 @@ function functionFacts(fn: LiteralFunction): FunctionFacts {
     checkFree: fn.checkFree === true,
     requirements: fn.requirements ?? null,
     disjointParams: fn.disjointParams ?? [],
-    inBounds(site): AccessFact | undefined {
-      let matched: LiteralAccess | undefined;
+    inBounds(site): boolean {
+      let matched = false;
       for (const a of accesses) {
         if (a.kind !== site.kind || a.width !== site.width) continue;
         if (!site.receiver.includes(a.receiver)) continue;
@@ -77,11 +75,10 @@ function functionFacts(fn: LiteralFunction): FunctionFacts {
           same(a.span, site) ||
           (site.statement && a.span.startByte === site.startByte && a.span.endByte <= site.endByte);
         if (!covers) continue;
-        if (matched !== undefined) return undefined;
-        matched = a;
+        if (matched) return false;
+        matched = true;
       }
-      if (matched === undefined) return undefined;
-      return matched.indexRange === undefined ? {} : { index: matched.indexRange };
+      return matched;
     },
     nonZero: (site) => (fn.nonZeroDivisors ?? []).some((span) => same(span, site)),
     stepLocal: (site) => (fn.stepLocal ?? []).some((span) => same(span, site)),

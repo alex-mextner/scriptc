@@ -19,10 +19,13 @@ export interface FunctionSite extends SourceBytes {
   /** 1-based line and column of the declaration's start. */
   readonly line: number;
   readonly col: number;
-  /** The names the declaration is known by in source. A class's own method
-   * is known only by `Class.method` and binds only by its exact bytes: a
-   * generated helper or an inherited slot never takes the declaring method's
-   * facts. */
+  /** The names the declaration is known by in source. A provider binds a
+   * function by its exact bytes (or, failing those, its exact start), and
+   * uses the names only to tell apart declarations there: a nested callback
+   * is known by its parent's name too, but has its own span, parameters and
+   * facts. A class's own method is known only by `Class.method` and binds
+   * only by its exact bytes: a generated helper or an inherited slot never
+   * takes the declaring method's facts. */
   readonly names: readonly string[];
   readonly method: boolean;
 }
@@ -50,12 +53,6 @@ export interface AccessSite extends SourceBytes {
   /** The site is a whole assignment statement (`a[i] = v`): a fact on its
    * target, which starts at `startByte` and ends within it, covers it. */
   readonly statement: boolean;
-}
-
-/** A proven in-bounds access. `index` is the proven range of the index or
- * offset operand, when one was proven. */
-export interface AccessFact {
-  readonly index?: { readonly min: number; readonly max: number };
 }
 
 /** A caller obligation a function's body assumes at entry. `nonNeg`: the
@@ -89,13 +86,15 @@ export interface FunctionFacts {
   readonly checkFree: boolean;
   /** What the body assumes of its callers; null when it assumes nothing. A
    * body whose obligations are not established is open: none of its facts
-   * grant anything and every check stays. */
+   * grant anything and every check stays, except `stepLocal`, which says how
+   * a value escapes and never rests on what a caller establishes. */
   readonly requirements: EntryRequirements | null;
   /** Pairs of parameter indices proven not to overlap in memory. */
   readonly disjointParams: readonly (readonly [number, number])[];
-  /** The proof of one access, or undefined when there is none or more than
-   * one fact could be meant. */
-  inBounds(site: AccessSite): AccessFact | undefined;
+  /** The access at `site` is proven in bounds; false when no fact covers it
+   * or more than one could be meant. The proof bounds the access, not its
+   * operand: an offset proven in bounds after ToIndex may be 4.5 or -0. */
+  inBounds(site: AccessSite): boolean;
   /** The divisor at `site` is proven non-zero. */
   nonZero(site: SourceBytes): boolean;
   /** The allocation at `site` (an object literal, a `new`) is proven

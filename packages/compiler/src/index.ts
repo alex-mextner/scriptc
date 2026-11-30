@@ -248,7 +248,6 @@ import { compilerImplementationIdentity } from "./library/compiler-self-identity
 import { contentDigest } from "./native/cache.js";
 export { blake3Hex } from "./blake3.js";
 export type {
-  AccessFact,
   AccessKind,
   AccessSite,
   EntryFact,
@@ -2300,8 +2299,8 @@ async function compileTracked(
   let proofsCacheKey: { hash: string; requireProofs: boolean } | undefined;
   if (opts.facts !== undefined || opts.requireProofs === true) {
     const requireProofs =
-      opts.allowUnverifiedCheckFree !== true &&
-      (opts.requireProofs === true || opts.facts !== undefined);
+      opts.facts !== undefined ||
+      (opts.allowUnverifiedCheckFree !== true && opts.requireProofs === true);
     proofsCacheKey = {
       hash: opts.facts !== undefined ? contentDigest(opts.facts.identity) : "none",
       requireProofs,

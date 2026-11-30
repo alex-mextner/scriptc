@@ -559,7 +559,7 @@ export function computeMayThrow(
               fn,
               getFnRanges(),
               mod.bytesHeadersMutable === true,
-              fnFacts ? options.facts.attestedAccesses(fn, fnFacts).nodes : undefined,
+              fnFacts ? options.facts.attestedAccesses(fn, fnFacts) : undefined,
             );
             if (!strictBounds.has(rec)) f.throws = true;
             break;

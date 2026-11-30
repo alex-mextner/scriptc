@@ -28,6 +28,7 @@ import { bytesElementAlias, bytesHeaderAlias } from "./bytes-alias.js";
 import type { LibCallExpr, LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { alwaysExactInteger, exactInteger, widenInteger } from "./integer-values.js";
 import { f64Lit } from "./common.js";
+import { provenOffsetIndex } from "./byte-numbers.js";
 import { emitUnboxedUInt64Get, isUnboxedUInt64Get } from "./record-union-abi.js";
 import { mangleLocal } from "../mangle.js";
 
@@ -543,14 +544,7 @@ function emitBytesReadU64(host: LlvmEmitterContext, e: LibCallExpr): string | nu
     }
   };
   if ((integer !== null || host.currentCheckFree) && host.bytesBounds.has(e)) {
-    const wide = integer
-      ? widenInteger(host, integer)
-      : (off.nanInteger ??
-        (() => {
-          const t = B.tmp();
-          B.line(`${t} = fptosi double ${off.name} to i64`);
-          return t;
-        })());
+    const wide = integer ? widenInteger(host, integer) : provenOffsetIndex(host, off);
     const idx = size === "i64" ? wide : B.tmp();
     if (size !== "i64") B.line(`${idx} = trunc i64 ${wide} to ${size}`);
     return emitLoad64(idx);
@@ -960,14 +954,7 @@ function emitBytesWriteU64(host: LlvmEmitterContext, e: LibCallExpr): LlValue | 
     }
   };
   if ((integer !== null || host.currentCheckFree) && host.bytesBounds.has(e)) {
-    const wide = integer
-      ? widenInteger(host, integer)
-      : (off.nanInteger ??
-        (() => {
-          const t = B.tmp();
-          B.line(`${t} = fptosi double ${off.name} to i64`);
-          return t;
-        })());
+    const wide = integer ? widenInteger(host, integer) : provenOffsetIndex(host, off);
     const idx = size === "i64" ? wide : B.tmp();
     if (size !== "i64") B.line(`${idx} = trunc i64 ${wide} to ${size}`);
     emitStore64(idx);

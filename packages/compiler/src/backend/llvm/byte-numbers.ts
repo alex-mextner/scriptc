@@ -9,6 +9,26 @@ import { emitBytesHeaderLength } from "./expr-bytes.js";
 
 /** Supported LLVM targets are little-endian. All memory accesses use align
  * 1: Buffer fields and DataView windows can start at arbitrary byte offsets. */
+/** The index a number offset proven in bounds reads at, as ToIndex reads it:
+ * NaN reads at 0 and a fraction truncates toward zero (an offset proven in
+ * bounds is never negative or infinite). A bare fptosi would make NaN
+ * poison. */
+export function provenOffsetIndex(host: LlvmEmitterContext, offset: LlValue): string {
+  const B = host.B;
+  if (offset.nanInteger !== undefined) {
+    if (offset.ordered === undefined || offset.ordered === "true") return offset.nanInteger;
+    const t = B.tmp();
+    B.line(`${t} = select i1 ${offset.ordered}, i64 ${offset.nanInteger}, i64 0`);
+    return t;
+  }
+  const nan = B.tmp(),
+    zeroed = B.tmp(),
+    t = B.tmp();
+  B.line(`${nan} = fcmp uno double ${offset.name}, ${offset.name}`);
+  B.line(`${zeroed} = select i1 ${nan}, double ${f64Lit(0)}, double ${offset.name}`);
+  B.line(`${t} = fptosi double ${zeroed} to i64`);
+  return t;
+}
 function endianBits(host: LlvmEmitterContext, raw: string, width: number, little: string): string {
   if (width === 1 || little === "true") return raw;
   const B = host.B,
@@ -94,14 +114,7 @@ function emitByteNumberScoped(
     fits: string,
     room = "true";
   if (provenOffset) {
-    const wide = integer
-      ? widenInteger(host, integer)
-      : (offset.nanInteger ??
-        (() => {
-          const t = B.tmp();
-          B.line(`${t} = fptosi double ${offset.name} to i64`);
-          return t;
-        })());
+    const wide = integer ? widenInteger(host, integer) : provenOffsetIndex(host, offset);
     index = size === "i64" ? wide : B.tmp();
     if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
     fits = "true";
