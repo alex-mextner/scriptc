@@ -39,11 +39,13 @@ test("a file the build carries no text for is read once through the loader", () 
     line: 2,
     column: 1,
   });
-  // The table is built once per file.
+  // The table and loaded text are cached once per file.
+  expect(sources.text("late.ts")).toBe(text);
   expect(sources.position({ file: "late.ts", start: text.indexOf("gamma"), end: 0 })?.line).toBe(3);
   expect(reads).toEqual(["late.ts"]);
-  // A file that cannot be read has no positions, and is not read again.
+  // A file that cannot be read has no positions or text, and is not read again.
   expect(sources.position({ file: "gone.ts", start: 0, end: 0 })).toBeNull();
+  expect(sources.text("gone.ts")).toBeUndefined();
   expect(sources.position({ file: "gone.ts", start: 0, end: 0 })).toBeNull();
   expect(reads).toEqual(["late.ts", "gone.ts"]);
   // Text the build carries is never loaded twice from disk.
@@ -51,6 +53,7 @@ test("a file the build carries no text for is read once through the loader", () 
     reads.push(file);
     return "nope";
   });
+  expect(carried.text("main.ts")).toBe("one\ntwo");
   expect(carried.position({ file: "main.ts", start: 4, end: 7 })?.line).toBe(2);
   expect(reads).toEqual(["late.ts", "gone.ts"]);
 });

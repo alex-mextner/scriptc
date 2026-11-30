@@ -48,6 +48,9 @@ export class SourceLocations {
   /** null: the file has no text, so its locations have no position. Built on
    * a file's first position. */
   private readonly starts = new Map<string, number[] | null>();
+  /** null: `load` returned no text for the file. Cached on first read so both
+   * `text` and `position` read an on-disk source at most once. */
+  private readonly loaded = new Map<string, string | null>();
   private readonly written = new Map<string, IrWrittenSource>();
 
   constructor(
@@ -67,7 +70,15 @@ export class SourceLocations {
 
   /** The text `file`'s spans (span) are offsets of. */
   text(file: string): string | undefined {
-    return this.written.get(file)?.text ?? this.sources.get(file);
+    const carried = this.written.get(file)?.text ?? this.sources.get(file);
+    if (carried !== undefined) return carried;
+    if (this.load === undefined) return undefined;
+    let text = this.loaded.get(file);
+    if (text === undefined) {
+      text = this.load(file) ?? null;
+      this.loaded.set(file, text);
+    }
+    return text ?? undefined;
   }
 
   /** `loc` as offsets of its file as written. */
@@ -84,7 +95,7 @@ export class SourceLocations {
   private startsOf(file: string): number[] | null {
     let starts = this.starts.get(file);
     if (starts === undefined) {
-      const text = this.text(file) ?? this.load?.(file);
+      const text = this.text(file);
       starts = text === undefined ? null : lineStarts(text);
       this.starts.set(file, starts);
     }

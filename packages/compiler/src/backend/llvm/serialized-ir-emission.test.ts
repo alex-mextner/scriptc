@@ -1,5 +1,5 @@
 import { inlineRcOption } from "./shapes.js";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -38,6 +38,10 @@ test("sort-heavy programs emit equal LLVM from memory and from serialized IR", a
         expect(ir.ok, label).toBe(true);
         const emitted = emitLlvmModuleSource(deserializeModule(readFileSync(irPath, "utf8")), {
           targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+          positionSources: new Map(),
+          positionSourceLoader: (file) =>
+            existsSync(file) ? readFileSync(file, "utf8") : undefined,
+          sourceOrigins: true,
           pointerBits: 64,
           wasi: false,
           runtimeAbiMarker: false,
