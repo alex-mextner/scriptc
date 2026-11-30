@@ -39,6 +39,11 @@ export function step(s: Scratch, add: number): number {
   s.lanes[0] = (s.lanes[0] + add * 2) >>> 0;
   return s.count * 1000 + s.lanes[0];
 }
+// A body that rebinds its parameter in an expression consumes it: its
+// caller's reference must survive the call all the same.
+export function reset(s: Scratch): number {
+  return (s = new Scratch(1)).count;
+}
 `;
 
 /** The kept-exports object of `source`. `audited` counts its objects and
@@ -83,6 +88,12 @@ test("an export that returns a class instance has a retire export that releases 
     const retire = /^define void @"open\.retire"\(ptr %(\w+)\)[^\n]*\{[\s\S]*?^\}/m.exec(ll);
     expect(retire).not.toBeNull();
     expect(retire![0]).toMatch(/call void @sc_release_Scratch\(ptr %/);
+    // A body that consumes its argument gets a reference of the wrapper's.
+    const reset = /^define double @reset\(ptr %(\w+)\)[^\n]*\{[\s\S]*?^\}/m.exec(ll);
+    expect(reset).not.toBeNull();
+    expect(reset![0]).toMatch(
+      /call ptr @sc_retain_Scratch\(ptr %a0\)[\s\S]*call double @sc_\w+reset/,
+    );
   });
 });
 
@@ -95,6 +106,7 @@ const HARNESS = String.raw`#include <stdbool.h>
 extern int main_init(void);
 extern void *open(double cap);
 extern double step(void *s, double add);
+extern double reset(void *s);
 extern void open_retire(void *s) __asm__(LABEL(__USER_LABEL_PREFIX__, "open.retire"));
 extern bool scr_exc_pending(void);
 extern void scr_exc_clear(void);
@@ -120,6 +132,9 @@ int main(void) {
   if (refused != NULL || !scr_exc_pending()) return 13;
   scr_exc_clear();
   if (scr_obj_live_count() != held) return 14;
+  /* A call whose body consumes its argument leaves the caller's reference. */
+  if (reset(a) != 0) return 17;
+  if (step(a, 0) != 6012) return 18;
   /* Each retire releases the caller's one reference. */
   open_retire(a);
   if (step(b, 40) != 100200) return 15;
