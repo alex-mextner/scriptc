@@ -1371,8 +1371,9 @@ export interface LowerOptions {
    * libExportUnit), so a re-exported function seeds the unit of the module
    * that declares it. */
   libRoots?: readonly string[];
-  /** `--keep-exports`: seed reachability with every entry-module `export function`
-   * and record their IR function names on `IrModule.exportedFunctions`. */
+  /** `--keep-exports`: seed reachability with every entry-module runtime
+   * function export (including re-exports) and record their IR function names
+   * on `IrModule.exportedFunctions`. */
   keepExports?: boolean;
   /** `--thread-instances`: the kept-export module is thread-instanced
    * (`IrModule.threadInstances`). */
@@ -2064,27 +2065,8 @@ function lowerToIrWithIslands(
   let pushDownAborted = false;
   let reachable: Set<string>;
   let result: LowerResult;
-  const exportedRootNames: string[] = [];
-  if (options.keepExports === true) {
-    for (const st of entry.statements.nodes) {
-      if (
-        ts.isFunctionDeclaration(st) &&
-        st.name !== undefined &&
-        st.body !== undefined &&
-        ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) === true
-      ) {
-        exportedRootNames.push(st.name.text);
-      } else if (
-        ts.isExportDeclaration(st) &&
-        st.exportClause !== undefined &&
-        ts.isNamedExports(st.exportClause)
-      ) {
-        for (const spec of st.exportClause.elements.nodes) {
-          exportedRootNames.push(spec.name.text);
-        }
-      }
-    }
-  }
+  const exportedRootNames =
+    options.keepExports === true ? [...pushDownEmit.runtimeExportNames(entry)] : [];
   const effectiveLibRoots: readonly string[] | undefined =
     exportedRootNames.length > 0
       ? [...new Set([...(options.libRoots ?? []), ...exportedRootNames])]
