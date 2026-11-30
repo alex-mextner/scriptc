@@ -12,4 +12,10 @@ int runtimeUnit(int Argc, char **Argv);
 // imported and the unit's object can come from the runtime compiler.
 int pruneImport(int Argc, char **Argv);
 
+// `scriptc-llvm-codegen link-support --input <ll> --output <ll>
+// --bitcode <unit.bc>...`: link the runtime bodies a kept-export program
+// reaches, and nothing else, into its module, so the one module is the
+// artifact's whole code and its audit reads every body the object runs.
+int linkSupport(int Argc, char **Argv);
+
 } // namespace scriptc

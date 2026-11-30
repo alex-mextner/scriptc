@@ -19,6 +19,8 @@
 #include "target.h"
 
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -39,6 +41,13 @@
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/SizeOpts.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/Linker/Linker.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
+#include "llvm/Transforms/IPO/Internalize.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 #include <memory>
 #include <optional>
@@ -373,4 +382,287 @@ int pruneImport(int Argc, char **Argv) {
   return 0;
 }
 
+
+namespace {
+
+// One runtime unit's bitcode as the support link reads it: its module with
+// the unit's constructors taken out of llvm.global_ctors, the constructors
+// (renamed to stable external names), and the names of the external
+// definitions that make the unit part of a link.
+struct SupportUnit {
+  std::unique_ptr<Module> Code;
+  std::vector<std::pair<unsigned, std::string>> Constructors;
+  std::vector<std::string> Definitions;
+  // The names the unit references without defining: what the program or
+  // another unit supplies to it.
+  std::vector<std::string> Declarations;
+};
+
+std::optional<std::string> readSupportUnit(const std::string &Path, unsigned Index,
+                                           Module &Program, SupportUnit &Unit) {
+  ErrorOr<std::unique_ptr<MemoryBuffer>> Buffer = MemoryBuffer::getFile(Path);
+  if (!Buffer)
+    return (Twine("could not read runtime bitcode ") + Path + ": " +
+            Buffer.getError().message())
+        .str();
+  Expected<std::unique_ptr<Module>> Code =
+      parseBitcodeFile((*Buffer)->getMemBufferRef(), Program.getContext());
+  if (!Code)
+    return (Twine("invalid runtime bitcode ") + Path + ": " + toString(Code.takeError())).str();
+  Module &M = **Code;
+  // The emitter leaves the data layout to the object compiler; the runtime
+  // compiler states it, for the same target.
+  if (Program.getDataLayoutStr().empty())
+    Program.setDataLayout(M.getDataLayout());
+  if (M.getDataLayout() != Program.getDataLayout())
+    return (Twine("runtime bitcode ") + Path + " has a different data layout than the program")
+        .str();
+  M.setTargetTriple(Program.getTargetTriple());
+  // Apple clang protects every frame against stack clashes by calling
+  // __chkstk_darwin, which upstream LLVM does not lower (runtimeUnit keeps the
+  // protection the same way).
+  for (Function &F : M)
+    if (F.getFnAttribute("probe-stack").getValueAsString() == "__chkstk_darwin")
+      F.addFnAttr("probe-stack", "inline-asm");
+  // A unit's constructors run when the unit is part of the link, as an
+  // archive member's do when the member is pulled in: they join the program
+  // only with the unit, never by themselves.
+  if (GlobalVariable *Ctors = M.getGlobalVariable("llvm.global_ctors")) {
+    if (auto *Entries = dyn_cast<ConstantArray>(Ctors->getInitializer()))
+      for (Use &Entry : Entries->operands()) {
+        auto *Fields = cast<ConstantStruct>(Entry.get());
+        auto *F = dyn_cast<Function>(Fields->getOperand(1)->stripPointerCasts());
+        if (!F)
+          return (Twine("runtime bitcode ") + Path + " has a constructor that is no function")
+              .str();
+        if (F->hasLocalLinkage()) {
+          F->setName(F->getName() + ".scrsupport." + Twine(Index));
+          F->setLinkage(GlobalValue::ExternalLinkage);
+          F->setVisibility(GlobalValue::HiddenVisibility);
+        }
+        Unit.Constructors.emplace_back(
+            unsigned(cast<ConstantInt>(Fields->getOperand(0))->getZExtValue()),
+            F->getName().str());
+      }
+    Ctors->eraseFromParent();
+  }
+  for (const GlobalValue &GV : M.global_values())
+    if (GV.isDeclaration())
+      Unit.Declarations.push_back(GV.getName().str());
+    else if (!GV.hasLocalLinkage())
+      Unit.Definitions.push_back(GV.getName().str());
+  Unit.Code = std::move(*Code);
+  return std::nullopt;
+}
+
+// The ambient receiver stack (scr_json.c) has one reader, scr_dyn_this_get.
+// A link that holds no reader cannot observe a push, so the program's
+// receiver brackets are dropped and their bodies never join it.
+const char *const ReceiverBrackets[] = {"scr_dyn_this_push", "scr_dyn_this_push_dyn",
+                                        "scr_dyn_this_push_dyn_once",
+                                        "scr_dyn_this_push_typed", "scr_dyn_this_pop"};
+
+void dropReceiverBrackets(Module &Program) {
+  for (const char *Name : ReceiverBrackets) {
+    Function *F = Program.getFunction(Name);
+    if (!F || !F->isDeclaration())
+      continue;
+    std::vector<CallBase *> Calls;
+    for (User *U : F->users())
+      // Only a void call of the bracket itself: a use as an argument or a stored
+      // address is the program's, and keeps the bracket.
+      if (auto *Call = dyn_cast<CallInst>(U);
+          Call && Call->getCalledOperand() == F && Call->getType()->isVoidTy())
+        Calls.push_back(Call);
+    for (CallBase *Call : Calls)
+      Call->eraseFromParent();
+    if (F->use_empty())
+      F->eraseFromParent();
+  }
+}
+
+// The globals the artifact's interface and the module's constructors reach,
+// through every reference a body, an initializer or an alias makes: what
+// global DCE keeps. The linker also brings in what an unreached body names,
+// so this, not the link, decides whether a unit is part of the artifact.
+DenseSet<const GlobalValue *> reached(const Module &M, const std::vector<std::string> &Interface) {
+  DenseSet<const GlobalValue *> Seen;
+  DenseSet<const Constant *> SeenConstants;
+  std::vector<const GlobalValue *> Work;
+  std::vector<const Constant *> Pending;
+  auto Visit = [&](const GlobalValue *GV) {
+    if (GV != nullptr && Seen.insert(GV).second)
+      Work.push_back(GV);
+  };
+  auto Scan = [&](const Constant *Root) {
+    Pending.push_back(Root);
+    while (!Pending.empty()) {
+      const Constant *C = Pending.back();
+      Pending.pop_back();
+      if (!SeenConstants.insert(C).second)
+        continue;
+      if (const auto *GV = dyn_cast<GlobalValue>(C)) {
+        Visit(GV);
+        continue;
+      }
+      for (const Use &Op : C->operands())
+        if (const auto *Operand = dyn_cast<Constant>(Op.get()))
+          Pending.push_back(Operand);
+    }
+  };
+  for (const std::string &Name : Interface)
+    Visit(M.getNamedValue(Name));
+  for (const char *Root : {"llvm.global_ctors", "llvm.used", "llvm.compiler.used"})
+    Visit(M.getNamedGlobal(Root));
+  while (!Work.empty()) {
+    const GlobalValue *GV = Work.back();
+    Work.pop_back();
+    if (const auto *F = dyn_cast<Function>(GV)) {
+      for (const BasicBlock &Block : *F)
+        for (const Instruction &I : Block)
+          for (const Use &Op : I.operands())
+            if (const auto *Operand = dyn_cast<Constant>(Op.get()))
+              Scan(Operand);
+    } else if (const auto *Var = dyn_cast<GlobalVariable>(GV)) {
+      if (Var->hasInitializer())
+        Scan(Var->getInitializer());
+    } else if (const auto *Alias = dyn_cast<GlobalAlias>(GV)) {
+      Scan(Alias->getAliasee());
+    }
+  }
+  return Seen;
+}
+// Links into Program every runtime definition it reaches, with the
+// constructors of each unit that contributes one, to a fixed point: a
+// constructor can reach a unit that was not part of the link yet.
+std::optional<std::string> linkReached(Module &Program, const std::vector<std::string> &Paths,
+                                       const std::vector<std::string> &Interface,
+                                       StringSet<> &Supplied) {
+  std::vector<SupportUnit> Units(Paths.size());
+  for (unsigned I = 0; I < Paths.size(); ++I)
+    if (std::optional<std::string> Failure = readSupportUnit(Paths[I], I, Program, Units[I]))
+      return Failure;
+  for (const SupportUnit &Unit : Units)
+    for (const std::string &Name : Unit.Declarations)
+      Supplied.insert(Name);
+  std::unique_ptr<Module> Runtime = std::move(Units.front().Code);
+  {
+    Linker Merger(*Runtime);
+    for (unsigned I = 1; I < Units.size(); ++I)
+      if (Merger.linkInModule(std::move(Units[I].Code)))
+        return (Twine("could not merge runtime bitcode ") + Paths[I]).str();
+  }
+  std::vector<bool> Joined(Paths.size(), false);
+  for (;;) {
+    // The link consumes the module it links from: each pass takes a copy.
+    if (Linker::linkModules(Program, CloneModule(*Runtime), Linker::Flags::LinkOnlyNeeded))
+      return std::string("could not link the runtime bodies into the program");
+    const DenseSet<const GlobalValue *> Live = reached(Program, Interface);
+    bool Grew = false;
+    for (unsigned I = 0; I < Units.size(); ++I) {
+      if (Joined[I])
+        continue;
+      bool Contributes = false;
+      for (const std::string &Name : Units[I].Definitions)
+        if (const GlobalValue *GV = Program.getNamedValue(Name); GV && Live.contains(GV)) {
+          Contributes = true;
+          break;
+        }
+      if (!Contributes)
+        continue;
+      Joined[I] = Grew = true;
+      for (const auto &[Priority, Name] : Units[I].Constructors) {
+        FunctionCallee Ctor = Program.getOrInsertFunction(
+            Name, FunctionType::get(Type::getVoidTy(Program.getContext()), false));
+        appendToGlobalCtors(Program, cast<Function>(Ctor.getCallee()), Priority);
+      }
+    }
+    if (!Grew)
+      return std::nullopt;
+  }
+}
+
+} // namespace
+
+int linkSupport(int Argc, char **Argv) {
+  std::string Input, Output, Target;
+  std::vector<std::string> Bitcode;
+  bool Valid = Argc % 2 == 0;
+  for (int I = 2; Valid && I + 1 < Argc; I += 2) {
+    StringRef Arg(Argv[I]);
+    if (Arg == "--input")
+      Input = Argv[I + 1];
+    else if (Arg == "--output")
+      Output = Argv[I + 1];
+    else if (Arg == "--bitcode")
+      Bitcode.push_back(Argv[I + 1]);
+    else if (Arg == "--target")
+      Target = Argv[I + 1];
+    else
+      Valid = false;
+  }
+  if (!Valid || Input.empty() || Output.empty() || Target.empty() || Bitcode.empty())
+    return fail("usage",
+                "link-support requires --input <ll> --output <ll> --target <triple> and one "
+                "--bitcode <bc> per runtime unit");
+  LLVMContext Context;
+  SMDiagnostic Diagnostic;
+  std::unique_ptr<Module> Original = parseIRFile(Input, Diagnostic, Context);
+  if (!Original) {
+    std::string Detail;
+    raw_string_ostream Stream(Detail);
+    Diagnostic.print("scriptc-llvm-codegen", Stream);
+    return fail("invalid_ir", Stream.str());
+  }
+  // The artifact is for the build's target; the runtime compiler may spell
+  // another deployment version of it into the units.
+  if (Original->getTargetTriple().empty())
+    Original->setTargetTriple(Triple(Target));
+  // The program's own external definitions are the artifact's interface
+  // (its exports, its initializer and the host ABI it defines), except what
+  // it supplies to the runtime (the trap overlay table). Every runtime body
+  // the link brings in becomes internal to the artifact, so several such
+  // artifacts link into one host, each with its own runtime instance.
+  std::vector<std::string> Interface;
+  for (const GlobalValue &GV : Original->global_values())
+    if (!GV.isDeclaration() && !GV.hasLocalLinkage())
+      Interface.push_back(GV.getName().str());
+  std::unique_ptr<Module> Program = CloneModule(*Original);
+  dropReceiverBrackets(*Program);
+  StringSet<> Supplied;
+  if (std::optional<std::string> Failure = linkReached(*Program, Bitcode, Interface, Supplied))
+    return fail("link_failed", *Failure);
+  if (const Function *Reader = Program->getFunction("scr_dyn_this_get");
+      Reader && reached(*Program, Interface).contains(Reader)) {
+    Program = std::move(Original);
+    if (std::optional<std::string> Failure = linkReached(*Program, Bitcode, Interface, Supplied))
+      return fail("link_failed", *Failure);
+  }
+  StringSet<> Kept;
+  for (const std::string &Name : Interface)
+    if (!Supplied.contains(Name))
+      Kept.insert(Name);
+  internalizeModule(*Program, [&](const GlobalValue &GV) { return Kept.contains(GV.getName()); });
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+  PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  ModulePassManager Passes;
+  Passes.addPass(GlobalDCEPass());
+  Passes.run(*Program, MAM);
+  std::string VerifyError;
+  raw_string_ostream VerifyStream(VerifyError);
+  if (verifyModule(*Program, &VerifyStream))
+    return fail("verification_failed", VerifyStream.str());
+  if (std::optional<std::string> Failure =
+          writeFileAtomically(Output, [&](raw_fd_ostream &Out) { Program->print(Out, nullptr); }))
+    return fail("output_write_failed", *Failure);
+  return 0;
+}
 } // namespace scriptc

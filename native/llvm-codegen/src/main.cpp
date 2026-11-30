@@ -63,7 +63,7 @@ int version(int Argc, char **Argv) {
       // that also run against older helpers.
       {"features", json::Array{"runtime-unit-profile", "profile-functions",
                                 "runtime-unit-optional-bitcode",
-                                "partition-jobs"}},
+                                "partition-jobs", "link-support"}},
   };
   outs() << formatv("{0}\n", json::Value(std::move(Response)));
   return 0;
@@ -81,6 +81,8 @@ int scriptc::runCommand(int Argc, char **Argv) {
     return version(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "runtime-unit")
     return scriptc::runtimeUnit(Argc, Argv);
+  if (Argc >= 2 && StringRef(Argv[1]) == "link-support")
+    return scriptc::linkSupport(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "prune-import")
     return scriptc::pruneImport(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "merge-profiles")
@@ -102,7 +104,7 @@ int scriptc::runCommand(int Argc, char **Argv) {
   }
   return scriptc::reportError("usage",
                               "expected 'version --format=json', 'emit', 'runtime-unit', "
-                              "'prune-import', 'merge-profiles', 'profile-functions', "
+                              "'prune-import', 'link-support', 'merge-profiles', 'profile-functions', "
                               "or 'serve --socket <path>'");
 }
 
