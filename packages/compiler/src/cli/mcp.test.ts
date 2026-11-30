@@ -97,6 +97,8 @@ const SAMPLES: Record<string, Json> = {
   from_lowered: join(scratch, "main.lowered"),
   from_lowered_accept: ["compiler"],
   ffi: join(scratch, "ffi.json"),
+  export_init: "init_module",
+  init_bodies: join(scratch, "init-bodies.json"),
   facts: join(scratch, "facts.mjs"),
   facts_input: join(scratch, "facts.bin"),
   npm_static: ["auto"],
@@ -185,7 +187,11 @@ test("the command line accepts every property of every tool, true and false", as
           ? [true, false]
           : [sample(name, schema as JsonObject)];
       for (const value of values) {
-        const args = { ...requiredArgs(definition), [name]: value };
+        const args = {
+          ...requiredArgs(definition),
+          ...(name === "facts_input" ? { facts: SAMPLES["facts"] } : {}),
+          [name]: value,
+        };
         const platform = name === "windows_subsystem" ? "win32" : "linux";
         const outcome = await dispatch(toolArgv(cmd, args), platform);
         expect(outcome, `${cmd.name} ${name}=${JSON.stringify(value)}`).toBeInstanceOf(Reached);
