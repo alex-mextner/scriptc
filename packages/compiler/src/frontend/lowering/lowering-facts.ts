@@ -51,10 +51,11 @@ import { AsyncProtocolHolders } from "./async-protocol-holders.js";
 import { ClassProtocols } from "./class-protocols.js";
 import { inPackageFile } from "./decl-origin.js";
 import { jsDynamicDeclarations } from "./js-dynamic-objects.js";
+import { reportAfterDispose } from "../dispose-hook.js";
 
 /** SCRIPTC_LOWERING_FACTS_VERIFY: `1` recomputes and compares every shared
- * fact, `stats` does the same and also prints the hit count when the process
- * exits. */
+ * fact, `stats` does the same and also prints the hit count so far each time a
+ * build disposes its frontend (dispose-hook.ts). */
 const verifyMode = process.env["SCRIPTC_LOWERING_FACTS_VERIFY"] ?? "";
 const verifyFromEnvironment = verifyMode === "1" || verifyMode === "stats";
 
@@ -63,9 +64,9 @@ const verifyFromEnvironment = verifyMode === "1" || verifyMode === "stats";
 let verifiedFactHits = 0;
 const verifiedByFact = new Map<string, number>();
 if (verifyMode === "stats")
-  // One listener for the whole process: a round builds one facts object, and
+  // One report for the whole process: a round builds one facts object, and
   // a build runs several rounds.
-  process.on("exit", () => {
+  reportAfterDispose(() => {
     const parts: string[] = [];
     for (const [fact, hits] of verifiedByFact) parts.push(`${fact}=${hits}`);
     process.stderr.write(

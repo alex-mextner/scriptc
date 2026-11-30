@@ -79,6 +79,7 @@ import { isJsSourceFile, isNodeTypesPath, locOf } from "./program.js";
 import { isProvenanceSourceFile } from "./provenance-registry.js";
 import { functionCanReturnUndefined } from "./function-completion.js";
 import { accessorSlotProp, recordTextCodecClass } from "../ir/ir.js";
+import { reportAfterDispose } from "./dispose-hook.js";
 // typeKey moved to ir/ir.ts (the backend needs it too, for per-type
 // helper interning); re-exported here so frontend call sites keep their
 // import path.
@@ -2512,12 +2513,12 @@ export function noteScopeSensitiveMapping(): void {
  * compared. A mismatch is a miscompile the sharing would have introduced,
  * so the mode throws instead of quietly recomputing: it exists to prove the
  * sharing on a corpus, never to rescue it at run time. `=stats` also prints
- * how many hits it checked when the process exits. */
+ * how many hits it checked each time a build disposes its frontend (dispose-hook.ts). */
 const verifyMemoMode = process.env["SCRIPTC_TYPE_MEMO_VERIFY"] ?? "";
 const verifySharedTypeMemo = verifyMemoMode === "1" || verifyMemoMode === "stats";
 let verifiedSharedHits = 0;
 if (verifyMemoMode === "stats") {
-  process.on("exit", () => {
+  reportAfterDispose(() => {
     process.stderr.write(`[type-memo] verified ${verifiedSharedHits} shared memo hits\n`);
   });
 }
@@ -2835,7 +2836,7 @@ let walkFrames = 0;
 let walkLongest = 0;
 let walkLongestRoot = "";
 if (walkStats || walkMemoVerify) {
-  process.on("exit", () => {
+  reportAfterDispose(() => {
     process.stderr.write(
       `[type-walk] ${walkEntriesServed} entries served, ${walkEntriesVerified} verified, ` +
         `${walkFrames} frames, longest walk ${walkLongest} (${walkLongestRoot}), entries not ` +
