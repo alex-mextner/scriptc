@@ -1524,7 +1524,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
         ? [...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []), ...stamps]
         : [];
       out.push(
-        `define i32 @${emitter.exportInit}() ${FN_ATTRS} {`,
+        `define i32 @${exportInitSymbol(emitter.mod, emitter.exportInit)}() ${FN_ATTRS} {`,
         `entry:`,
         ...owned,
         `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
@@ -1554,15 +1554,6 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
           ``,
         );
       }
-      // A thread-instanced artifact's initializer evaluates the calling
-      // thread's instance. The alias is its name as that: a host that runs
-      // the initializer once per thread binds it, so it cannot link against
-      // an artifact whose one instance is the process's.
-      if (emitter.mod.threadInstances === true)
-        out.push(
-          `@"${emitter.exportInit}.per_thread" = alias i32 (), ptr @${emitter.exportInit}`,
-          ``,
-        );
     }
     if (emitter.supportClosure) {
       // The library trap funnel the closure links consults the overlay
@@ -3292,13 +3283,23 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
   return { globals, defs };
 }
 
+/** The symbol the exported initializer `exportInit` of `mod` is defined
+ * under. A thread-instanced module's initializer evaluates the calling
+ * thread's instance, and `<exportInit>.per_thread` is its only name: a host
+ * that initializes the process once names the plain symbol and does not link
+ * against it, and a host that initializes each thread does not link against
+ * an object whose one instance is the process's. */
+export function exportInitSymbol(mod: IrModule, exportInit: string): string {
+  return mod.threadInstances === true ? `${exportInit}.per_thread` : exportInit;
+}
+
 /** The symbols of the bodies the exported initializer `exportInit` of `mod`
  * runs: the initializer, the entry function and each module's initializer.
  * The names they are chosen by are the compiler's own: no source identifier
  * holds `%`. */
 export function initBodySymbols(mod: IrModule, exportInit: string): string[] {
   return [
-    exportInit,
+    exportInitSymbol(mod, exportInit),
     ...mod.functions
       .filter((fn) => fn.name === mod.entry || /^%init\.\d+$/.test(fn.name))
       .map((fn) => mangleFunction(fn.name)),

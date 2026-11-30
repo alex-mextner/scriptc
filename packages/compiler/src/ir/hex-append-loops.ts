@@ -54,7 +54,7 @@ const CONCAT_KINDS: readonly IrNodeKind[] = ["strConcat"];
  * loops. `nodes`, an index of `mod`, lets the pass skip the functions
  * without a string concatenation. */
 export function encodeHexAppendLoops(mod: IrModule, nodes?: IrNodeIndex): IrModule {
-  if (mod.workers === true || mod.lib?.threadInstances === true || mod.bytesHeadersMutable === true)
+  if (mod.workers === true || mod.threadInstances === true || mod.bytesHeadersMutable === true)
     return mod;
   const concats = nodes?.scan(CONCAT_KINDS);
   let tables: ReadonlyMap<string, true> | undefined;

@@ -175,8 +175,8 @@ export interface CompileBaseOptions {
    * runtime instance per thread rather than one per process. Its module
    * values and the support closure's runtime state are thread-local
    * (`-DSCR_THREAD_INSTANCES`, the library flavor's instance_per_thread), and
-   * each thread initializes its instance through the initializer's
-   * `<export-init>.per_thread` alias, which only such an artifact defines. */
+   * each thread initializes its instance through `<export-init>.per_thread`,
+   * the one name such an artifact defines its initializer under. */
   threadInstances?: boolean;
   /** Attach declaration and instruction origins to LLVM for an external native object audit. */
   artifactOrigins?: boolean;

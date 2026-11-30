@@ -2400,6 +2400,22 @@ async function compileTracked(
       }
     }
   }
+  // wasm32 without the atomics feature lowers thread-local storage to
+  // ordinary globals: its object would hold one process instance under the
+  // per-thread initializer's name.
+  if (opts.threadInstances === true && buildPlatform === "wasi") {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--thread-instances gives each thread its own runtime instance, and a wasm target keeps thread-local storage as ordinary globals, one instance for the module: it is refused for wasm targets",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
   const targetCpuRefusal = targetCpuTargetRefusal(
     opts.targetCpu,
     buildPlatform,

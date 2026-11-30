@@ -571,7 +571,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
         help: [
           "with --support-closure, one runtime instance per thread: module",
           "values and runtime state are thread-local, and each thread runs",
-          "the initializer as <export-init>.per_thread before it calls in",
+          "the initializer, <export-init>.per_thread, before it calls in",
         ],
       },
     ],
