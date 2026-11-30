@@ -42,6 +42,7 @@ async function buildClosure(
   dir: string,
   source: string,
   outputKind: "llvm" | "obj",
+  options: { threadInstances?: true } = {},
 ): Promise<{ ok: true; path: string } | { ok: false; codes: string[]; messages: string[] }> {
   const entry = join(dir, "main.ts");
   await writeFile(entry, source);
@@ -53,6 +54,7 @@ async function buildClosure(
     keepExports: true,
     exportInit: INIT,
     supportClosure: true,
+    ...options,
   });
   if (!built.ok)
     return {
@@ -254,5 +256,143 @@ test("a support closure needs an async_free graph and an exported initializer", 
       supportClosure: true,
     });
     expect(noInit.ok ? [] : noInit.diagnostics.map((d) => d.code)).toContain("SC3002");
+  });
+});
+
+// One runtime instance per thread: each thread runs the initializer for its
+// own instance, opens its own retained state and steps it, interleaved with
+// the other thread; a module value and a pending throw are the thread's own.
+const TALLY = `export class Tally {
+  total: number = 0;
+  constructor(readonly base: number) {}
+}
+let opened = 0;
+export function openTally(base: number): Tally {
+  if (base < 0) throw new RangeError("negative base");
+  opened = opened + 1;
+  return new Tally(base);
+}
+export function addTally(t: Tally, n: number): number {
+  t.total = t.total + n;
+  return t.base + t.total + opened * 1000;
+}
+`;
+
+// The accessors' names carry a dot, so the host binds them by their symbol
+// names, under the target's own label prefix.
+const THREAD_HOST = `#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#define STR2(x) #x
+#define STR(x) STR2(x)
+#define SYM(name) STR(__USER_LABEL_PREFIX__) "${INIT}." name
+int32_t init_per_thread(void) __asm__(SYM("per_thread"));
+bool exc_pending(void) __asm__(SYM("exc_pending"));
+void exc_clear(void) __asm__(SYM("exc_clear"));
+void *openTally(double);
+double addTally(void *, double);
+
+// The two threads take turns: thread k acts at the steps whose parity is k.
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t moved = PTHREAD_COND_INITIALIZER;
+static int step = 0;
+static void turn(int k) {
+  pthread_mutex_lock(&lock);
+  while (step % 2 != k) pthread_cond_wait(&moved, &lock);
+  pthread_mutex_unlock(&lock);
+}
+static void pass(void) {
+  pthread_mutex_lock(&lock);
+  step++;
+  pthread_cond_broadcast(&moved);
+  pthread_mutex_unlock(&lock);
+}
+
+static double sums[2][3];
+static int inits[2];
+static bool threw, other_pending, pending_after_clear;
+static void *run(void *arg) {
+  int k = (int)(intptr_t)arg;
+  turn(k);
+  inits[k] = init_per_thread();
+  void *tally = openTally(10.0 * (k + 1));
+  pass();
+  for (int i = 0; i < 3; i++) {
+    turn(k);
+    sums[k][i] = addTally(tally, i + 1);
+    pass();
+  }
+  // Thread 0 throws and leaves its exception pending across thread 1's turn.
+  turn(k);
+  if (k == 0) {
+    (void)openTally(-1.0);
+    threw = exc_pending();
+  } else {
+    other_pending = exc_pending();
+  }
+  pass();
+  turn(k);
+  if (k == 0) {
+    exc_clear();
+    pending_after_clear = exc_pending();
+  }
+  pass();
+  return NULL;
+}
+
+int main(void) {
+  pthread_t threads[2];
+  for (intptr_t k = 0; k < 2; k++) pthread_create(&threads[k], NULL, run, (void *)k);
+  for (int k = 0; k < 2; k++) pthread_join(threads[k], NULL);
+  for (int k = 0; k < 2; k++)
+    printf("init=%d sums=%g,%g,%g\\n", inits[k], sums[k][0], sums[k][1], sums[k][2]);
+  printf("threw=%d other_pending=%d pending_after_clear=%d\\n", threw, other_pending,
+         pending_after_clear);
+  return 0;
+}
+`;
+
+test("a thread-instanced kept-export object holds one runtime instance per thread", async () => {
+  await inDir("scriptc-support-threads-", async (dir) => {
+    const built = await buildClosure(dir, TALLY, "obj", { threadInstances: true });
+    if (!built.ok) throw new Error(built.messages.join("\n"));
+    await writeFile(join(dir, "host.c"), THREAD_HOST);
+    const exe = join(dir, "host");
+    await execFileAsync("cc", [join(dir, "host.c"), built.path, "-pthread", "-o", exe]);
+    const { stdout } = await execFileAsync(exe);
+    // Each thread's module value counts its own opens (1000 each), and its
+    // retained Tally only its own steps.
+    expect(stdout.trim().split("\n")).toEqual([
+      "init=0 sums=1011,1013,1016",
+      "init=0 sums=1021,1023,1026",
+      "threw=1 other_pending=0 pending_after_clear=0",
+    ]);
+  });
+});
+
+test("only a thread-instanced object answers to the per-thread initializer", async () => {
+  await inDir("scriptc-support-thread-symbol-", async (dir) => {
+    const processWide = await buildClosure(dir, TALLY, "llvm");
+    if (!processWide.ok) throw new Error(processWide.messages.join("\n"));
+    const ir = await readFile(processWide.path, "utf8");
+    expect(ir).not.toContain(`${INIT}.per_thread`);
+    expect(ir).not.toMatch(/thread_local/);
+    const threaded = await buildClosure(dir, TALLY, "llvm", { threadInstances: true });
+    if (!threaded.ok) throw new Error(threaded.messages.join("\n"));
+    expect(await readFile(threaded.path, "utf8")).toContain(
+      `@"${INIT}.per_thread" = alias i32 (), ptr @${INIT}`,
+    );
+    const entry = join(dir, "plain.ts");
+    await writeFile(entry, TALLY);
+    const bare = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "plain.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+      exportInit: INIT,
+      threadInstances: true,
+    });
+    expect(bare.ok ? [] : bare.diagnostics.map((d) => d.code)).toContain("SC3002");
   });
 });
