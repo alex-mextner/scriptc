@@ -32,6 +32,18 @@ import { unitSafeLoop, type UnitSafeFunctions } from "./string-unit-versions.js"
 
 type Node = IrExpr | IrStmt;
 type VarRef = IrExpr & { kind: "varRef" };
+type Int32Cast = IrExpr & { kind: "bin" };
+
+/** `a | 0` of a number `a`: ToInt32 of `a`. */
+function int32Cast(e: IrExpr): Int32Cast | null {
+  return e.kind === "bin" &&
+    e.op === "|" &&
+    e.right.kind === "numLit" &&
+    e.right.value === 0 &&
+    e.left.type.kind === "f64"
+    ? e
+    : null;
+}
 
 /** One loop-invariant integer operand of an affine index. */
 interface Term {
@@ -76,13 +88,20 @@ interface FixedCheck {
 }
 
 /** Every access of `receiver` at `scale * counter + Σ terms + offset` has an
- * offset in [minOffset, maxEnd - width + 1]; `maxEnd` includes the width. */
+ * offset in [minOffset, maxEnd - width + 1]; `maxEnd` includes the width.
+ *
+ * An access whose whole index is `(scale * counter + Σ terms + offset) | 0`
+ * reads ToInt32 of that value, which is the value itself only while it is
+ * an int32. `wrapped` holds the offsets of those accesses: the guard also
+ * tests that every value they take is between -2^31 and 2^31 - 1, a test
+ * of its own beside the receiver's bounds. */
 interface AffineCheck {
   receiver: number;
   scale: number;
   terms: KeyedTerm[];
   minOffset: number;
   maxEnd: number;
+  wrapped: { minOffset: number; maxOffset: number } | null;
 }
 
 export interface BytesLoopVersion {
@@ -184,6 +203,8 @@ const SAFE = Number.MAX_SAFE_INTEGER;
 /** The range the guard requires of an invariant index term without a
  * proven one: every index of a typed array of at most 2^32 elements. */
 const GUARDED_TERM: IntegerRange = { min: -(2 ** 32), max: 2 ** 32 };
+/** The values ToInt32 leaves unchanged. */
+const INT32_RANGE: IntegerRange = { min: -(2 ** 31), max: 2 ** 31 - 1 };
 const INVARIANT_OPS = new Set(["+", "-", "*", "&", "|", "^", "<<", ">>", ">>>"]);
 
 /** Loop versioning for typed-array bounds. A typed array's length and data
@@ -532,7 +553,7 @@ function matchVersion(
   const fixed = new Map<number, { check: FixedCheck; nodes: Node[] }>();
   const affineChecks = new Map<
     string,
-    { check: AffineCheck; nodes: Node[]; operands: Set<IrExpr> }
+    { check: AffineCheck; nodes: Node[]; operands: Set<IrExpr>; casts: Set<Int32Cast> }
   >();
   const receiverOf = (ref: VarRef): number => {
     let index = receiverIndex.get(ref.localId);
@@ -590,10 +611,16 @@ function matchVersion(
       else pairedNodes.set(receiver, [node]);
       return;
     }
-    const shape = counter !== null ? affine(index) : null;
+    // A whole index `(a) | 0` of an affine `a` takes the shape of `a`, and
+    // the guard tests that `a` stays an int32 (AffineCheck's `wrapped`).
+    // An inner cast, such as `((a) | 0) + 1`, keeps its access checked.
+    const cast = counter !== null ? int32Cast(index) : null;
+    const castShape = cast !== null ? affine(cast.left) : null;
+    const wrapped = castShape !== null && castShape.counter !== 0 ? cast : null;
+    const shape = wrapped !== null ? castShape : counter !== null ? affine(index) : null;
     if (shape && shape.counter !== 0) {
       const operands = new Set<IrExpr>();
-      chain(index, operands);
+      chain(wrapped?.left ?? index, operands);
       const terms = [...shape.terms].sort((a, b) =>
         a.key < b.key ? -1 : a.key > b.key ? 1 : a.sign - b.sign,
       );
@@ -604,13 +631,31 @@ function matchVersion(
       if (group) {
         group.check.minOffset = Math.min(group.check.minOffset, shape.offset);
         group.check.maxEnd = Math.max(group.check.maxEnd, end);
+        if (wrapped !== null) {
+          const prior = group.check.wrapped;
+          group.check.wrapped = prior
+            ? {
+                minOffset: Math.min(prior.minOffset, shape.offset),
+                maxOffset: Math.max(prior.maxOffset, shape.offset),
+              }
+            : { minOffset: shape.offset, maxOffset: shape.offset };
+          group.casts.add(wrapped);
+        }
         group.nodes.push(node);
         for (const operand of operands) group.operands.add(operand);
       } else
         affineChecks.set(key, {
-          check: { receiver, scale: shape.counter, terms, minOffset: shape.offset, maxEnd: end },
+          check: {
+            receiver,
+            scale: shape.counter,
+            terms,
+            minOffset: shape.offset,
+            maxEnd: end,
+            wrapped: wrapped !== null ? { minOffset: shape.offset, maxOffset: shape.offset } : null,
+          },
           nodes: [node],
           operands,
+          casts: new Set(wrapped !== null ? [wrapped] : []),
         });
       return;
     }
@@ -771,6 +816,18 @@ function matchVersion(
       else if (min > known.min || max < known.max)
         ranges.set(operand, { min: Math.max(min, known.min), max: Math.min(max, known.max) });
     }
+    // The guard keeps every value a whole-index cast reads an int32: in
+    // the fast copy the cast is its operand.
+    for (const cast of group.casts) {
+      const known = ranges.get(cast.left) ?? facts.ranges.get(cast.left) ?? INT32_RANGE;
+      const range = {
+        min: Math.max(known.min, INT32_RANGE.min),
+        max: Math.min(known.max, INT32_RANGE.max),
+      };
+      if (range.min > range.max) continue;
+      ranges.set(cast.left, range);
+      ranges.set(cast, range);
+    }
   }
   // Guarded terms of the kept checks, and the range the guard proves for
   // every node of each in the fast copy.
@@ -884,6 +941,7 @@ function matchVersion(
       terms: g.check.terms,
       minOffset: g.check.minOffset,
       maxEnd: g.check.maxEnd,
+      wrapped: g.check.wrapped,
     })),
     bounded: boundedKept.map((g) => ({
       receiver: renumber.get(g.check.receiver)!,
@@ -1612,6 +1670,20 @@ function emitVersionChecks(
       B.line(`${below} = icmp slt i64 ${lastEnd}, ${lengths[check.receiver]}`);
       B.line(`${both} = and i1 ${nonNegative}, ${below}`);
       conditions.push(both);
+      if (check.wrapped !== null) {
+        // ToInt32 leaves every wrapped index unchanged: the smallest value
+        // at the first counter and the largest at the last are int32s. A
+        // test of its own: an index below the length can still pass 2^31.
+        const smallest = B.tmp(),
+          largest = B.tmp(),
+          fromBottom = B.tmp(),
+          toTop = B.tmp();
+        B.line(`${smallest} = add i64 ${first}, ${check.wrapped.minOffset}`);
+        B.line(`${largest} = add i64 ${final}, ${check.wrapped.maxOffset}`);
+        B.line(`${fromBottom} = icmp sge i64 ${smallest}, ${INT32_RANGE.min}`);
+        B.line(`${toTop} = icmp sle i64 ${largest}, ${INT32_RANGE.max}`);
+        conditions.push(fromBottom, toTop);
+      }
     }
   }
   if (version.paired !== null) {

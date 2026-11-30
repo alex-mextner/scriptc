@@ -641,3 +641,92 @@ test("guarded counted loops whose products the counter bound proves exact may ho
     guardLimit: 2 ** 25,
   });
 });
+
+/** `id = (id op k) | 0`. */
+function wrapStep(id: string, op: "+" | "-" = "+", k = 1): IrStmt {
+  return {
+    kind: "assign",
+    localId: id,
+    value: {
+      kind: "bin",
+      op: "|",
+      left: { kind: "bin", op, left: ref(id), right: number(k), type: F64, loc },
+      right: number(0),
+      type: F64,
+      loc,
+    },
+    loc,
+  };
+}
+
+/** `counted(limit)` stepped by `i = (i + k) | 0`, from `start`. */
+function wrapping(
+  limit: IrExpr,
+  k = 1,
+  inclusive = false,
+  start: IrExpr = number(0),
+): IrStmt & { kind: "for" } {
+  const s = counted(limit, inclusive);
+  s.init = { kind: "varDecl", localId: "i", init: start, loc };
+  s.update = wrapStep("i", "+", k);
+  return s;
+}
+
+test("a counter stepped by `(i + k) | 0` counts while every step it takes is an int32", () => {
+  const scope = new Map(locals);
+  for (const id of ["limit", "start", "j"])
+    scope.set(id, { id, name: id, type: F64, mutable: true });
+  // The last step runs at `lim - 1` (`lim` for `<=`): `lim - 1 + k <= 2^31 - 1`.
+  expect(matchIntegerCountedForLoop(wrapping(number(2 ** 31 - 1)), scope)).toMatchObject({
+    step: 1,
+    guarded: false,
+    range: { min: 0, max: 2 ** 31 - 2 },
+  });
+  expect(matchIntegerCountedForLoop(wrapping(number(2 ** 31)), scope)).toBeNull();
+  expect(matchIntegerCountedForLoop(wrapping(number(2 ** 31 - 2), 1, true), scope)).not.toBeNull();
+  expect(matchIntegerCountedForLoop(wrapping(number(2 ** 31 - 1), 1, true), scope)).toBeNull();
+  expect(matchIntegerCountedForLoop(wrapping(number(2 ** 31 - 3), 3), scope)?.step).toBe(3);
+  expect(matchIntegerCountedForLoop(wrapping(number(2 ** 31 - 2), 3), scope)).toBeNull();
+  // An unproven limit is tested against the same ceiling.
+  expect(matchIntegerCountedForLoop(wrapping(ref("limit")), scope)).toMatchObject({
+    limitGuarded: true,
+    guardLimit: 2 ** 31 - 1,
+  });
+  expect(matchIntegerCountedForLoop(wrapping(ref("limit"), 1, true), scope)).toMatchObject({
+    guardLimit: 2 ** 31 - 2,
+  });
+  // The start is an int32: proven, or tested at run time.
+  expect(
+    matchIntegerCountedForLoop(wrapping(number(8), 1, false, ref("start")), scope),
+  ).toMatchObject({ startGuarded: true, startBound: 2 ** 31 - 1 });
+  expect(
+    matchIntegerCountedForLoop(wrapping(number(8), 1, false, number(-(2 ** 31) - 1)), scope),
+  ).toBeNull();
+  // Neither a descending wrap nor a wrapping follower counts.
+  const descending = counted(number(0));
+  descending.cond = { kind: "bin", op: ">", left: ref("i"), right: number(0), type: BOOL, loc };
+  descending.init = { kind: "varDecl", localId: "i", init: number(8), loc };
+  descending.update = wrapStep("i", "-");
+  expect(matchIntegerCountedForLoop(descending, scope)).toBeNull();
+  const follower = counted(number(8));
+  follower.init = {
+    kind: "block",
+    body: [
+      { kind: "varDecl", localId: "i", init: number(0), loc },
+      { kind: "varDecl", localId: "j", init: number(0), loc },
+    ],
+    loc,
+  };
+  const driverStep = follower.update!;
+  follower.update = { kind: "block", body: [driverStep, wrapStep("j")], loc };
+  expect(matchIntegerCountedForLoop(follower, scope)).toBeNull();
+  // The same follower stepping by `j = j + 1` counts.
+  const plainStep: IrStmt = {
+    kind: "assign",
+    localId: "j",
+    value: { kind: "bin", op: "+", left: ref("j"), right: number(1), type: F64, loc },
+    loc,
+  };
+  follower.update = { kind: "block", body: [driverStep, plainStep], loc };
+  expect(matchIntegerCountedForLoop(follower, scope)?.followers.length).toBe(1);
+});

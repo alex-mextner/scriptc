@@ -1060,3 +1060,89 @@ test("a two-counter loop versions the typed arrays it indexes at either counter"
   expect(fast.match(/bytes\.index\.invalid\d+:/g)).toHaveLength(1);
   expect(fast).not.toContain("counted.fast");
 });
+
+/** `counted(body, limit)` stepped by `i = (i + 1) | 0`. */
+const wrapCounted = (body: IrStmt[], limit: IrExpr = ref("n")): IrStmt & { kind: "for" } => ({
+  ...counted(body, limit),
+  update: {
+    kind: "assign",
+    localId: "i",
+    value: bin("|", bin("+", ref("i"), num(1)), num(0)),
+    loc,
+  },
+});
+
+function kernelBody(kernel: IrFunction, workers = false): string {
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "__main",
+    ...(workers ? { workers: true } : {}),
+    functions: [
+      { name: "__main", params: [], returnType: VOID, locals: [], body: [], loc },
+      kernel,
+    ],
+  };
+  return /^define internal [^\n]*@sc_bf_kernel[^]*?^}/m.exec(emitLlvmModule(mod))![0];
+}
+
+test("a whole index cast to int32 versions under a signed test of its own", () => {
+  // for (let i = 0; i < n; i = (i + 1) | 0) out[(k + i) | 0] = 0
+  const index = bin("|", bin("+", ref("k"), ref("i")), num(0));
+  const loop = wrapCounted([set(ref("out", f64s), index, num(0))]);
+  const kernel = fn([loop]);
+  const version = match(kernel, loop)!;
+  expect(version.counted).toMatchObject({ step: 1, guardLimit: 2 ** 31 - 1 });
+  expect(version.affine.map((c) => [c.scale, c.minOffset, c.maxEnd, c.wrapped])).toEqual([
+    [1, 0, 0, { minOffset: 0, maxOffset: 0 }],
+  ]);
+  // In the fast copy the cast is its operand: both are int32s.
+  const int32 = { min: -(2 ** 31), max: 2 ** 31 - 1 };
+  expect(version.ranges.get(index)).toEqual(int32);
+  expect(version.ranges.get(index.kind === "bin" ? index.left : index)).toEqual(int32);
+  const body = kernelBody(kernel);
+  const guard = body.slice(0, body.search(/^bytes\.version\.(fast|slow)\d+:$/m));
+  // n - 1 + 1 <= 2^31 - 1, the receiver's bounds, and the cast's own range.
+  expect(guard).toMatch(/fcmp ole double %\S+, 0x41DFFFFFFFC00000/);
+  expect(guard).toMatch(/icmp slt i64 %\S+, %\S+/);
+  expect(guard).toMatch(/icmp sge i64 %\S+, -2147483648/);
+  expect(guard).toMatch(/icmp sle i64 %\S+, 2147483647/);
+  const fast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.done\d+:$/m.exec(body)![0];
+  expect(fast).not.toContain("bytes.index");
+  expect(fast).not.toMatch(/or i32 %\S+, 0/);
+  // The checked copy keeps the wrap and the ignored out-of-bounds store.
+  const slow = body.slice(body.search(/^bytes\.version\.slow\d+:$/m), body.indexOf(fast));
+  expect(slow).toContain("bytes.index.invalid");
+});
+
+test("a descending cast index tests the cast at both ends of the counter", () => {
+  // for (let i = 0; i < n; i = (i + 1) | 0) out[(k - i) | 0] = 0
+  const index = bin("|", bin("-", ref("k"), ref("i")), num(0));
+  const loop = wrapCounted([set(ref("out", f64s), index, num(0))]);
+  const version = match(fn([loop]), loop)!;
+  expect(version.affine.map((c) => [c.scale, c.wrapped])).toEqual([
+    [-1, { minOffset: 0, maxOffset: 0 }],
+  ]);
+  const guard = kernelBody(fn([loop])).split(/^bytes\.version\.(?:fast|slow)\d+:$/m)[0]!;
+  expect(guard).toMatch(/icmp sge i64 %\S+, -2147483648/);
+  expect(guard).toMatch(/icmp sle i64 %\S+, 2147483647/);
+});
+
+test("an inner cast keeps its access checked", () => {
+  // for (let i = 0; i < n; i = (i + 1) | 0) out[((k + i) | 0) + 1] = 0
+  const index = bin("+", bin("|", bin("+", ref("k"), ref("i")), num(0)), num(1));
+  const loop = wrapCounted([set(ref("out", f64s), index, num(0))]);
+  expect(match(fn([loop]), loop)).toBeNull();
+});
+
+test("a cast index of a worker program tests shared storage beside its signed range", () => {
+  const index = bin("|", bin("+", ref("k"), ref("i")), num(0));
+  const loop = wrapCounted([set(ref("out", f64s), index, get(ref("src", f64s), ref("i")))]);
+  const body = kernelBody(fn([loop]), true);
+  const guard = body.slice(0, body.search(/^bytes\.version\.(fast|slow)\d+:$/m));
+  expect(guard.match(/icmp eq ptr %\S+, null/g)).toHaveLength(2);
+  expect(guard).toMatch(/icmp sle i64 %\S+, 2147483647/);
+  const fast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.fast\.shared\d+:$/m.exec(body)![0];
+  expect(fast).not.toContain("bytes.index");
+  expect(fast).not.toContain("bytes.shared");
+});
