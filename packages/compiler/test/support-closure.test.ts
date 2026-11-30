@@ -371,18 +371,21 @@ test("a thread-instanced kept-export object holds one runtime instance per threa
   });
 });
 
-test("only a thread-instanced object answers to the per-thread initializer", async () => {
+test("only a thread-instanced object defines the per-thread initializer, and only it", async () => {
   await inDir("scriptc-support-thread-symbol-", async (dir) => {
     const processWide = await buildClosure(dir, TALLY, "llvm");
     if (!processWide.ok) throw new Error(processWide.messages.join("\n"));
     const ir = await readFile(processWide.path, "utf8");
     expect(ir).not.toContain(`${INIT}.per_thread`);
     expect(ir).not.toMatch(/thread_local/);
-    const threaded = await buildClosure(dir, TALLY, "llvm", { threadInstances: true });
+    const threaded = await buildClosure(dir, TALLY, "llvm", {
+      threadInstances: true,
+    });
     if (!threaded.ok) throw new Error(threaded.messages.join("\n"));
-    expect(await readFile(threaded.path, "utf8")).toMatch(
-      new RegExp(`^@"?${INIT}\\.per_thread"? = alias i32 \\(\\), ptr @${INIT}$`, "m"),
-    );
+    const threadedIr = await readFile(threaded.path, "utf8");
+    expect(threadedIr).toMatch(new RegExp(`^define i32 @"?${INIT}\\.per_thread"?\\(`, "m"));
+    expect(threadedIr).not.toMatch(new RegExp(`^define i32 @"?${INIT}"?\\(`, "m"));
+    expect(threadedIr).not.toMatch(new RegExp(`^@"?${INIT}"? = alias`, "m"));
     const entry = join(dir, "plain.ts");
     await writeFile(entry, TALLY);
     const bare = await compile(entry, {
@@ -395,4 +398,50 @@ test("only a thread-instanced object answers to the per-thread initializer", asy
     });
     expect(bare.ok ? [] : bare.diagnostics.map((d) => d.code)).toContain("SC3002");
   });
+});
+
+// A host that initializes the process once binds the plain initializer: it
+// links against a process-wide object and runs, and against a
+// thread-instanced one it does not link, so no thread of it can enter
+// thread-local state that host never initialized.
+const PROCESS_HOST = `#include <stdint.h>
+int32_t ${INIT}(void);
+void *openTally(double);
+int main(void) { return ${INIT}() == 0 && openTally(1.0) != 0 ? 0 : 1; }
+`;
+
+test("a host that initializes the process once does not link a thread-instanced object", async () => {
+  await inDir("scriptc-support-thread-link-", async (dir) => {
+    await writeFile(join(dir, "host.c"), PROCESS_HOST);
+    const exe = join(dir, "host");
+    const processWide = await buildClosure(dir, TALLY, "obj");
+    if (!processWide.ok) throw new Error(processWide.messages.join("\n"));
+    await execFileAsync("cc", [join(dir, "host.c"), processWide.path, "-o", exe]);
+    await execFileAsync(exe);
+    const threaded = await buildClosure(dir, TALLY, "obj", {
+      threadInstances: true,
+    });
+    if (!threaded.ok) throw new Error(threaded.messages.join("\n"));
+    const linked = await execFileAsync("cc", [join(dir, "host.c"), threaded.path, "-o", exe]).then(
+      () => "",
+      (err: { stderr?: string }) => err.stderr ?? "refused",
+    );
+    expect(linked).toContain(INIT);
+  });
+});
+
+// wasm32 without atomics lowers thread-local storage to ordinary globals: an
+// object for it would hold one process instance under the per-thread name.
+test("a wasm target refuses --thread-instances", async () => {
+  vi.stubEnv("SCRIPTC_TARGET", "wasm32-wasi");
+  try {
+    await inDir("scriptc-support-thread-wasm-", async (dir) => {
+      const built = await buildClosure(dir, TALLY, "llvm", {
+        threadInstances: true,
+      });
+      expect(built.ok ? [] : built.codes).toContain("SC3002");
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
