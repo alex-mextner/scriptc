@@ -6,6 +6,7 @@ import { expect, test } from "vitest";
 import { blake3Hex } from "../src/blake3.js";
 import { compile, compileLibrary } from "../src/index.js";
 import { type LiteralAccess, type LiteralSpan, literalFacts, spanOf } from "./literal-facts.js";
+import type { FunctionFacts, ProvenFacts } from "../src/contracts/facts.js";
 
 const repoRoot = join(import.meta.dirname, "../../..");
 
@@ -550,6 +551,55 @@ export function loadOne(buf: Uint32Array, i: Int32): CheckFree<NoThrow<Int32>> {
       ]),
     );
 
+    // A provider outside the type system that omits or misstates the obligations proves nothing.
+    const withRequirements = (requirements: unknown): ProvenFacts => {
+      const base = literalFacts([
+        {
+          path: entry,
+          text: source,
+          functions: [
+            {
+              name: "loadOne",
+              span: spanOf(source, "export function loadOne"),
+              checkFree: true,
+              accesses: [
+                { span: spanOf(source, "buf[i]"), kind: "typedArrayGet", receiver: "buf", width: 4 },
+              ],
+            },
+          ],
+        },
+      ]);
+      return {
+        identity: new TextEncoder().encode(JSON.stringify({ requirements })),
+        module(file, text) {
+          const mod = base.module(file, text);
+          if (mod === undefined || "refused" in mod) return mod;
+          return {
+            function(site) {
+              const fn = mod.function(site);
+              return fn && ({ ...fn, requirements } as unknown as FunctionFacts);
+            },
+          };
+        },
+      };
+    };
+    for (const requirements of [undefined, {}, { established: "yes", facts: [] }]) {
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: join(dir, "malformed.ll"),
+        outputKind: "llvm",
+        keepExports: true,
+        facts: withRequirements(requirements),
+        requireProofs: true,
+      });
+      expect(res.ok, JSON.stringify(requirements)).toBe(false);
+      if (!res.ok)
+        expect(res.diagnostics.map((d) => d.message)).toEqual(
+          expect.arrayContaining([
+            expect.stringMatching(/entry obligations its callers do not all establish/),
+          ]),
+        );
+    }
     // Facts that do not say CheckFree prove nothing, whatever their obligations.
     expect(await refusals("unproven", false, true)).toEqual(
       expect.arrayContaining([expect.stringMatching(/requires a proven CheckFree fact/)]),

@@ -8,6 +8,7 @@ import { everyStmtList } from "../ir/traverse.js";
 import type {
   AccessKind,
   EntryFact,
+  EntryRequirements,
   FactsRefusal,
   FunctionFacts,
   ModuleFacts,
@@ -37,7 +38,10 @@ function byteSpanOf(
  * has any, are established at every call. An open body keeps checked
  * lowering: none of its other facts grant anything. */
 export function spendable(facts: FunctionFacts): boolean {
-  return facts.requirements?.established !== false;
+  // A provider outside the type system may omit the field or misspell it:
+  // only an explicit null (no obligations) or established obligations grant.
+  const requirements: EntryRequirements | null | undefined = facts.requirements;
+  return requirements === null || requirements?.established === true;
 }
 
 /** An entry fact the code generator can state: integer parameter indices,
