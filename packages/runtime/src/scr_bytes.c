@@ -348,7 +348,13 @@ double scr_bytes_to_u8_clamp(double value) {
 static SCR_TL size_t scr_array_buffers_local;
 static size_t scr_array_buffers_shared;
 
-void (*scr_bytes_properties_release)(struct ScrDyn *);
+/* Written by any thread that attaches a table, read by any thread that
+ * releases a view: both atomic, as the array operations' table is. */
+static void (*scr_bytes_properties_release_fn)(struct ScrDyn *);
+
+void scr_bytes_properties_install(void (*release)(struct ScrDyn *)) {
+  __atomic_store_n(&scr_bytes_properties_release_fn, release, __ATOMIC_RELAXED);
+}
 
 /* ToIndex of an ArrayBuffer length that is already a number, with Node's
  * "Invalid array buffer length" RangeError; false when it threw. */
@@ -606,7 +612,8 @@ void scr_bytes_release(ScrBytes *b) {
   if (--b->rc == 0) {
     if (b->borrowed) scr_borrow_forget(b);
     scr_weak_dispose_inline(b);
-    if (b->properties) scr_dyn_release(b->properties);
+    if (b->properties)
+      __atomic_load_n(&scr_bytes_properties_release_fn, __ATOMIC_RELAXED)(b->properties);
     if (b->backing) {
       scr_bytes_release(b->backing); /* a view: data points into the owner */
     } else if (b->shared) {

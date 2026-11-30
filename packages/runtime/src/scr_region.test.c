@@ -256,6 +256,7 @@ static void check_metadata_reference(void) {
     } else {
       scr_arr_push_ref(items, scr_str_new("x", 1)); /* moves the reference */
     }
+    scr_arr_foreign_ops_install();
     scr_arr_ext(items)->metadata =
         scr_dyn_new_typed_ref(held, node_retain, node_release, "Node", 4, NULL, NULL);
     root->kids = items; /* the walker reaches the array through the node */

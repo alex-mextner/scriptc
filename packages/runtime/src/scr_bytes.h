@@ -105,11 +105,11 @@ typedef struct ScrBytes {
 #endif
 } ScrBytes;
 
-/* Releases a view's named-property table. The dynamic tier (scr_json.c), the
- * one unit that attaches a table, installs it with the first table it makes,
- * so a program that never attaches one links no dynamic-tier symbol through
- * scr_bytes_release. */
-extern void (*scr_bytes_properties_release)(struct ScrDyn *);
+/* Installs the release of a view's named-property table. The dynamic tier
+ * (scr_json.c), the one unit that attaches a table, installs it with every
+ * table it makes, so a program that never attaches one links no
+ * dynamic-tier symbol through scr_bytes_release. */
+void scr_bytes_properties_install(void (*release)(struct ScrDyn *));
 #if SIZE_MAX > UINT32_MAX
 _Static_assert(offsetof(ScrBytes, data) == 24 && offsetof(ScrBytes, shared) == 48 && sizeof(ScrBytes) == 64,
                "the counted storage sits in padding: compiled code reads data at 24 and shared at 48");

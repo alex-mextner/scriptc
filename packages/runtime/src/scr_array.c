@@ -272,23 +272,31 @@ static uint64_t scr_elem_retain_slot(const ScrArr *a, uint64_t slot) {
   return scr_elem_retain_with(a->elem, scr_arr_ops(a), slot);
 }
 
-/* ToNumber and ToString of a foreign element. Both can run user code and
+/* The dynamic tier's operations on a value an array holds for it: a
+ * foreign element, or the named-property metadata. Each can run user code or
  * pull in the dynamic tier, so they are reached through this table, which
- * scr_arr_set_foreign installs: every foreign element is stored by it, and
- * a program that never stores one links neither conversion. */
-typedef struct ScrArrForeignConversions {
+ * every store of such a value installs (scr_arr_set_foreign, the metadata
+ * stores here and in scr_regex.c): a program that never stores one links
+ * none of them. */
+typedef struct ScrArrForeignOps {
   double (*to_number)(const ScrDyn *);
   ScrStr *(*to_string)(const ScrDyn *);
-} ScrArrForeignConversions;
+  void (*release)(ScrDyn *);
+} ScrArrForeignOps;
 
-static const ScrArrForeignConversions scr_arr_dyn_conversions = {
+static const ScrArrForeignOps scr_arr_dyn_ops = {
   scr_dyn_number_coerce,
   scr_dyn_string_coerce_js,
+  scr_dyn_release,
 };
-static const ScrArrForeignConversions *scr_arr_conversions;
+static const ScrArrForeignOps *scr_arr_installed_ops;
 
-static const ScrArrForeignConversions *scr_arr_foreign_conversions(void) {
-  return __atomic_load_n(&scr_arr_conversions, __ATOMIC_RELAXED);
+static const ScrArrForeignOps *scr_arr_foreign_ops(void) {
+  return __atomic_load_n(&scr_arr_installed_ops, __ATOMIC_RELAXED);
+}
+
+void scr_arr_foreign_ops_install(void) {
+  __atomic_store_n(&scr_arr_installed_ops, &scr_arr_dyn_ops, __ATOMIC_RELAXED);
 }
 
 /* The array may hold SCR_ARR_FOREIGN elements (ScrArrExt.foreign). Such
@@ -319,7 +327,7 @@ static void scr_arr_release_state_slot(const ScrArr *a, uint64_t slot, uint8_t s
   if (state == SCR_ARR_VALUE) {
     if (scr_elem_is_ref(a->elem)) scr_elem_release(a, slot);
   } else if (state == SCR_ARR_FOREIGN) {
-    scr_dyn_release(scr_slot_to_ptr(slot));
+    scr_arr_foreign_ops()->release(scr_slot_to_ptr(slot));
   }
 }
 
@@ -1784,7 +1792,7 @@ static void scr_arr_release_foreign(ScrArr *a) {
     uint64_t old = a->data[i];
     *scr_arr_state_in(states, i) = SCR_ARR_HOLE;
     a->data[i] = 0;
-    scr_dyn_release(scr_slot_to_ptr(old));
+    scr_arr_foreign_ops()->release(scr_slot_to_ptr(old));
   }
   ScrArrExt *x = scr_arr_ext_of(a);
   for (size_t i = 0; i < x->sparse_len; i++) {
@@ -1792,7 +1800,7 @@ static void scr_arr_release_foreign(ScrArr *a) {
     uint64_t old = x->sparse[i].slot;
     x->sparse[i].state = SCR_ARR_HOLE;
     x->sparse[i].slot = 0;
-    scr_dyn_release(scr_slot_to_ptr(old));
+    scr_arr_foreign_ops()->release(scr_slot_to_ptr(old));
   }
   x->foreign = false;
 }
@@ -1800,7 +1808,7 @@ static void scr_arr_release_foreign(ScrArr *a) {
 /* Releases an array's elements and ext contents (destroy's first half). */
 static void scr_arr_release_contents(ScrArr *a) {
   if (scr_arr_ext_of(a)) {
-    scr_dyn_release(scr_arr_ext_of(a)->metadata);
+    if (scr_arr_ext_of(a)->metadata) scr_arr_foreign_ops()->release(scr_arr_ext_of(a)->metadata);
     scr_arr_ext_of(a)->metadata = NULL;
     if (scr_arr_ext_of(a)->foreign) scr_arr_release_foreign(a);
   }
@@ -2667,10 +2675,10 @@ static double *scr_arr_coerced_numbers(const ScrArr *a, size_t *count) {
   for (size_t i = 0; i < n; i++) {
     if (!held[i]) continue;
     if (!failed) {
-      out[i] = scr_arr_foreign_conversions()->to_number(held[i]);
+      out[i] = scr_arr_foreign_ops()->to_number(held[i]);
       failed = scr_exc_pending();
     }
-    scr_dyn_release(held[i]);
+    scr_arr_foreign_ops()->release(held[i]);
   }
   free(held);
   if (failed) {
@@ -2870,8 +2878,8 @@ double scr_arr_get_number(const ScrArr *a, double i) {
   if (state == SCR_ARR_FOREIGN) {
     /* The conversion can call user code that removes the element. */
     ScrDyn *value = scr_dyn_retain(scr_slot_to_ptr(slot));
-    double number = scr_arr_foreign_conversions()->to_number(value);
-    scr_dyn_release(value);
+    double number = scr_arr_foreign_ops()->to_number(value);
+    scr_arr_foreign_ops()->release(value);
     return number;
   }
   return state == SCR_ARR_VALUE ? scr_slot_to_f64(slot) : NAN;
@@ -2989,7 +2997,7 @@ bool scr_arr_set_foreign(ScrArr *a, double i, ScrDyn *v) {
    * doubles first, and 1-byte and compact slots cannot hold one. */
   if (a->elem == SCR_ELEM_I32) scr_arr_widen_i32(a);
   if (scr_arr_slot_width(a) != sizeof(uint64_t)) return false;
-  __atomic_store_n(&scr_arr_conversions, &scr_arr_dyn_conversions, __ATOMIC_RELAXED);
+  scr_arr_foreign_ops_install();
   scr_dyn_retain(v);
   scr_arr_need_states(a);
   if (idx >= a->len) a->len = idx + 1;
@@ -4045,7 +4053,7 @@ static ScrArr *scr_arr_sort_foreign(ScrArr *a, bool copy) {
     uint64_t slot = slots[keyed];
     ScrStr *key;
     if (states[keyed] == SCR_ARR_FOREIGN) {
-      key = scr_arr_foreign_conversions()->to_string(scr_slot_to_ptr(slot));
+      key = scr_arr_foreign_ops()->to_string(scr_slot_to_ptr(slot));
     } else if (a->elem == SCR_ELEM_STR) {
       key = scr_str_retain(scr_slot_to_ptr(slot));
     } else {
@@ -6035,7 +6043,7 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
       ScrDyn *value = scr_slot_to_ptr(slot);
       if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) continue;
       scr_dyn_retain(value);
-      ScrStr *text = scr_arr_foreign_conversions()->to_string(value);
+      ScrStr *text = scr_arr_foreign_ops()->to_string(value);
       scr_dyn_release(value);
       if (!text) break;
       scr_join_append(&out, text->data, text->len);
@@ -6254,6 +6262,7 @@ void scr_arr_adopt_view_properties(ScrArr *a, ScrDyn *view, ScrArr *target) {
   }
   ScrArrExt *x = scr_arr_ext(a);
   ScrDyn *old = x->metadata;
+  scr_arr_foreign_ops_install();
   x->metadata = scr_dyn_obj_count(named) ? named : NULL;
   if (!x->metadata) scr_dyn_release(named);
   scr_dyn_release(old);

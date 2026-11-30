@@ -816,6 +816,7 @@ static ScrDyn *scr_regex_source_new(ScrStr *s, ScrRegex *re) {
 /* Records the match at UTF-16 `index` as the row's pending metadata. */
 static void scr_regex_defer_metadata(ScrArr *row, ScrDyn *source, int index) {
   ScrArrExt *x = scr_arr_ext(row);
+  scr_arr_foreign_ops_install();
   x->metadata = scr_dyn_retain(source);
   x->match_index = (double)index;
 }
@@ -868,6 +869,7 @@ static void scr_regex_materialize_metadata(ScrArr *a) {
   scr_dyn_obj_set(props, "index", 5, scr_dyn_new_num(x->match_index));
   scr_dyn_obj_set(props, "input", 5, scr_regex_source_input(src));
   scr_dyn_obj_set(props, "groups", 6, scr_regex_groups_of(a, scr_regex_bc(src->re)));
+  scr_arr_foreign_ops_install();
   x->metadata = props;
   scr_dyn_release(source);
 }

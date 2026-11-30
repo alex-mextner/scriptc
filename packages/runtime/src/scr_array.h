@@ -721,6 +721,10 @@ void scr_arr_set_undefined(ScrArr *a, double i);
 bool scr_arr_set_foreign(ScrArr *a, double i, struct ScrDyn *v);
 /* The value of a foreign element (+1), or NULL when a[i] is not one. */
 struct ScrDyn *scr_arr_get_foreign(const ScrArr *a, double i);
+/* Installs the dynamic tier's operations on the values arrays hold for it
+ * (scr_array.c ScrArrForeignOps): every store of a foreign element or of an
+ * array's named-property metadata calls it first. */
+void scr_arr_foreign_ops_install(void);
 /* Throws the checked conversion's TypeError for the foreign element a[i]
  * read where a value of type `want` is expected. */
 void scr_arr_foreign_throw(const ScrArr *a, double i, const ScrStr *want);

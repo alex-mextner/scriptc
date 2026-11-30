@@ -4637,7 +4637,10 @@ ScrDyn *scr_bytes_named_get(const ScrDyn *view, const char *key, size_t key_len)
  * table belongs to the ScrBytes, which several checked values can wrap. */
 static ScrDyn *scr_bytes_properties(const ScrDyn *v) {
   ScrBytes *bytes = v->v.bytes;
-  if (!bytes->properties) bytes->properties = scr_dyn_new_obj_null_proto();
+  if (!bytes->properties) {
+    scr_bytes_properties_install(scr_dyn_release);
+    bytes->properties = scr_dyn_new_obj_null_proto();
+  }
   return bytes->properties;
 }
 
