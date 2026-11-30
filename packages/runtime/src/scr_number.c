@@ -165,10 +165,22 @@ size_t scr_f64_to_str(double x, char *buf) {
     uint32_t v = (uint32_t)x;
     if ((double)v == x) return scr_u32_to_str(v, buf); /* 0 and -0 print "0" */
   }
-  if (isnan(x)) return (size_t)(stpcpy(buf, "NaN") - buf);
-  if (x == 0) return (size_t)(stpcpy(buf, "0") - buf); /* covers -0 */
+  if (isnan(x)) {
+    memcpy(buf, "NaN", 4);
+    return 3;
+  }
+  if (x == 0) {
+    buf[0] = '0';
+    buf[1] = '\0';
+    return 1;
+  } /* covers -0 */
   if (isinf(x)) {
-    return (size_t)(stpcpy(buf, x < 0 ? "-Infinity" : "Infinity") - buf);
+    if (x < 0) {
+      memcpy(buf, "-Infinity", 10);
+      return 9;
+    }
+    memcpy(buf, "Infinity", 9);
+    return 8;
   }
 
   char *out = buf;
