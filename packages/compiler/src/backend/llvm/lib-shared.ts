@@ -99,6 +99,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "sharedArrayBuffer.new": "scr_shared_array_buffer_new",
   "sharedArrayBuffer.is": "scr_shared_array_buffer_is",
   "arrayBuffer.new": "scr_array_buffer_new",
+  "arrayBuffer.storage": "scr_array_buffer_storage",
   "arrayBuffer.newResizable": "scr_js_buffer_new_resizable",
   "sharedArrayBuffer.newGrowable": "scr_js_buffer_new_growable",
   "arrayBuffer.armMutable": "scr_js_buffers_arm",

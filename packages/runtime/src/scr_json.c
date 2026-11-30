@@ -25385,14 +25385,7 @@ ScrDyn *scr_dyn_from_entries(ScrDyn *seed) {
 static bool scr_array_buffer_length(ScrDyn *length, size_t *bytes) {
   double number;
   if (!scr_dyn_number_coerce_js(length, &number)) return false;
-  double size = isnan(number) ? 0 : trunc(number);
-  if (!(size >= 0) || size > 9007199254740991.0 || size > (double)(SIZE_MAX / 8)) {
-    static const char msg[] = "Invalid array buffer length";
-    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
-    return false;
-  }
-  *bytes = (size_t)size;
-  return true;
+  return scr_array_buffer_length_index(number, bytes);
 }
 
 ScrDyn *scr_array_buffer_new(ScrDyn *length) {
@@ -25450,13 +25443,7 @@ ScrBytes *scr_array_buffer_view(ScrBytesElem elem, const ScrDyn *buffer,
   }
   double off, count = 0;
   if (!scr_dyn_number_coerce_js(offset, &off)) return NULL;
-  off = isnan(off) ? 0 : trunc(off);
-  if (off < 0 || off > 9007199254740991.0 ||
-      fmod(off, (double)scr_bytes_elem_size(elem)) != 0) {
-    static const char msg[] = "Invalid typed array buffer range";
-    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
-    return NULL;
-  }
+  if (!scr_bytes_view_offset_check(elem, off)) return NULL;
   bool has_len = length->kind != SCR_DYN_UNDEF;
   if (has_len && !scr_dyn_number_coerce_js(length, &count)) return NULL;
   return scr_bytes_buffer_view(buffer->v.handle.ptr, elem, off, has_len, count);

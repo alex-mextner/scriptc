@@ -3072,7 +3072,12 @@ export type IrStrIntrinsicMethod =
  * DataView(x.buffer, byteOffset?, byteLength?)`) takes the BYTES value x
  * as the receiver (the frontend peels the syntactic `.buffer`) and 0–2
  * f64 args (omitted args OMITTED, like slice) → a fresh bytes<u8> view
- * retaining x's owner, THROWS Node's RangeErrors on bad indices; the
+ * retaining x's owner, THROWS Node's RangeErrors on bad indices;
+ * `bufferView` (`new T(buffer, byteOffset?, length?)` over a buffer that
+ * never exists as a value) takes that buffer's storage as the receiver and
+ * the same 0–2 f64 args → a fresh bytes<elem> view of the result's element
+ * kind retaining the storage's owner, THROWING V8's RangeErrors of
+ * InitializeTypedArrayFromArrayBuffer in its order; the
  * `dvGet*` getters take one f64 byte offset plus, on the multi-byte kinds,
  * an optional bool littleEndian (omitted = big-endian, the JS default) →
  * f64, THROWING Node's constant "Offset is outside the bounds of the
@@ -3176,6 +3181,7 @@ export type IrBytesIntrinsicMethod =
   | "writeStr"
   | "byteOffset"
   | "dataViewNew"
+  | "bufferView"
   | "dvGetUint8"
   | "dvGetInt8"
   | "dvGetUint16"
@@ -3219,6 +3225,7 @@ export const MAY_THROW_BYTES_METHODS: ReadonlySet<IrBytesIntrinsicMethod> = new 
   "swap64",
   "writeStr",
   "dataViewNew",
+  "bufferView",
   "dvGetUint8",
   "dvGetInt8",
   "dvGetUint16",

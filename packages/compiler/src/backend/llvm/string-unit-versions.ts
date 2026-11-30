@@ -55,6 +55,7 @@ const UNIT_SAFE_BYTES_METHODS: ReadonlySet<IrBytesIntrinsicMethod> = new Set([
   "swap32",
   "swap64",
   "dataViewNew",
+  "bufferView",
   "dvGetUint8",
   "dvGetInt8",
   "dvGetUint16",

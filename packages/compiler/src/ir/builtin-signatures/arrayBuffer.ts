@@ -5,6 +5,9 @@ import { defineLibFnSignatures } from "./shared.js";
 export const arrayBufferSignatures = defineLibFnSignatures({
   "arrayBuffer.constructor": { argTypes: [], result: DYN },
   "arrayBuffer.new": { argTypes: [DYN], result: DYN },
+  /** `new ArrayBuffer(length)` erased into the views built over it: the
+   * buffer never exists as a value, so its storage stands in for it. */
+  "arrayBuffer.storage": { argTypes: [F64], result: BYTES_U8 },
   /** `new ArrayBuffer(len, { maxByteLength })` in a JavaScript source
    * (t262-dc C2): the maxByteLength reserved up front, the visible length
    * len. */

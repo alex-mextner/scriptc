@@ -348,6 +348,27 @@ double scr_bytes_to_u8_clamp(double value) {
 static SCR_TL size_t scr_array_buffers_local;
 static size_t scr_array_buffers_shared;
 
+void (*scr_bytes_properties_release)(struct ScrDyn *);
+
+/* ToIndex of an ArrayBuffer length that is already a number, with Node's
+ * "Invalid array buffer length" RangeError; false when it threw. */
+bool scr_array_buffer_length_index(double number, size_t *bytes) {
+  double size = isnan(number) ? 0 : trunc(number);
+  if (!(size >= 0) || size > 9007199254740991.0 || size > (double)(SIZE_MAX / 8)) {
+    static const char msg[] = "Invalid array buffer length";
+    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
+    return false;
+  }
+  *bytes = (size_t)size;
+  return true;
+}
+
+ScrBytes *scr_array_buffer_storage(double length) {
+  size_t bytes;
+  if (!scr_array_buffer_length_index(length, &bytes)) return NULL;
+  return scr_bytes_new(SCR_BYTES_U8, (double)bytes);
+}
+
 double scr_array_buffers_held(bool shared) {
   return shared ? (double)__atomic_load_n(&scr_array_buffers_shared, __ATOMIC_RELAXED)
                 : (double)scr_array_buffers_local;
@@ -1744,29 +1765,66 @@ ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double 
   return v;
 }
 
+/* A view's RangeError naming a number as JavaScript prints it. */
+static void scr_bytes_view_range_error(const char *prefix, double value, const char *suffix) {
+  char num[32];
+  size_t numlen = scr_f64_to_str(value, num);
+  char msg[96];
+  int mlen = snprintf(msg, sizeof msg, "%s%.*s%s", prefix, (int)numlen, num, suffix);
+  scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
+}
+
+bool scr_bytes_view_offset_check(ScrBytesElem elem, double offset) {
+  double off = isnan(offset) ? 0 : trunc(offset);
+  if (!(off >= 0) || off > 9007199254740991.0) {
+    scr_bytes_view_range_error("Start offset ", offset, " is outside the bounds of the buffer");
+    return false;
+  }
+  size_t width = scr_bytes_elem_size(elem);
+  if (fmod(off, (double)width) != 0) {
+    char msg[96];
+    int mlen = snprintf(msg, sizeof msg, "start offset of %s should be a multiple of %zu",
+                        scr_bytes_elem_name(elem), width);
+    scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
+    return false;
+  }
+  return true;
+}
+
 ScrBytes *scr_bytes_buffer_view(ScrBytes *src, ScrBytesElem elem,
                                double offset, bool has_len, double length) {
   ScrBytes *owner = src->backing ? src->backing : src;
+  if (!scr_bytes_view_offset_check(elem, offset)) return NULL;
+  double off = isnan(offset) ? 0 : trunc(offset);
+  double count = has_len ? (isnan(length) ? 0 : trunc(length)) : 0;
+  if (has_len && (!(count >= 0) || count > 9007199254740991.0)) {
+    scr_bytes_view_range_error("Invalid typed array length: ", length, "");
+    return NULL;
+  }
 #ifdef SCR_JS_OBJECT_MODEL
   if (!scr_js_bytes_live(owner)) {
     scr_js_bytes_throw_detached("Construct");
     return NULL;
   }
+  bool tracking = !has_len && scr_js_owner_resizable(owner);
+#else
+  bool tracking = false;
 #endif
   size_t width = scr_bytes_elem_size(elem);
   double available = scr_bytes_byte_len(owner);
-  double off = isnan(offset) ? 0 : trunc(offset);
-  double count = isnan(length) ? 0 : trunc(length);
-  if (off < 0 || off > 9007199254740991.0 || off > available ||
-      fmod(off, (double)width) != 0 ||
-      (has_len && (count < 0 || count > 9007199254740991.0 || count > (available - off) / (double)width)) ||
-      (!has_len &&
-#ifdef SCR_JS_OBJECT_MODEL
-       !scr_js_owner_resizable(owner) &&
-#endif
-       fmod(available - off, (double)width) != 0)) {
-    static const char msg[] = "Invalid typed array buffer range";
-    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
+  if (!has_len && !tracking && fmod(available, (double)width) != 0) {
+    char msg[96];
+    int mlen = snprintf(msg, sizeof msg, "byte length of %s should be a multiple of %zu",
+                        scr_bytes_elem_name(elem), width);
+    scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
+    return NULL;
+  }
+  if (!has_len && off > available) {
+    scr_bytes_view_range_error("Start offset ", offset, " is outside the bounds of the buffer");
+    return NULL;
+  }
+  if (has_len && off + count * (double)width > available) {
+    scr_bytes_view_range_error("Invalid typed array length: ", length, "");
     return NULL;
   }
   ScrBytes *view = scr_dataview_new(owner, off, true,

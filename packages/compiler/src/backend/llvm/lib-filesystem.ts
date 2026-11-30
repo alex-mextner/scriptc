@@ -1629,6 +1629,13 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
     B.line(`${t} = call double @llvm.${intr}.f64(double ${v.name})`);
     return { name: t, type: e.type };
   }
+  if (e.fn === "number.isNaN") {
+    // NaN is the one number unequal to itself.
+    const v = host.emitExpr(e.args[0]!);
+    const t = B.tmp();
+    B.line(`${t} = fcmp uno double ${v.name}, ${v.name}`);
+    return { name: t, type: e.type };
+  }
   if (e.fn === "math.abs") {
     const v = host.emitExpr(e.args[0]!);
     host.declare(`declare double @llvm.fabs.f64(double)`);

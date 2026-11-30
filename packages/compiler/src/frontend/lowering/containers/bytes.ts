@@ -794,6 +794,8 @@ export function lowerBytesNew(
   const loc = locOf(expr);
   const args = expr.arguments?.nodes ?? [];
   if (args.length === 0) return { kind: "bytesNew", source: null, type, loc };
+  const erased = lowerErasedBufferView(lowerer, args, elem, loc);
+  if (erased !== null) return erased;
   if (args.length >= 2 && args.length <= 3 && !args.some(ts.isSpreadElement)) {
     return lowerArrayBufferView(lowerer, args, elem, loc);
   }
@@ -1047,11 +1049,78 @@ function lowerArrayBufferView(
   };
 }
 
+/** The storage behind a view constructor's buffer argument when that buffer
+ * never exists as a value: a fresh `new ArrayBuffer(length)` written in
+ * place, which nothing else can reference, or `x.buffer` of a typed array or
+ * DataView, the one buffer behind x. Null for any other buffer, which is a
+ * value of the checked tier. */
+function erasedBufferStorage(lowerer: Lowerer, buffer: ts.Expression): IrExpr | null {
+  if (
+    ts.isNewExpression(buffer) &&
+    ts.isIdentifier(buffer.expression) &&
+    buffer.expression.text === "ArrayBuffer" &&
+    lowerer.isStdlibSymbol(lowerer.resolveValueSymbol(buffer.expression) ?? undefined)
+  ) {
+    const lengths = buffer.arguments?.nodes ?? [];
+    const length = lengths[0];
+    if (lengths.length !== 1 || ts.isSpreadElement(length!)) return null;
+    if (lowerer.mapTypeOf(lowerer.typeOf(length!))?.kind !== "f64") return null;
+    return {
+      kind: "libCall",
+      fn: "arrayBuffer.storage",
+      args: [lowerer.lowerExprExpecting(length!, F64)],
+      type: BYTES_U8,
+      loc: locOf(buffer),
+    };
+  }
+  if (
+    ts.isPropertyAccessExpression(buffer) &&
+    buffer.questionDotToken === undefined &&
+    buffer.name.text === "buffer"
+  ) {
+    const owner = lowerer.mapTypeOf(lowerer.typeOf(buffer.expression));
+    if (owner?.kind === "bytes") return lowerer.lowerExprExpecting(buffer.expression, owner);
+  }
+  return null;
+}
+
+/** `new T(buffer, byteOffset?, length?)` and `new DataView(buffer, …)` over a
+ * buffer that never exists as a value (erasedBufferStorage), with number
+ * indices: a view of its storage, built without the checked tier. Offsets
+ * stay relative to the storage's owner, as they are to the buffer, and each
+ * index check raises Node's RangeError (scr_bytes_buffer_view,
+ * scr_dataview_new). Null otherwise, which keeps the checked constructor. */
+function lowerErasedBufferView(
+  lowerer: Lowerer,
+  args: readonly ts.Expression[],
+  elem: IrBytesElem | "dv",
+  loc: SrcLoc,
+): IrExpr | null {
+  if (args.length < 1 || args.length > 3 || args.some(ts.isSpreadElement)) return null;
+  const indices = args.slice(1);
+  if (!indices.every((index) => lowerer.mapTypeOf(lowerer.typeOf(index))?.kind === "f64"))
+    return null;
+  const storage = erasedBufferStorage(lowerer, args[0]!);
+  if (storage === null) return null;
+  return {
+    kind: "bytesIntrinsic",
+    method: elem === "dv" ? "dataViewNew" : "bufferView",
+    receiver: storage,
+    args: indices.map((index) => lowerer.lowerExprExpecting(index, F64)),
+    type: elem === "dv" ? BYTES_U8 : bytesOf(elem),
+    loc,
+  };
+}
+
 function lowerDataViewNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
   const args = expr.arguments?.nodes ?? [];
   if (!args.length || args.length > 3 || args.some(ts.isSpreadElement))
     lowerer.noLowering("DataView constructor argument count", expr);
-  return lowerArrayBufferView(lowerer, args, "dv", locOf(expr));
+  const loc = locOf(expr);
+  return (
+    lowerErasedBufferView(lowerer, args, "dv", loc) ??
+    lowerArrayBufferView(lowerer, args, "dv", loc)
+  );
 }
 
 /** `receiver.set(src, offset?)` on a lowered typed-array receiver. */

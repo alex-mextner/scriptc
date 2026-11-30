@@ -575,7 +575,10 @@ export function computeMayThrow(
           // setFrom and the numeric read/write families throw catchable
           // RangeErrors (Node's bounds discipline); the rest trap or
           // cannot fail. In CheckFree functions, numeric/DataView reads
-          // and writes omit bounds checks and cannot throw.
+          // and writes omit bounds checks and cannot throw. A view's
+          // construction over a buffer (dataViewNew, bufferView) checks its
+          // offset and length whatever the function's contract: no bounds
+          // proof covers it.
           if (
             MAY_THROW_BYTES_METHODS.has(rec.method) &&
             !(
@@ -583,7 +586,9 @@ export function computeMayThrow(
               rec.method !== "setFrom" &&
               rec.method !== "setFromDyn" &&
               rec.method !== "with" &&
-              rec.method !== "toStringVar"
+              rec.method !== "toStringVar" &&
+              rec.method !== "dataViewNew" &&
+              rec.method !== "bufferView"
             )
           ) {
             f.throws = true;

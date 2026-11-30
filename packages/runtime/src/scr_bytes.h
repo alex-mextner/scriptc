@@ -104,6 +104,12 @@ typedef struct ScrBytes {
   uint32_t held_lo; /* the counted storage, runtime-only */
 #endif
 } ScrBytes;
+
+/* Releases a view's named-property table. The dynamic tier (scr_json.c), the
+ * one unit that attaches a table, installs it with the first table it makes,
+ * so a program that never attaches one links no dynamic-tier symbol through
+ * scr_bytes_release. */
+extern void (*scr_bytes_properties_release)(struct ScrDyn *);
 #if SIZE_MAX > UINT32_MAX
 _Static_assert(offsetof(ScrBytes, data) == 24 && offsetof(ScrBytes, shared) == 48 && sizeof(ScrBytes) == 64,
                "the counted storage sits in padding: compiled code reads data at 24 and shared at 48");
@@ -277,11 +283,24 @@ bool scr_bytes_is_buffer(const ScrBytes *bytes);
 /* A fresh Uint8Array result of a Buffer's map or filter takes the Buffer
  * brand (Node's species). Borrows both. */
 void scr_bytes_copy_brand(ScrBytes *dst, const ScrBytes *src);
+/* Steps 1-2 of a typed array's construction over a buffer (ECMA-262
+ * InitializeTypedArrayFromArrayBuffer): ToIndex of the offset, then its
+ * alignment to the element, each with V8's RangeError; false when it threw. */
+bool scr_bytes_view_offset_check(ScrBytesElem elem, double offset);
 /* Views retain the root allocation; offsets are relative to its complete
- * byte storage, including when src is itself a subarray. */
+ * byte storage, including when src is itself a subarray. The checks follow
+ * InitializeTypedArrayFromArrayBuffer in order, with V8's messages, which
+ * print offset and length as given. */
 ScrBytes *scr_bytes_buffer_view(ScrBytes *src, ScrBytesElem elem,
                                double offset, bool has_len, double length);
 ScrDyn *scr_array_buffer_constructor(void);
+/* The typed core of new ArrayBuffer(length): ToIndex of a number length with
+ * Node's "Invalid array buffer length" RangeError (false when it threw). */
+bool scr_array_buffer_length_index(double number, size_t *bytes);
+/* new ArrayBuffer(length) erased into the views built over it (the buffer
+ * never exists as a value): zeroed u8 storage, +1, or NULL with the RangeError
+ * pending. */
+ScrBytes *scr_array_buffer_storage(double length);
 ScrDyn *scr_array_buffer_new(ScrDyn *length);
 ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view);
 bool scr_array_buffer_is(const ScrDyn *value);

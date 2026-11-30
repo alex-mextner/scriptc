@@ -223,6 +223,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "module.compileCacheFlush",
   "bytes.construct",
   "arrayBuffer.new",
+  "arrayBuffer.storage",
   "sharedArrayBuffer.new",
   "arrayBuffer.newResizable",
   "sharedArrayBuffer.newGrowable",

@@ -87,3 +87,36 @@ const LATE: Int32 = 64;`,
     ]);
   },
 );
+
+// A view built over a buffer checks its offset and length (alignment, bounds) whatever the
+// function's contract: no check-free indexing proof covers a constructor.
+test.each([
+  [
+    "a typed array over x.buffer",
+    `function make(src: Uint8Array, off: number): CheckFree<NoThrow<Uint16Array>> {
+  return new Uint16Array(src.buffer, off, 1);
+}`,
+    "make(new Uint8Array(8), 2).length",
+    "bytesIntrinsic bufferView",
+  ],
+  [
+    "a DataView over x.buffer",
+    `function make(src: Uint8Array, off: number): CheckFree<NoThrow<DataView>> {
+  return new DataView(src.buffer, off, 1);
+}`,
+    "make(new Uint8Array(8), 2).byteLength",
+    "bytesIntrinsic dataViewNew",
+  ],
+])(
+  "a view's construction over a buffer throws in a CheckFree function: %s",
+  async (_name, declarations, call, cause) => {
+    const result = await check(
+      `import type { CheckFree, NoThrow } from "@scriptc/types";\n${declarations}\nconsole.log(${call});\n`,
+    );
+    expect(messages(result)).toEqual([
+      expect.stringMatching(
+        new RegExp(`^SC7001: 'make' is declared NoThrow but may throw: ${cause}`),
+      ),
+    ]);
+  },
+);

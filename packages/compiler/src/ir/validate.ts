@@ -2332,25 +2332,33 @@ function validateFunction(
                                     ? { argTypes: [STRING, F64, F64, F64], minArgs: 4, result: F64 }
                                     : e.method === "dataViewNew"
                                       ? { argTypes: [F64, F64], minArgs: 0, result: BYTES_U8 }
-                                      : e.method.startsWith("dvSet")
+                                      : e.method === "bufferView"
                                         ? {
-                                            // dvSet*: [offset, value], the 8-bit setters take no littleEndian.
-                                            argTypes:
-                                              e.method === "dvSetUint8" || e.method === "dvSetInt8"
-                                                ? [F64, F64]
-                                                : [F64, F64, BOOL],
-                                            minArgs: 2,
-                                            result: VOID,
+                                            argTypes: [F64, F64],
+                                            minArgs: 0,
+                                            result: e.type.kind === "bytes" ? e.type : BYTES_U8,
                                           }
-                                        : {
-                                            // dvGet*: the 8-bit getters take no littleEndian.
-                                            argTypes:
-                                              e.method === "dvGetUint8" || e.method === "dvGetInt8"
-                                                ? [F64]
-                                                : [F64, BOOL],
-                                            minArgs: 1,
-                                            result: F64,
-                                          });
+                                        : e.method.startsWith("dvSet")
+                                          ? {
+                                              // dvSet*: [offset, value], the 8-bit setters take no littleEndian.
+                                              argTypes:
+                                                e.method === "dvSetUint8" ||
+                                                e.method === "dvSetInt8"
+                                                  ? [F64, F64]
+                                                  : [F64, F64, BOOL],
+                                              minArgs: 2,
+                                              result: VOID,
+                                            }
+                                          : {
+                                              // dvGet*: the 8-bit getters take no littleEndian.
+                                              argTypes:
+                                                e.method === "dvGetUint8" ||
+                                                e.method === "dvGetInt8"
+                                                  ? [F64]
+                                                  : [F64, BOOL],
+                                              minArgs: 1,
+                                              result: F64,
+                                            });
         if (e.args.length < sig.minArgs || e.args.length > sig.argTypes.length) {
           err(`bytesIntrinsic ${e.method}: ${e.args.length} args`, e.loc);
         }

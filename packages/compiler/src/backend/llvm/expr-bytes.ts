@@ -4,7 +4,14 @@ import { emitBorrowedInput } from "./borrowed-inputs.js";
 import type { BytesHeader } from "./bytes-headers.js";
 import { BYTES_ELEMENT_SIZE, F64, type IrBytesElem, type IrExpr } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LlValue, OffsetIndex } from "./expr-context.js";
-import { F64_INF, exactIndexLines, exactOffsetIndexLines, f64Lit, sizeToDouble } from "./common.js";
+import {
+  BYTES_ELEM_NUM,
+  F64_INF,
+  exactIndexLines,
+  exactOffsetIndexLines,
+  f64Lit,
+  sizeToDouble,
+} from "./common.js";
 import { alwaysExactInteger, exactInteger } from "./integer-values.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
 import { BYTES_LENGTH_RANGE } from "../../ir/integer-loop-facts.js";
@@ -1412,6 +1419,20 @@ export function emitBytesIntrinsic(
         "scr_dataview_new",
         "ptr (ptr, double, i1 zeroext, double)",
         `ptr ${r.name}, double ${args[0]?.name ?? f64Lit(0)}, i1 ${args[1] ? "true" : "false"}, double ${args[1]?.name ?? f64Lit(0)}`,
+        true,
+        true,
+      );
+    case "bufferView":
+      // new T(storage, byteOffset?, length?) over the storage a buffer that
+      // never exists as a value erased into (lowerErasedBufferView): offsets
+      // stay relative to the storage's owner, and has_len keeps an omitted
+      // length distinct from every numeric value.
+      if (e.type.kind !== "bytes")
+        throw new InternalCompilerError("llvm emitter bug: bufferView result is not bytes");
+      return call(
+        "scr_bytes_buffer_view",
+        "ptr (ptr, i32, double, i1 zeroext, double)",
+        `ptr ${r.name}, i32 ${BYTES_ELEM_NUM[e.type.elem]}, double ${args[0]?.name ?? f64Lit(0)}, i1 ${args[1] ? "true" : "false"}, double ${args[1]?.name ?? f64Lit(0)}`,
         true,
         true,
       );
