@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { joinedParts, textSlices, writeTextPartsSync } from "./text-file.js";
+import { visitJoinedParts, visitTextSlices, writeTextPartsSync } from "./text-file.js";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -12,7 +12,8 @@ afterEach(() => {
 test("text slices keep surrogate pairs whole and escape as the whole text does", () => {
   const text = 'ab😀cé😀😀\ud800x"\\\n' + "z".repeat(5);
   for (let length = 2; length <= 8; length++) {
-    const slices = [...textSlices(text, length)];
+    const slices: string[] = [];
+    visitTextSlices(text, (slice) => slices.push(slice), length);
     expect(slices.join("")).toBe(text);
     for (const slice of slices) {
       expect(slice.length).toBeLessThanOrEqual(length);
@@ -24,7 +25,9 @@ test("text slices keep surrogate pairs whole and escape as the whole text does",
       JSON.stringify(text).slice(1, -1),
     );
   }
-  expect([...textSlices("")]).toEqual([]);
+  visitTextSlices("", () => {
+    throw new Error("an empty string emitted a slice");
+  });
 });
 
 test("a part larger than one slice is written as its UTF-8 bytes", () => {
@@ -45,7 +48,8 @@ test("small parts join into batches and a long part passes through whole", () =>
   const small = Array.from({ length: 3000 }, (_, index) => `line ${index}\n`);
   const long = "x".repeat(2 * 1024 * 1024);
   const parts = [...small, long, "tail"];
-  const joined = [...joinedParts(parts)];
+  const joined: string[] = [];
+  visitJoinedParts(parts, (part) => joined.push(part));
   expect(joined.join("")).toBe(parts.join(""));
   expect(joined.length).toBeLessThan(5);
   expect(joined).toContain("tail");

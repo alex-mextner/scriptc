@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { resolveBuildCacheRoot, resolveCompilerStateRoot } from "../backend/cache-root.js";
-import { joinedParts, writeTextGeneratedSync } from "./text-file.js";
+import { type TextPartsProducer, visitJoinedParts, writeTextPartsSync } from "./text-file.js";
 
 /** UTF-8 bytes one native compiler string can hold (the runtime's
  * SCR_STR_MAX_CAP). Exceeding it traps rather than throwing, so payloads
@@ -32,7 +32,9 @@ export function contentDigest(value: string | Uint8Array): string {
 /** contentDigest of the text the parts concatenate to. */
 export function partsDigest(parts: readonly string[]): string {
   const hash = createHash("sha256");
-  for (const part of joinedParts(parts)) hash.update(part);
+  visitJoinedParts(parts, (part) => {
+    hash.update(part);
+  });
   return hash.digest("hex");
 }
 
@@ -144,7 +146,7 @@ export class NativeCache {
   }
 
   /** Publish text parts without joining them into one string. */
-  writeParts(family: string, key: string, parts: Generator<string>): void {
+  writeParts(family: string, key: string, parts: TextPartsProducer): void {
     let stage: string | null = null;
     try {
       const directory = join(this.root, family);
@@ -152,7 +154,9 @@ export class NativeCache {
       stage = mkdtempSync(join(directory, ".write-"));
       // One pass over the parts: they may be generated while they are written.
       const hash = createHash("sha256");
-      writeTextGeneratedSync(join(stage, "payload"), parts, (slice) => hash.update(slice));
+      writeTextPartsSync(join(stage, "payload"), parts, (slice) => {
+        hash.update(slice);
+      });
       writeFileSync(join(stage, "digest"), hash.digest("hex") + "\n");
       const path = join(directory, key);
       renameSync(join(stage, "payload"), path);
@@ -171,14 +175,16 @@ export class NativeCache {
   /** Writes text parts under the digest of the text they concatenate to
    * (partsDigest), in one pass, and returns the digest; null when the write
    * failed. */
-  writeContentParts(family: string, parts: Generator<string>): string | null {
+  writeContentParts(family: string, parts: TextPartsProducer): string | null {
     let stage: string | null = null;
     try {
       const directory = join(this.root, family);
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       stage = mkdtempSync(join(directory, ".write-"));
       const hash = createHash("sha256");
-      writeTextGeneratedSync(join(stage, "payload"), parts, (slice) => hash.update(slice));
+      writeTextPartsSync(join(stage, "payload"), parts, (slice) => {
+        hash.update(slice);
+      });
       const digest = hash.digest("hex");
       writeFileSync(join(stage, "digest"), digest + "\n");
       const path = join(directory, digest);

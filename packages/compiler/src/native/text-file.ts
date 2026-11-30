@@ -27,17 +27,24 @@ export function batchTextParts(parts: readonly string[]): string[] {
 /** The most UTF-16 units of a part that one write encodes. */
 const TEXT_WRITE_LENGTH = 1024 * 1024;
 
+/** Supplies parts synchronously without materializing a second copy. */
+export type TextPartsProducer = (emit: (part: string) => void) => void;
+
 /** `text` in slices of at most `length` (2 or more) UTF-16 units. A slice
  * never ends between the two halves of a surrogate pair, so the slices
  * encode, as UTF-8 or as JSON string contents, to the encoding of `text`. */
-export function* textSlices(text: string, length = TEXT_WRITE_LENGTH): Generator<string> {
+export function visitTextSlices(
+  text: string,
+  emit: (slice: string) => void,
+  length = TEXT_WRITE_LENGTH,
+): void {
   for (let start = 0; start < text.length;) {
     let end = Math.min(text.length, start + length);
     if (end < text.length) {
       const unit = text.charCodeAt(end - 1);
       if (unit >= 0xd800 && unit <= 0xdbff) end--;
     }
-    yield text.slice(start, end);
+    emit(text.slice(start, end));
     start = end;
   }
 }
@@ -45,58 +52,45 @@ export function* textSlices(text: string, length = TEXT_WRITE_LENGTH): Generator
 /** `parts` with consecutive parts joined into strings of about
  * TEXT_WRITE_LENGTH UTF-16 units (a longer part passes through whole), so
  * writing or escaping many small parts takes few calls. */
-export function* joinedParts(parts: readonly string[]): Generator<string> {
+export function visitJoinedParts(parts: readonly string[], emit: (part: string) => void): void {
   let batch: string[] = [];
   let length = 0;
   for (const part of parts) {
     batch.push(part);
     length += part.length;
     if (length >= TEXT_WRITE_LENGTH) {
-      yield batch.length === 1 ? batch[0]! : batch.join("");
+      emit(batch.length === 1 ? batch[0]! : batch.join(""));
       batch = [];
       length = 0;
     }
   }
-  if (batch.length > 0) yield batch.join("");
+  if (batch.length > 0) emit(batch.join(""));
 }
 
-/** Encodes and writes `part` to `fd` in slices (`textSlices`), so a large
- * part is never encoded whole. `written` sees each slice after it is
- * written. */
+/** Encodes and writes a part in bounded slices. `written` sees each slice
+ * after it is written. */
 function writeTextPart(fd: number, part: string, written?: (slice: string) => void): void {
-  for (const slice of textSlices(part)) {
+  visitTextSlices(part, (slice) => {
     const bytes = Buffer.from(slice, "utf8");
     for (let offset = 0; offset < bytes.length;) {
       offset += writeSync(fd, bytes, offset, bytes.length - offset);
     }
     written?.(slice);
-  }
+  });
 }
 
-/** Write text parts to `path` in order without joining them whole: small
- * parts are written in batches (`joinedParts`). */
+/** Write ordered parts without joining them whole. Arrays are batched;
+ * a producer supplies its parts directly while the file is open. */
 export function writeTextPartsSync(
   path: string,
-  parts: readonly string[],
+  parts: readonly string[] | TextPartsProducer,
   written?: (slice: string) => void,
 ): void {
   const fd = openSync(path, "w");
   try {
-    for (const part of joinedParts(parts)) writeTextPart(fd, part, written);
-  } finally {
-    closeSync(fd);
-  }
-}
-
-/** writeTextPartsSync for parts generated while they are written. */
-export function writeTextGeneratedSync(
-  path: string,
-  parts: Generator<string>,
-  written?: (slice: string) => void,
-): void {
-  const fd = openSync(path, "w");
-  try {
-    for (const part of parts) writeTextPart(fd, part, written);
+    const write = (part: string): void => writeTextPart(fd, part, written);
+    if (typeof parts === "function") parts(write);
+    else visitJoinedParts(parts, write);
   } finally {
     closeSync(fd);
   }

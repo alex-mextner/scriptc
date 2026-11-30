@@ -54,7 +54,7 @@ import { libnodeCacheKeyFor } from "../node-islands/libnode.js";
 import type { LibraryProfile } from "../library/library-profile.js";
 import { serializeModuleParts } from "../ir/serialize.js";
 import { contentDigest, NATIVE_STRING_BYTES, type NativeCache } from "./cache.js";
-import { batchTextParts, joinedParts } from "./text-file.js";
+import { batchTextParts, type TextPartsProducer, visitJoinedParts } from "./text-file.js";
 import type { NativeToolchain } from "./toolchain.js";
 import { nativeFileIdentity } from "./file-identity.js";
 
@@ -101,38 +101,41 @@ interface FrontendCacheEntry {
 }
 
 /** The entry's JSON text, generated as it is written. */
-function* frontendCacheParts(
+function frontendCacheParts(
   probes: FrontendInputSnapshot,
   input: NativeExecutableInput,
   llvmDigest: string,
-): Generator<string> {
+  emit: (part: string) => void,
+): void {
   const metadata = JSON.stringify({
     schema: "scriptc.native-frontend.v4",
     probes,
     input: { ...input, llvm: [], ir: null, llvmDigest: undefined },
     llvm: llvmDigest,
   });
-  yield metadata.slice(0, metadata.length - 1);
-  if (input.ir === null) yield ',"ir":null}';
+  emit(metadata.slice(0, metadata.length - 1));
+  if (input.ir === null) emit(',"ir":null}');
   else {
-    yield ',"ir":[';
+    emit(',"ir":[');
     for (let index = 0; index < input.ir.length; index++) {
-      if (index > 0) yield ",";
-      yield JSON.stringify(input.ir[index]!);
+      if (index > 0) emit(",");
+      emit(JSON.stringify(input.ir[index]!));
     }
-    yield "]}";
+    emit("]}");
   }
 }
 
 /** The parts while their total length stays within `limit`; past it, a
  * throw abandons the write. */
-function* boundedParts(parts: Generator<string>, limit: number): Generator<string> {
-  let length = 0;
-  for (const part of parts) {
-    length += part.length;
-    if (length > limit) throw new Error("frontend cache entry exceeds one native string");
-    yield part;
-  }
+function boundedParts(parts: TextPartsProducer, limit: number): TextPartsProducer {
+  return (emit) => {
+    let length = 0;
+    parts((part) => {
+      length += part.length;
+      if (length > limit) throw new Error("frontend cache entry exceeds one native string");
+      emit(part);
+    });
+  };
 }
 
 /** Publish an entry, and the LLVM text's entry unless `input` already names
@@ -150,14 +153,17 @@ function publishFrontendCache(
     input.llvmDigest ??
     cache.writeContentParts(
       "frontend-llvm",
-      boundedParts(joinedParts(input.llvm), NATIVE_STRING_BYTES),
+      boundedParts((emit) => visitJoinedParts(input.llvm, emit), NATIVE_STRING_BYTES),
     );
   if (llvmDigest === null) return;
   input.llvmDigest = llvmDigest;
   cache.writeParts(
     "frontend",
     key,
-    boundedParts(frontendCacheParts(probes, input, llvmDigest), NATIVE_STRING_BYTES),
+    boundedParts(
+      (emit) => frontendCacheParts(probes, input, llvmDigest, emit),
+      NATIVE_STRING_BYTES,
+    ),
   );
 }
 

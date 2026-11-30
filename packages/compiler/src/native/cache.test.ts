@@ -19,15 +19,13 @@ import {
   openNativeCache,
   partsDigest,
 } from "./cache.js";
+import type { TextPartsProducer } from "./text-file.js";
 
 const directories: string[] = [];
 function directory(): string {
   const path = mkdtempSync(join(tmpdir(), "scriptc-native-cache-test-"));
   directories.push(path);
   return path;
-}
-function* generate(parts: readonly string[]): Generator<string> {
-  yield* parts;
 }
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -63,7 +61,7 @@ test("text parts publish one digest-checked entry and oversized reads are misses
   const key = contentDigest("parts identity");
   const parts = ['{"a":', '"\u00e9é😀"', ",", "", '"b":1}'];
   // Parts are generated while they are written, and hashed in the same pass.
-  cache.writeParts("frontend", key, generate(parts));
+  cache.writeParts("frontend", key, (emit) => parts.forEach(emit));
   const bytes = cache.read("frontend", key);
   expect(bytes?.toString("utf8")).toBe(parts.join(""));
   expect(readFileSync(join(cache.root, "frontend", key + ".sha256"), "utf8").trim()).toBe(
@@ -76,7 +74,7 @@ test("text parts publish one digest-checked entry and oversized reads are misses
 test("text parts written by content are named by their digest and read back only intact", () => {
   const cache = new NativeCache(directory());
   const parts = ["define void @f() {", "\u00e9😀", "", "}\n"];
-  const digest = cache.writeContentParts("frontend-llvm", generate(parts));
+  const digest = cache.writeContentParts("frontend-llvm", (emit) => parts.forEach(emit));
   expect(digest).toBe(partsDigest(parts));
   expect(cache.readContent("frontend-llvm", digest!)?.toString("utf8")).toBe(parts.join(""));
   const length = Buffer.byteLength(parts.join(""));
@@ -92,6 +90,21 @@ test("a failed cache publication does not fail the build or replace unrelated fi
   writeFileSync(occupied, "keep");
   expect(() => cache.write("object", contentDigest("key"), "payload")).not.toThrow();
   expect(readFileSync(occupied, "utf8")).toBe("keep");
+});
+
+test("a producer that stops after writing does not publish partial bytes", () => {
+  const cache = new NativeCache(directory());
+  const key = contentDigest("previous");
+  const previous = Buffer.from("previous");
+  cache.write("frontend", key, previous);
+  const interrupted: TextPartsProducer = (emit) => {
+    emit("incomplete");
+    throw new Error("the producer exceeded its limit");
+  };
+  cache.writeParts("frontend", key, interrupted);
+  expect(cache.read("frontend", key)).toEqual(previous);
+  expect(cache.writeContentParts("frontend", interrupted)).toBeNull();
+  expect(cache.readContent("frontend", contentDigest("incomplete"))).toBeNull();
 });
 
 test("eviction removes oldest complete entries and leaves unrelated paths alone", () => {
