@@ -68,6 +68,13 @@ test("an export that returns a class instance has a retire export that releases 
     expect(ll).toMatch(
       /^define double @step\(ptr %\w+, double %\w+\)[^\n]*\{\nentry:\n {2}%r = tail call double @sc_bf_step\(/m,
     );
+    // A warm step takes no reference and allocates nothing: its body reads
+    // and writes the instance it was lent.
+    const body = /^define internal double @sc_bf_step\([\s\S]*?^\}/m.exec(ll);
+    expect(body).not.toBeNull();
+    expect(body![0]).not.toMatch(
+      /@sc_(retain|release|new)_Scratch|@scr_bytes_new|@scr_rt_(c|m)alloc/,
+    );
     const retire = /^define void @"open\.retire"\(ptr %(\w+)\)[^\n]*\{[\s\S]*?^\}/m.exec(ll);
     expect(retire).not.toBeNull();
     expect(retire![0]).toMatch(/call void @sc_release_Scratch\(ptr %/);
