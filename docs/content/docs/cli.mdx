@@ -81,13 +81,12 @@ Different output kinds accumulate in `.scriptc/`; rebuilding a kind updates its 
 
 `scriptc build --lib --profile <profile.json>` compiles the entry module named in a library profile into a static archive (`<name>.lib.a`) that a host application links, or into a Wasm reactor (`<name>.wasm`) on `wasm32-wasi`. The profile declares the exported functions and their symbols. Library builds take no input file and don't accept `--emit`, `--print`, `--optimization`, `--strip`, `--ffi`, `--npm-static`, or `--define`; the profile controls emission and optimization. See [WebAssembly Modules](/docs/wasm) for a complete profile and [iOS and Android](/docs/platforms#ios-and-android-arm64-library-mode) for mobile targets.
 
-
 A checked conversion that shares a source object preserves its identity inside a library. A class test reads the value's live prototype chain. Both operations are synchronous and need no event loop.
 
 The compiler API can supply `ffiProfilePath` to `compileLibrary` for native static archives. The normal
 [FFI manifest](/docs/ffi) describes direct C imports, including borrowed byte views; the host application's final link
 must define the symbols. This mode does not accept dynamic library bindings, callbacks in the import manifest, or
-linker inputs. A library with registered host callback channels cannot use this option.
+linker inputs. A library with registered host callback channels or a contract sidecar cannot use this option.
 
 ## scriptc run
 

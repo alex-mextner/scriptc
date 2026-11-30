@@ -164,16 +164,25 @@ describe("FFI borrowed-bytes views", () => {
     await buildAndRead(["changed"]);
   });
 
-  test("a native library refuses callback-bearing static imports", async () => {
-    const outDir = join(cacheRoot, "library-refuse");
+  test.each([
+    { mode: "callbacks", diagnostic: "direct static functions" },
+    { mode: "sidecar", diagnostic: "sidecar identity does not cover static imports" },
+  ])("a native library refuses static imports with $mode", async ({ mode, diagnostic }) => {
+    const outDir = join(cacheRoot, `library-refuse-${mode}`);
     mkdirSync(outDir, { recursive: true });
-    writeFileSync(join(outDir, "entry.ts"), "export function read(): number { return 0; }\n");
+    writeFileSync(
+      join(outDir, "entry.ts"),
+      declarations +
+        "\nexport type Model = { value: number };\n" +
+        "export type Msg = { kind: 'read' } | { kind: 'write'; value: number };\n" +
+        "export function read(): number { return 0; }\n",
+    );
     const profilePath = join(outDir, "library.json");
     writeFileSync(
       profilePath,
       JSON.stringify({
         profile_format: 1,
-        name: "callback-import-refusal",
+        name: "static-import-refusal",
         entry: "entry.ts",
         emission: "llvm",
         abi: {
@@ -184,16 +193,29 @@ describe("FFI borrowed-bytes views", () => {
           result_reset_symbol: null,
         },
         exports: [{ export: "read", symbol: "br_read", params: [], returns: "f64" }],
+        ...(mode === "sidecar"
+          ? {
+              sidecar: {
+                wire_version: 1,
+                abi_version: 1,
+                snapshot_format: 1,
+                build_id_symbol: "br_build_id",
+                abi_version_symbol: "br_abi_version",
+                model: "Model",
+                msg: "Msg",
+              },
+            }
+          : {}),
       }),
     );
     const result = await compileLibrary({
       profilePath,
-      ffiProfilePath: profile(outDir, [], true),
+      ffiProfilePath: profile(outDir, [], mode === "callbacks"),
       outDir,
       sanitize,
     });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.diagnostics[0]?.message).toContain("direct static functions");
+    if (!result.ok) expect(result.diagnostics[0]?.message).toContain(diagnostic);
   });
   test("read, write, subarray, pass down, return and capture a view; a release detaches it", async () => {
     const outDir = join(cacheRoot, "run");

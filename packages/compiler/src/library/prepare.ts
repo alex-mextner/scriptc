@@ -132,6 +132,9 @@ export function libraryStaticImports(
       ),
     ]);
   }
+  if (profile.sidecar !== null) {
+    return fail([ffiProfileDiag("sidecar identity does not cover static imports", path)]);
+  }
   const owned = new Set(libraryAbiSymbols(profile));
   const collision = ffi.functions.find(({ name, symbol }) => owned.has(name) || owned.has(symbol));
   if (collision !== undefined) {
