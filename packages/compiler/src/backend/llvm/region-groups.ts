@@ -794,6 +794,12 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
     if (p.kind === "return") return "returned";
     if (p.kind === "throw") return "thrown";
     if (p.kind === "exprStmt") return "kept";
+    // A loop variable holds elements read out of the iterable: under a loan
+    // it shares what the iterable lends (the arena reads it as kept).
+    if (loanMode && p.kind === "forOf" && same(p.iterable, value)) {
+      out.bound = p.localId;
+      return "bound";
+    }
     const target = storeOf(value, p);
     if (target !== undefined) {
       out.target = storeTarget(target);

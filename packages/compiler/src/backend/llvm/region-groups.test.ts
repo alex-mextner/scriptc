@@ -794,6 +794,15 @@ function keepsSubarray(cols: readonly Uint8Array[]): number {
   stash.push(cols[0]!.subarray(1));
   return stash.length;
 }
+function keepsLoopElement(cols: readonly Uint8Array[]): number {
+  for (const col of cols) stash.push(col);
+  return stash.length;
+}
+function keepsLoopElementOfAlias(cols: readonly Uint8Array[]): number {
+  const same = cols;
+  for (const col of same) stash.push(col.subarray(0));
+  return stash.length;
+}
 function keepsCopy(cols: readonly Uint8Array[]): number {
   kept = cols.slice();
   return kept.length;
@@ -838,7 +847,7 @@ function boxes(): number {
 const cols = [new Uint8Array([1, 2, 3]), new Uint8Array([4, 5])];
 console.log(
   readsOnly(cols, 2) + passesDown(cols, 2) + keepsList(cols) + keepsElement(cols) + storesInField(cols) +
-    storesInCallLocal(cols) + sumsFirst(cols) + boxes() + keepsSubarray(cols) + keepsCopy(cols) + returnsElement(cols).length + returnsView(cols).byteLength +
+    storesInCallLocal(cols) + sumsFirst(cols) + boxes() + keepsSubarray(cols) + keepsCopy(cols) + keepsLoopElement(cols) + keepsLoopElementOfAlias(cols) + returnsElement(cols).length + returnsView(cols).byteLength +
     callsBack(cols, (c) => stash.push(c)) + [...yields(cols)].length,
 );
 `;
@@ -876,10 +885,38 @@ test("a column list is lent only where no element, buffer or view of it outlives
     "yields",
     "keepsSubarray",
     "keepsCopy",
+    "keepsLoopElement",
+    "keepsLoopElementOfAlias",
   ];
   expect(escapes.filter(lent)).toEqual([]);
 });
 
+test("a for…of loop variable over a lent list is part of what the list lends", async () => {
+  const mod = await moduleFor(`
+const stash: Uint8Array[] = [];
+function keep(cols: readonly Uint8Array[]): number {
+  for (const col of cols) stash.push(col);
+  return stash.length;
+}
+console.log(keep([new Uint8Array(1)]));
+`);
+  // An array's for…of lowers to an indexed loop; other iterations lower to a
+  // forOf statement. Write this loop in that form: its variable binds each
+  // element, and keeping one keeps the list.
+  const keep = mod.functions.find((fn) => fn.name === "keep")!;
+  const block = keep.body[0]!;
+  if (block.kind !== "block") throw new Error(`keep lowered to ${block.kind}`);
+  const [iterator, loop] = block.body;
+  if (iterator?.kind !== "varDecl" || iterator.init === null || loop?.kind !== "for")
+    throw new Error("keep's loop lowered to another shape");
+  const [element, ...rest] = loop.body;
+  if (element?.kind !== "varDecl") throw new Error("keep's loop binds no element first");
+  block.body = [
+    iterator,
+    { kind: "forOf", localId: element.localId, iterable: iterator.init, body: rest, loc: loop.loc },
+  ];
+  expect(analyzeRegionGroups(mod).loan.get("keep")?.has(0)).toBe(false);
+});
 test("the source table names the allocation kinds", () => {
   const allocations = Object.entries(SOURCE_KINDS)
     .filter(([, how]) => how === "allocation")
