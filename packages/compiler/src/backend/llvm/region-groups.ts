@@ -80,13 +80,42 @@ export interface RegionGroups {
    * each of them in the frame; it does not say where their own memory
    * comes from (region-sites.ts decides that). Computed on request. */
   holders: (root: Node) => Set<Node>;
+  /** Each function's loans: the parameters that neither the function nor
+   * anything it hands them to keeps past its return, where a typed array read
+   * out of a parameter, and every buffer or view over its bytes, is part of
+   * what the parameter lends (never returned past its owner, stored in a
+   * field, a collection or an atom, or live across a yield). A scalar read
+   * out of a lent view (a length, an offset, an
+   * element) is the reader's own. A suspending function lends nothing, and a
+   * value handed to a function value or a library call that is not a view
+   * constructor is kept. The arena summaries above do not read it. */
+  loan: ReadonlyMap<string, ReadonlySet<number>>;
+}
+
+/** Which types a summary follows: the arena's references, or for a loan also
+ * the typed arrays and buffers that share a lent array's bytes. */
+type Carries = (t: IrType) => boolean;
+const loanCarries: Carries = (t) => refType(t) || t.kind === "bytes" || t.kind === "dyn";
+/** `xs[i]` where the index is not proven in range lowers to a call of the
+ * checked element read `%arr.idxOr.<elem>`, one helper per element type
+ * (contracts/check.ts reads it the same way): its result is an element of
+ * its first argument. */
+function elementRead(child: Node, parent: Node | undefined): boolean {
+  return (
+    parent !== undefined &&
+    parent.kind === "call" &&
+    parent.callee.startsWith("%arr.idxOr.") &&
+    same(parent.args[0], child)
+  );
 }
 
 /** Projections whose result is a reference read out of the operand.
  * Strings are leaves, not group members: reading one out of a member and
- * keeping it anywhere keeps no member. */
-function projection(child: Node, parent: Node | undefined): boolean {
-  if (parent === undefined || !isExpr(parent) || !refType(parent.type)) return false;
+ * keeping it anywhere keeps no member. A typed array is a leaf of the arena
+ * too; under loanCarries, its buffer, a view over that buffer or over its
+ * own bytes, and a typed array read out of an array, share what it lends. */
+function projection(child: Node, parent: Node | undefined, carries: Carries = refType): boolean {
+  if (parent === undefined || !isExpr(parent) || !carries(parent.type)) return false;
   switch (parent.kind) {
     case "fieldGet":
     case "recordGet":
@@ -105,6 +134,15 @@ function projection(child: Node, parent: Node | undefined): boolean {
     // A removed element is still one of the array's values.
     case "arrIntrinsic":
       return same(parent.receiver, child) && (parent.method === "pop" || parent.method === "shift");
+    // `.buffer`, `subarray` and the methods that answer their receiver;
+    // `slice` copies.
+    case "bytesIntrinsic":
+      return same(parent.receiver, child) && parent.method !== "slice";
+    // `new DataView(buffer, …)` and the typed-array views over a buffer.
+    case "libCall":
+      return parent.fn.startsWith("arrayBuffer.view") && same(parent.args[0], child);
+    case "bytesNew":
+      return parent.source !== null && same(parent.source, child);
     default:
       return false;
   }
@@ -378,7 +416,11 @@ export function contentOf(value: Node, parent: Node): boolean {
  * removed), or a fresh collection holding the keys or values of the Map or
  * Set `child` (`new Map(m)`, `new Set(m.values())`, `[...s]`): the elements
  * share the fate of the copy. Strings are leaves, not members. */
-function copiesElements(child: Node, parent: Node | undefined): boolean {
+function copiesElements(
+  child: Node,
+  parent: Node | undefined,
+  carries: Carries = refType,
+): boolean {
   if (parent === undefined || !isExpr(child)) return false;
   if (parent.kind === "mapIntrinsic" || parent.kind === "setIntrinsic") {
     if (!same(parent.receiver, child) || !COLLECTION_COPIES.has(parent.method)) return false;
@@ -399,7 +441,7 @@ function copiesElements(child: Node, parent: Node | undefined): boolean {
   )
     return false;
   const t = child.type;
-  return t.kind === "array" && refType(t.elem);
+  return t.kind === "array" && carries(t.elem);
 }
 
 /** Array intrinsics that copy their array arguments' elements. */
@@ -647,8 +689,9 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
     }
   };
 
-  // Deep summaries.
+  // Deep summaries, and the loans solved the same way with loanCarries.
   const deep = new Map<string, Set<number>>();
+  const loan = new Map<string, Set<number>>();
   // Internal parameters: ones a leak-free function only borrows, returns, or
   // stores into the graphs of values it allocates (so an argument a caller
   // allocated stays inside the caller's group). Optimistic, refined below.
@@ -662,6 +705,10 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
   // While finding roots: a value passed to the function's own callback
   // parameter leaves the frame (its callers' callbacks are unknown here).
   let framePass = false;
+  // While solving loans: summaries follow loanCarries and consult `loan`.
+  let loanMode = false;
+  const carries: Carries = (t) => (loanMode ? loanCarries(t) : refType(t));
+  const summaries = (): Map<string, Set<number>> => (loanMode ? loan : deep);
   const keeps = (child: Node, parent: Node | undefined): boolean => {
     if (parent?.kind === "virtualCall") {
       const index = indexOfNode(parent.args, child);
@@ -670,7 +717,7 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
         index >= 0 &&
         targets !== null &&
         targets.length > 0 &&
-        targets.every((t) => deep.get(t)?.has(index) === true)
+        targets.every((t) => summaries().get(t)?.has(index) === true)
       );
     }
     // A spread copies the array's elements into another array: they
@@ -682,14 +729,17 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
       isExpr(child)
     ) {
       const t = child.type;
-      return t.kind !== "array" || !refType(t.elem);
+      return t.kind !== "array" || !carries(t.elem);
     }
     if (callbackArg(child, parent)) return true;
     if (parent?.kind === "jsonStringify") return true;
     // Comparisons only read their operands.
     if (parent?.kind === "strCmp" || parent?.kind === "strEq") return true;
     if (parent?.kind === "bin" && !refType(parent.type)) return true;
-    return keepsInFrame(child, parent, deep);
+    // A typed-array operation on a lent view reads it, writes it in place,
+    // or copies another array's bytes into it: none keeps an operand.
+    if (loanMode && parent?.kind === "bytesIntrinsic") return true;
+    return keepsInFrame(child, parent, summaries());
   };
 
   /** How the value of `node` (`parents` its ancestors) is used, after the
@@ -704,8 +754,10 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
     while (
       at >= 0 &&
       (transparent(value, parents[at]) ||
-        copiesElements(value, parents[at]) ||
-        (projections && projection(value, parents[at])))
+        copiesElements(value, parents[at], carries) ||
+        (projections &&
+          (projection(value, parents[at], carries) ||
+            (loanMode && elementRead(value, parents[at])))))
     )
       value = parents[at--]!;
     const p = at >= 0 ? parents[at] : undefined;
@@ -731,7 +783,9 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
       const i = indexOfNode(p.args, value) >= 0 ? paramIndex(current, p.callee) : -1;
       if (i >= 0 && callbacks.get(current.name)!.has(i)) return "kept";
     }
-    if (p.kind === "call") {
+    // `internal` follows the arena's references only, so a loan does not
+    // spend it.
+    if (p.kind === "call" && !loanMode) {
       const c = p;
       const i = indexOfNode(c.args, value);
       // The callee may hand the value to the callbacks it is passed, which
@@ -783,8 +837,10 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
     sources: number[];
   }
   const flats = new Map<string, Flat>();
+  const loanFlats = new Map<string, Flat>();
   const flatOf = (fn: IrFunction): Flat => {
-    let flat = flats.get(fn.name);
+    const cache = loanMode ? loanFlats : flats;
+    let flat = cache.get(fn.name);
     if (flat !== undefined) return flat;
     flat = { nodes: [], parent: [], refs: [], sources: [] };
     const f = flat;
@@ -796,10 +852,10 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
       f.nodes.push(node);
       f.parent.push(parent === undefined ? -1 : index.get(parent)!);
       if (source(node)) f.sources.push(i);
-      if (node.kind === "varRef" && (refType(node.type) || node.type.kind === "string"))
+      if (node.kind === "varRef" && (carries(node.type) || node.type.kind === "string"))
         f.refs.push(i);
     });
-    flats.set(fn.name, flat);
+    cache.set(fn.name, flat);
     return flat;
   };
   /** The ancestors of node `i` of `flat`, outermost first, into `out`. */
@@ -937,18 +993,19 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
   };
 
   const solveDeep = (): void => {
+    const out = summaries();
     for (const fn of mod.functions) {
       const safe = new Set<number>();
       if (!suspends(fn))
         fn.params.forEach((param, i) => {
           const local = fn.locals.find((l) => l.id === param.localId);
-          if ((refType(param.type) || param.type.kind === "string") && local?.boxed !== true)
+          if ((carries(param.type) || param.type.kind === "string") && local?.boxed !== true)
             safe.add(i);
         });
-      deep.set(fn.name, safe);
+      out.set(fn.name, safe);
     }
     solve(allNames(), referrers, (fn) => {
-      const safe = deep.get(fn.name)!;
+      const safe = out.get(fn.name)!;
       if (safe.size === 0) return false;
       const esc = escapingLocals(fn, null);
       let changed = false;
@@ -962,6 +1019,10 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
     });
   };
   solveDeep();
+  // Loans read no arena summary, so they are solved once, here.
+  loanMode = true;
+  solveDeep();
+  loanMode = false;
 
   // Leak-free and fresh functions, optimistic.
   const leakFree = new Set<string>();
@@ -1668,6 +1729,7 @@ export function analyzeRegionGroups(mod: IrModule): RegionGroups {
     leakFree,
     allocates,
     holders,
+    loan,
   };
 }
 

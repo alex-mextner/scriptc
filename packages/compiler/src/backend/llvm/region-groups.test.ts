@@ -755,6 +755,131 @@ console.log(total);
   expect(callsOf(mod, "sharedOrNull").some((c) => groups.roots.has(c))).toBe(false);
 });
 
+const COLUMN_LIST = `
+let kept: readonly Uint8Array[] = [];
+const stash: Uint8Array[] = [];
+class Holder {
+  cols: readonly Uint8Array[] = [];
+}
+const holder = new Holder();
+function readsOnly(cols: readonly Uint8Array[], rows: number): number {
+  let s = 0;
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i]!;
+    const view = new DataView(col.buffer, col.byteOffset, col.byteLength);
+    for (let r = 0; r < rows && r < col.byteLength; r++) s += view.getUint8(r);
+  }
+  return s;
+}
+function sumColumn(col: Uint8Array): number {
+  let s = 0;
+  for (let r = 0; r < col.length; r++) s += col[r]!;
+  return s + col.byteOffset;
+}
+function sumsFirst(cols: readonly Uint8Array[]): number {
+  return sumColumn(cols[0]!);
+}
+function passesDown(cols: readonly Uint8Array[], rows: number): number {
+  return readsOnly(cols, rows) + 1;
+}
+function keepsList(cols: readonly Uint8Array[]): number {
+  kept = cols;
+  return kept.length;
+}
+function keepsElement(cols: readonly Uint8Array[]): number {
+  stash.push(cols[0]!);
+  return stash.length;
+}
+function keepsSubarray(cols: readonly Uint8Array[]): number {
+  stash.push(cols[0]!.subarray(1));
+  return stash.length;
+}
+function keepsCopy(cols: readonly Uint8Array[]): number {
+  kept = cols.slice();
+  return kept.length;
+}
+function storesInField(cols: readonly Uint8Array[]): number {
+  holder.cols = cols;
+  return holder.cols.length;
+}
+function storesInCallLocal(cols: readonly Uint8Array[]): number {
+  const local = new Holder();
+  local.cols = cols;
+  return local.cols.length;
+}
+function returnsElement(cols: readonly Uint8Array[]): Uint8Array {
+  return cols[0]!;
+}
+function returnsView(cols: readonly Uint8Array[]): DataView {
+  const col = cols[0]!;
+  return new DataView(col.buffer, col.byteOffset, col.byteLength);
+}
+function callsBack(cols: readonly Uint8Array[], f: (c: Uint8Array) => number): number {
+  return f(cols[0]!);
+}
+function* yields(cols: readonly Uint8Array[]): Generator<number> {
+  yield cols.length;
+}
+class Box {
+  data: Uint8Array;
+  constructor(data: Uint8Array) {
+    this.data = data;
+  }
+}
+function stashBytes(box: Box): number {
+  stash.push(box.data);
+  return stash.length;
+}
+function boxes(): number {
+  let n = 0;
+  for (let i = 0; i < 3; i++) n += stashBytes(new Box(new Uint8Array(4)));
+  return n;
+}
+const cols = [new Uint8Array([1, 2, 3]), new Uint8Array([4, 5])];
+console.log(
+  readsOnly(cols, 2) + passesDown(cols, 2) + keepsList(cols) + keepsElement(cols) + storesInField(cols) +
+    storesInCallLocal(cols) + sumsFirst(cols) + boxes() + keepsSubarray(cols) + keepsCopy(cols) + returnsElement(cols).length + returnsView(cols).byteLength +
+    callsBack(cols, (c) => stash.push(c)) + [...yields(cols)].length,
+);
+`;
+
+test("a column list is lent only where no element, buffer or view of it outlives the call", async () => {
+  const mod = await moduleFor(COLUMN_LIST);
+  const groups = analyzeRegionGroups(mod);
+  const lent = (fn: string): boolean => groups.loan.get(fn)?.has(0) === true;
+  expect(["readsOnly", "passesDown", "sumsFirst"].filter((fn) => !lent(fn))).toEqual([]);
+  // The arena follows its own references only: a typed array read out of a
+  // box is no group member, so keeping it keeps no box, and the box stays a
+  // root although the callee lends nothing.
+  expect(lent("stashBytes")).toBe(false);
+  const boxRoots: Node[] = [];
+  const visit = (node: Node): void => {
+    if (node.kind === "new" && node.className === "Box" && groups.roots.has(node))
+      boxRoots.push(node);
+    const kids: Node[] = [];
+    children(node, kids);
+    for (const k of kids) visit(k);
+  };
+  for (const fn of mod.functions) if (fn.name === "boxes") for (const s of fn.body) visit(s);
+  expect(boxRoots).toHaveLength(1);
+  // A lent value is never returned past its owner, stored in a field, a
+  // collection or an atom, or live across a yield; a callback may keep what
+  // it is handed. A call-local holder is a store too.
+  const escapes = [
+    "keepsList",
+    "keepsElement",
+    "storesInField",
+    "storesInCallLocal",
+    "returnsElement",
+    "returnsView",
+    "callsBack",
+    "yields",
+    "keepsSubarray",
+    "keepsCopy",
+  ];
+  expect(escapes.filter(lent)).toEqual([]);
+});
+
 test("the source table names the allocation kinds", () => {
   const allocations = Object.entries(SOURCE_KINDS)
     .filter(([, how]) => how === "allocation")
