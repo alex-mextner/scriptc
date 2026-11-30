@@ -162,6 +162,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       // that value like the box it replaces did: closures created later
       // read the slot, so it takes none of the borrowed forms below.
       const owning = emitter.valueBindings.has(s.localId);
+      if (s.init?.kind === "closure" && b.kind === "local" && !owning) {
+        const callback = emitter.stackCallbacks.emitLocal(emitter, s.localId, s.init);
+        if (callback !== null) {
+          B.line(`store ptr ${callback.name}, ptr ${b.slot}`);
+          break;
+        }
+      }
       if (
         emitter.borrowedMapGets.has(s.localId) &&
         b.kind === "local" &&

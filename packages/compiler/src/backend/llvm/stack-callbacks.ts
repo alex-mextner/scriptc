@@ -16,6 +16,24 @@ export class StackCallbacks {
     this.remaining = enabled ? 4096 : 0;
   }
 
+  /** A local callback may live longer than a statement. Only lend value captures
+   * backed by unchanged borrowed parameters: their owners live for the entire
+   * call. A captured box takes a statement owner in emit and cannot be lent here. */
+  emitLocal(host: LlvmEmitterContext, id: string, value: IrExpr): LlValue | null {
+    if (
+      this.remaining === 0 ||
+      value.kind !== "closure" ||
+      value.adapts === true ||
+      value.captures.length === 0 ||
+      !host.callLifetimes.locals.get(host.currentFunctionName)?.has(id) ||
+      !value.captures.every((capture) => host.borrowedParameters.has(capture))
+    )
+      return null;
+    return host.valueCaptures.slots(value.fnName).size === value.captures.length
+      ? this.emit(host, value)
+      : null;
+  }
+
   emit(host: LlvmEmitterContext, value: IrExpr): LlValue | null {
     if (value.kind !== "closure" || value.captures.length > 32) return null;
     // An environment that holds values has one more word, its descriptor,

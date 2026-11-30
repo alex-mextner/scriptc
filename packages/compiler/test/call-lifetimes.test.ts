@@ -39,6 +39,15 @@ function body(llvm: string, symbol: string): string {
   return found![0];
 }
 
+test("a local callback that only borrows unchanged arguments needs no heap environment", async () => {
+  const file = new URL("../../../tests/corpus/local-callback-borrow.ts", import.meta.url);
+  const llvm = emitLlvmModule(await lower(await readFile(file, "utf8")));
+  const local = body(llvm, "sc_bf_nameFor");
+  expect(local).not.toContain("@scr_closure_new");
+  expect(local).not.toContain("@scr_closure_release");
+  expect(body(llvm, "sc_bf_deferred")).toContain("@scr_closure_new");
+});
+
 test("invocation-only callbacks use bounded environments through synchronous relays", async () => {
   const mod = await lower(`
 function invoke(fn: (value: number) => number, value: number): number { return fn(value); }
