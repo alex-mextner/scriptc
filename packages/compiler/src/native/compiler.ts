@@ -52,7 +52,7 @@ import { nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic
 import { loadFfiProfile, type FfiProfile } from "../ffi/ffi-manifest.js";
 import { analyzeWithFrontend } from "../frontend/analysis.js";
 import { analyzeWithVerdictCache } from "../coverage/verdict-cache.js";
-import type { FrontendFactory } from "../frontend/pipeline.js";
+import type { BorrowedFrontend, FrontendFactory } from "../frontend/pipeline.js";
 import { runNativeFrontend } from "../frontend/pipeline-native.js";
 import type { FrontendInputSnapshot } from "../frontend/input-tracker.js";
 import { loadLibraryProfile } from "../library/library-profile.js";
@@ -497,9 +497,13 @@ export class NativeCompiler {
     return { paths: [output] };
   }
 
-  compile(entry: string, options: CompileRequestOptions): CompileRequestResult {
+  compile(
+    entry: string,
+    options: CompileRequestOptions,
+    borrowed?: BorrowedFrontend,
+  ): CompileRequestResult {
     const sink: NativeCompileSink = { warnings: [], sources: new Map() };
-    const result = this.compileWithWarnings(entry, options, sink);
+    const result = this.compileWithWarnings(entry, options, sink, borrowed);
     // Divergence warnings and the islands the build ran ride a successful
     // result (never a failure).
     if (!result.ok) return result;
@@ -513,6 +517,7 @@ export class NativeCompiler {
     entry: string,
     options: CompileRequestOptions,
     sink: NativeCompileSink,
+    borrowed: BorrowedFrontend | undefined,
   ): CompileRequestResult {
     const timing = compilationTiming();
     const toolchain = this.toolchain;
@@ -568,7 +573,7 @@ export class NativeCompiler {
       // in place (native/unchanged.ts), before the frontend reads a source. A
       // build that writes or reads a lowered program always runs.
       const unchangedKey =
-        outputKind === "exe" && !usesLoweredProgram(options)
+        borrowed === undefined && outputKind === "exe" && !usesLoweredProgram(options)
           ? unchangedBuildKey({
               entry,
               options,
@@ -607,7 +612,7 @@ export class NativeCompiler {
         options,
         ffi,
         toolchain,
-        this.frontend,
+        borrowed ?? this.frontend,
         this.cache,
         timing,
         (inputs) => {

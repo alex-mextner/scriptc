@@ -28,7 +28,7 @@ export interface Ts7ProjectCompilerOptions extends Ts7CompilerOptionsData {
   allowSyntheticDefaultImports?: boolean;
 }
 
-interface Ts7ReportedProjectData extends Ts7ProjectData {
+export interface Ts7ReportedProjectData extends Ts7ProjectData {
   compilerOptions: Ts7ProjectCompilerOptions;
 }
 
@@ -134,6 +134,9 @@ export interface Ts7CheckedFileDiagnosticData {
   global: Ts7DiagnosticData[];
 }
 
+/** Synchronous queries on a lent Program. Reply bytes remain live until the borrower disposes its projection. */
+export type Ts7BorrowedQuery = (method: string, payload: Uint8Array) => Uint8Array;
+
 /** Platform-independent session over an already connected transport. The
  * host chooses how to start tsgo; no JavaScript SDK constructs the snapshot,
  * program, AST, or semantic objects exposed by this client. */
@@ -146,11 +149,17 @@ export class Ts7Session {
   /** Whether the server speaks TypeScript 7.1's protocol (initialize). */
   private ts71 = false;
   private closed = false;
+  private readonly rpc: Ts7RpcClient | null;
+  private readonly queryBytes: Ts7BorrowedQuery;
 
-  constructor(
-    private readonly rpc: Ts7RpcClient,
-    collectTiming = false,
-  ) {
+  constructor(transport: Ts7RpcClient | Ts7BorrowedQuery, collectTiming = false) {
+    if (typeof transport === "function") {
+      this.rpc = null;
+      this.queryBytes = transport;
+    } else {
+      this.rpc = transport;
+      this.queryBytes = (method, payload) => transport.requestBytes(method, payload);
+    }
     this.timing = new Ts7Timing(collectTiming);
   }
 
@@ -162,7 +171,7 @@ export class Ts7Session {
     this.ensureOpen();
     const payload = Buffer.from(json, "utf8");
     const start = this.timing.enabled ? performance.now() : 0;
-    const bytes = this.rpc.requestBytes(method, payload);
+    const bytes = this.queryBytes(method, payload);
     if (this.timing.enabled)
       this.timing.record(
         method,
@@ -199,6 +208,8 @@ export class Ts7Session {
   }
 
   parseConfigFile(file: SemanticDocument): Ts7ConfigData {
+    if (this.rpc === null)
+      throw new Error("a borrowed TypeScript session cannot parse a project config");
     this.initialize();
     const data = this.request<Ts7ConfigData>("parseConfigFile", { file });
     // TypeScript 7.1 also reports the raw config, errors and compileOnSave.
@@ -216,7 +227,20 @@ export class Ts7Session {
     return this.ts71;
   }
 
+  borrowSnapshot(id: number, project: Ts7ReportedProjectData): Ts7SessionSnapshot {
+    if (this.rpc !== null || this.snapshots.size !== 0)
+      throw new Error("only a fresh borrowed session admits an existing TypeScript program");
+    const snapshot = new Ts7SessionSnapshot(
+      { snapshot: id, projects: [project] },
+      this,
+      this.initialize(),
+    );
+    this.snapshots.add(snapshot);
+    return snapshot;
+  }
+
   updateSnapshot(params: Ts7Update = {}): Ts7SessionSnapshot {
+    if (this.rpc === null) throw new Error("a borrowed TypeScript session cannot update the owner");
     const paths = this.initialize();
     const data = this.ts71
       ? this.snapshot71(params)
@@ -292,6 +316,7 @@ export class Ts7Session {
   release(snapshot: Ts7SessionSnapshot): void {
     this.snapshots.delete(snapshot);
     if (snapshot !== this.latest) this.cache.release(snapshot.id);
+    if (this.rpc === null) return;
     // A 7.1 server keeps the latest snapshot as the next update's base
     // (snapshot71), which releases it after deriving from it.
     if (this.ts71 && snapshot === this.latest) return;
@@ -300,7 +325,7 @@ export class Ts7Session {
 
   getTimingInfo(): Ts7TimingInfo {
     this.ensureOpen();
-    if (!this.timing.enabled) return this.timing.info();
+    if (!this.timing.enabled || this.rpc === null) return this.timing.info();
     // Meta requests are intentionally absent from the client timing ring.
     const server = parseSemanticJson<Ts7ServerTiming>(this.rpc.requestText("getServerTiming", ""));
     return this.timing.info(server);
@@ -318,7 +343,7 @@ export class Ts7Session {
       this.snapshots.clear();
       this.latest = undefined;
       this.cache.clear();
-      this.rpc.close();
+      this.rpc?.close();
     }
   }
 }

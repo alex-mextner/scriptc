@@ -14,6 +14,7 @@ import {
 import { spawnTs7Wire } from "./rpc-process.js";
 import { ts7TestServers, type Ts7TestServer } from "./test-servers.js";
 import { Ts7Session, Ts7SessionProject, Ts7SessionSnapshot } from "./session.js";
+import { borrowTs7Program } from "./program-host.js";
 import { AstNode } from "./ast-node.js";
 import { ts7Diagnostic } from "./diagnostic.js";
 import { getTextOfNode } from "./node-functions.js";
@@ -52,6 +53,46 @@ function transport(
 function connect(server: Ts7TestServer, cwd: string, fs: Ts7FileSystem = fallback, timing = false) {
   return new Ts7Session(transport(server, cwd, fs, timing), timing);
 }
+
+for (const server of ts7TestServers())
+  test(`a borrowed Program reads the owner's virtual edit without taking its lifecycle (${server.name})`, () => {
+    const dir = mkdtempSync(join(tempRoot, "scriptc-borrowed-session-"));
+    const file = protocolPath(join(dir, "main.ts"));
+    const config = protocolPath(join(dir, "tsconfig.json"));
+    const edited = 'export const answer: number = "virtual edit";\n';
+    writeFileSync(file, "export const answer: number = 0;\n");
+    writeFileSync(config, JSON.stringify({ compilerOptions: { types: [] }, files: [file] }));
+    const rpc = transport(server, dir, {
+      ...fallback,
+      readFile: (name) => (name === file ? edited : undefined),
+    });
+    const owner = new Ts7Session(rpc);
+    try {
+      const held = owner.updateSnapshot({ openProjects: [config] });
+      const program = held.getProject(config)!.program;
+      const queries: string[] = [];
+      const borrowed = borrowTs7Program(held.id, held.projectData[0]!, (method, input) => {
+        queries.push(method);
+        return rpc.requestBytes(method, input);
+      });
+      try {
+        expect(borrowed.getSourceText(file)).toBe(edited);
+        expect(borrowed.getSourceFileNames()).toEqual(program.getSourceFileNames());
+        expect(
+          borrowed.getSemanticDiagnostics(borrowed.getSourceFile(file)).map((d) => d.code),
+        ).toEqual(program.getSemanticDiagnostics(file).map((d) => d.code));
+      } finally {
+        borrowed.dispose();
+      }
+      expect(queries).not.toContain("updateSnapshot");
+      expect(queries).not.toContain("createSnapshot");
+      expect(queries).not.toContain("release");
+      expect(program.getSourceFile(file)?.text).toBe(edited);
+    } finally {
+      owner.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
 for (const server of ts7TestServers())
   test(`owned snapshots preserve SDK options, diagnostics, metadata and default-project lookup (${server.name})`, () => {

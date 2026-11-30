@@ -25,10 +25,13 @@ import type { Ts7TimingInfo } from "./session-timing.js";
 import type { Ts7FileSystem } from "./rpc-filesystem.js";
 import type { Diagnostic, SourceFileMetadata } from "./semantic-types.js";
 import type { SourceFile } from "./ast-types.js";
-import type {
-  Ts7ProjectCompilerOptions,
-  Ts7SessionProject as Project,
-  Ts7SessionSnapshot as Snapshot,
+import {
+  Ts7Session,
+  type Ts7BorrowedQuery,
+  type Ts7ProjectCompilerOptions,
+  type Ts7ReportedProjectData,
+  type Ts7SessionProject as Project,
+  type Ts7SessionSnapshot as Snapshot,
 } from "./session.js";
 import { CheckerFacade } from "./checker.js";
 import {
@@ -420,6 +423,20 @@ export class Ts7Host {
   }
 }
 
+/** Read the caller's exact Program and Checker without opening a project or owning its lease. */
+export function borrowTs7Program(
+  snapshotId: number,
+  metadata: Ts7ReportedProjectData,
+  query: Ts7BorrowedQuery,
+): Ts7Program {
+  const session = new Ts7Session(query);
+  const snapshot = session.borrowSnapshot(snapshotId, metadata);
+  const project = snapshot.getProject(metadata.configFileName);
+  if (project === undefined)
+    throw new InternalCompilerError("borrowed TypeScript project is absent");
+  return new Ts7Program(project, snapshot, null, true, metadata.configFileName);
+}
+
 /** ts.Program-shaped facade over a TS7 Project: same-name query surface plus
  * getTypeChecker() returning the memoizing/batching CheckerFacade. dispose()
  * releases the snapshot (and the host, when this program spawned it). */
@@ -440,14 +457,14 @@ export class Ts7Program {
     /** The underlying TS7 project (program + checker + emitter). */
     readonly project: Project,
     private readonly snapshot: Snapshot,
-    private readonly host: Ts7Host,
+    private readonly host: Ts7Host | null,
     private readonly sharedHost: boolean,
     private readonly configPath: string,
     /** The load's shared config: a newer program of the lineage may still
      * answer from this project, so disposing one program does not retire it. */
     private readonly lineage?: Ts7ProjectLineage,
   ) {
-    this.aliasMembers = host.aliasMembers;
+    this.aliasMembers = host?.aliasMembers ?? new Map();
   }
 
   getCompilerOptions(): Ts7CompilerOptions {
@@ -461,6 +478,7 @@ export class Ts7Program {
   /** A file's text as the host serves it, without fetching its syntax
    * tree (Ts7Host.sourceText). */
   getSourceText(fileName: string): string | null {
+    if (this.host === null) return this.getSourceFile(fileName)?.text ?? null;
     // The caller inspects the text itself.
     trackedWholeText(fileName);
     return this.host.sourceText(fileName);
@@ -612,8 +630,8 @@ export class Ts7Program {
       // A program of a lineage leaves the shared project open: the next
       // rebuild updates it, and an older snapshot of the same load may still
       // answer from it. The load's disposeAll retires it.
-      if (this.lineage === undefined) this.host.releaseProgram(this.configPath);
-      if (!this.sharedHost) this.host.close();
+      if (this.lineage === undefined) this.host?.releaseProgram(this.configPath);
+      if (!this.sharedHost) this.host?.close();
     }
   }
 }

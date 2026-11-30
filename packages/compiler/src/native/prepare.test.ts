@@ -99,6 +99,9 @@ function fixture() {
 
 test("native lowering uses the caller's checked program even when disk disagrees", () => {
   const f = fixture();
+  // This control compares leases, not the optional disk import-elision pass.
+  const checked = { strict: true, types: [], verbatimModuleSyntax: true };
+  writeFileSync(join(f.root, "tsconfig.json"), JSON.stringify({ compilerOptions: checked }));
   writeFileSync(
     f.entry,
     'import { value } from "./value.js"; export function read(): number { return value; }\n',
@@ -141,7 +144,7 @@ test("native lowering uses the caller's checked program even when disk disagrees
     changeManifest = false,
     library = false,
   ) => {
-    const program = host.createProgram([f.entry], { strict: true, types: [] });
+    const program = host.createProgram([f.entry], checked);
     try {
       if (changeManifest) writeFileSync(manifest, "{");
       const run = (frontend: ReturnType<typeof borrowFrontend>) => {
@@ -184,29 +187,28 @@ test("native lowering uses the caller's checked program even when disk disagrees
           f.cache,
         );
       };
-      const borrowed = run(
-        borrowFrontend(
-          program,
-          services,
-          (source, specifier) => {
-            for (const statement of source.statements.nodes) {
-              if (!isImportDeclaration(statement) || !isStringLiteral(statement.moduleSpecifier))
-                continue;
-              if (statement.moduleSpecifier.text !== specifier) continue;
-              const declaration = program
-                .getTypeChecker()
-                .getSymbolAtLocation(statement.moduleSpecifier)?.declarations[0];
-              return declaration === undefined ? null : getSourceFileOfNode(declaration);
-            }
-            return null;
-          },
-          {
-            paths: null,
-            parameterPropertiesFirst: new Set(),
-            readPackageJson: (path: string) => (path === manifest ? moduleManifest : null),
-          },
-        ),
+      const frontend = borrowFrontend(
+        program,
+        services,
+        (source, specifier) => {
+          for (const statement of source.statements.nodes) {
+            if (!isImportDeclaration(statement) || !isStringLiteral(statement.moduleSpecifier))
+              continue;
+            if (statement.moduleSpecifier.text !== specifier) continue;
+            const declaration = program
+              .getTypeChecker()
+              .getSymbolAtLocation(statement.moduleSpecifier)?.declarations[0];
+            return declaration === undefined ? null : getSourceFileOfNode(declaration);
+          }
+          return null;
+        },
+        {
+          paths: null,
+          parameterPropertiesFirst: new Set(),
+          readPackageJson: (path: string) => (path === manifest ? moduleManifest : null),
+        },
       );
+      const borrowed = run(frontend);
       if (!borrowed.ok) throw new Error(JSON.stringify(borrowed.diagnostics));
       expect(program.getSourceFile(f.entry)?.fileName).toBe(f.entry);
       return borrowed.llvm.join("");
