@@ -100,8 +100,8 @@ function parentCv(left: Uint32Array, right: Uint32Array, flags: number): Uint32A
   return compress(BLAKE3_IV, words, 0, BLOCK_LEN, PARENT | flags).subarray(0, 8);
 }
 
-/** Compute the exact 64-lowercase-hex BLAKE3-256 digest of `input`. */
-export function blake3Hex(input: Uint8Array | string): string {
+/** Compute the exact 32-byte BLAKE3-256 digest of `input`. */
+export function blake3(input: Uint8Array | string): Uint8Array {
   const bytes = typeof input === "string" ? Buffer.from(input, "utf8") : input;
   const totalLen = bytes.length;
   const totalChunks = totalLen === 0 ? 1 : Math.ceil(totalLen / CHUNK_LEN);
@@ -155,13 +155,23 @@ export function blake3Hex(input: Uint8Array | string): string {
     }
   }
 
-  let hex = "";
+  const out = new Uint8Array(32);
   for (let i = 0; i < 8; i++) {
     const w = finalOutputWords![i]!;
-    hex += (w & 0xff).toString(16).padStart(2, "0");
-    hex += ((w >>> 8) & 0xff).toString(16).padStart(2, "0");
-    hex += ((w >>> 16) & 0xff).toString(16).padStart(2, "0");
-    hex += ((w >>> 24) & 0xff).toString(16).padStart(2, "0");
+    out[i * 4] = w & 0xff;
+    out[i * 4 + 1] = (w >>> 8) & 0xff;
+    out[i * 4 + 2] = (w >>> 16) & 0xff;
+    out[i * 4 + 3] = (w >>> 24) & 0xff;
+  }
+  return out;
+}
+
+/** Compute the exact 64-lowercase-hex BLAKE3-256 digest of `input`. */
+export function blake3Hex(input: Uint8Array | string): string {
+  const digest = blake3(input);
+  let hex = "";
+  for (let i = 0; i < digest.length; i++) {
+    hex += digest[i]!.toString(16).padStart(2, "0");
   }
   return hex;
 }

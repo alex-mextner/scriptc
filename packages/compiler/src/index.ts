@@ -246,7 +246,7 @@ import {
 } from "./executable/executable-cache.js";
 import { compilerImplementationIdentity } from "./library/compiler-self-identity.js";
 import { contentDigest } from "./native/cache.js";
-export { blake3Hex } from "./blake3.js";
+export { blake3, blake3Hex } from "./blake3.js";
 export type {
   AccessKind,
   AccessSite,

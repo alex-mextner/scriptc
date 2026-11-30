@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { blake3Hex } from "./blake3.js";
+import { blake3, blake3Hex } from "./blake3.js";
 
 test("pure-TS BLAKE3-256 matches official BLAKE3 test vectors across single-block, single-chunk, and multi-chunk inputs", () => {
   // Official BLAKE3 vectors for empty string and "abc"
@@ -32,5 +32,11 @@ test("pure-TS BLAKE3-256 matches official BLAKE3 test vectors across single-bloc
   );
   expect(blake3Hex(seq(10000))).toBe(
     "5f81f9e4ab67627b6b036d5d4e3bc40d9d3daa6fcc2b6dd07ab2bbf0a877da54",
+  );
+  const raw = blake3("abc");
+  expect(raw).toBeInstanceOf(Uint8Array);
+  expect(raw.length).toBe(32);
+  expect(Buffer.from(raw).toString("hex")).toBe(
+    "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
   );
 });
