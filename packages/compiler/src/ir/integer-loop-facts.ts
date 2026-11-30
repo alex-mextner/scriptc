@@ -15,6 +15,22 @@ function increment(id: string, value: IrExpr): number | null {
   return value.op === "+" ? value.right.value : value.op === "-" ? -value.right.value : null;
 }
 
+/** `id ± k` or `(id ± k) | 0`: returns `{ delta, wrapped }`, or null.
+ * A wrapped increment equals `id ± k` only when the proven loop range stays
+ * within signed int32 (`[-2^31, 2^31 - 1]`), which callers verify before
+ * accepting the range. */
+function wrappedIncrement(id: string, value: IrExpr): { delta: number; wrapped: boolean } | null {
+  const direct = increment(id, value);
+  if (direct !== null) return { delta: direct, wrapped: false };
+  const inner = unwrapOrZero(value);
+  if (inner === value) return null;
+  const delta = increment(id, inner);
+  return delta !== null ? { delta, wrapped: true } : null;
+}
+
+const INT32_MIN = -2147483648;
+const INT32_MAX = 2147483647;
+
 /** The counter step `counter + s` (or `counter - s`) adds on each update
  * when `s` is a binding: its operand and sign. A constant step is
  * `increment`'s. */
@@ -56,7 +72,10 @@ export function boundedIntegerLoopFacts(
     return result;
   const counter = loop.init.localId,
     start = initial.get(counter);
-  const constant = loop.update.localId === counter ? increment(counter, loop.update.value) : null;
+  const constantInfo =
+    loop.update.localId === counter ? wrappedIncrement(counter, loop.update.value) : null;
+  const constant = constantInfo?.delta ?? null;
+  const driverWrapped = constantInfo?.wrapped ?? false;
   const variable =
     loop.update.localId === counter ? variableIncrement(counter, loop.update.value) : null;
   if (
@@ -70,7 +89,8 @@ export function boundedIntegerLoopFacts(
   )
     return result;
   const written = new Set<string>(),
-    refused = new Set<string>();
+    refused = new Set<string>(),
+    wrappedWrites = new Set<string>();
   const lower = new Map<string, number>(),
     upper = new Map<string, number>();
   const resets = new Map<string, IntegerRange>(),
@@ -89,9 +109,11 @@ export function boundedIntegerLoopFacts(
     upper.set(id, hi);
   };
   const assignment = (id: string, value: IrExpr): void => {
-    const delta = increment(id, value);
-    if (opaque || delta !== null) write(id, delta);
-    else if (
+    const info = wrappedIncrement(id, value);
+    if (opaque || info !== null) {
+      if (info?.wrapped) wrappedWrites.add(id);
+      write(id, info?.delta ?? null);
+    } else if (
       value.kind === "numLit" &&
       Number.isSafeInteger(value.value) &&
       !Object.is(value.value, -0)
@@ -181,6 +203,7 @@ export function boundedIntegerLoopFacts(
   if (!Number.isSafeInteger(distance) || !Number.isSafeInteger(iterations)) return result;
   // Header facts also cover the failing final condition and zero iterations.
   const maximum = Math.max(start.max, last + step.max);
+  if (driverWrapped && (start.min < INT32_MIN || maximum > INT32_MAX)) return result;
   if (Number.isSafeInteger(maximum)) result.set(counter, { min: start.min, max: maximum });
   // Every value a copy reads lies in its source's range: a cursor bounded
   // here, or a binding the loop never writes.
@@ -216,6 +239,7 @@ export function boundedIntegerLoopFacts(
       if (!Number.isSafeInteger(decrement) || !Number.isSafeInteger(increment)) continue;
       min += decrement;
       max += increment;
+      if (wrappedWrites.has(id) && (min < INT32_MIN || max > INT32_MAX)) continue;
       if (Number.isSafeInteger(min) && Number.isSafeInteger(max)) {
         result.set(id, { min, max });
         changed = true;
@@ -275,11 +299,15 @@ export function guardedLoopCounterFacts(
 ): ReadonlyMap<string, IntegerRange> {
   const result = new Map<string, IntegerRange>();
   const budget = new Map<string, number>(),
-    refused = new Set<string>();
+    refused = new Set<string>(),
+    wrappedCounters = new Set<string>();
   let opaque = 0;
-  const write = (id: string, delta: number | null): void => {
+  const write = (id: string, delta: number | null, wrapped = false): void => {
     if (opaque || delta === null || delta <= 0 || delta > 2147483647) refused.add(id);
-    else budget.set(id, (budget.get(id) ?? 0) + delta);
+    else {
+      if (wrapped) wrappedCounters.add(id);
+      budget.set(id, (budget.get(id) ?? 0) + delta);
+    }
   };
   // Nested while loops outside opaque regions, checked against their own
   // conditions once the stable bounds are known. Only loops that highestCount
@@ -289,7 +317,10 @@ export function guardedLoopCounterFacts(
   const nested: (IrStmt & { kind: "while" })[] = [];
   let indirect = 0;
   const expr = (e: IrExpr): boolean => {
-    if (e.kind === "assignExpr") write(e.localId, increment(e.localId, e.value));
+    if (e.kind === "assignExpr") {
+      const info = wrappedIncrement(e.localId, e.value);
+      write(e.localId, info?.delta ?? null, info?.wrapped ?? false);
+    }
     if (e.kind === "incDec") write(e.localId, e.op === "+" ? 1 : null);
     return everyExprChild(e, expr, (x) => {
       indirect++;
@@ -316,7 +347,10 @@ export function guardedLoopCounterFacts(
     }
     if (region) opaque++;
     if (labeled) indirect++;
-    if (s.kind === "assign") write(s.localId, increment(s.localId, s.value));
+    if (s.kind === "assign") {
+      const info = wrappedIncrement(s.localId, s.value);
+      write(s.localId, info?.delta ?? null, info?.wrapped ?? false);
+    }
     if (s.kind === "varDecl" || s.kind === "forOf") write(s.localId, null);
     if (s.kind === "tryCatch" && s.catchLocalId) write(s.catchLocalId, null);
     const completed = everyStmtChild(s, expr, stmt);
@@ -385,17 +419,33 @@ export function guardedLoopCounterFacts(
     const ceiling = new Map<string, number>();
     for (const c of conjuncts) {
       if (c.kind !== "bin") continue;
-      // `counter < bound` or `bound > counter` (and the inclusive forms).
+      // `counter < bound`, `counter + k <= bound`, or flipped forms.
       const below = c.op === "<" || c.op === "<=",
         above = c.op === ">" || c.op === ">=";
-      const counter = below ? c.left : above ? c.right : null,
+      const lhs = below ? c.left : above ? c.right : null,
         other = below ? c.right : c.left;
-      if (counter?.kind !== "varRef") continue;
+      let counterId: string | null = null;
+      let offset = 0;
+      if (lhs?.kind === "varRef") {
+        counterId = lhs.localId;
+      } else if (
+        lhs?.kind === "bin" &&
+        (lhs.op === "+" || lhs.op === "-") &&
+        lhs.left.kind === "varRef" &&
+        lhs.right.kind === "numLit" &&
+        Number.isSafeInteger(lhs.right.value) &&
+        !Object.is(lhs.right.value, -0) &&
+        Math.abs(lhs.right.value) <= INT32_MAX
+      ) {
+        counterId = lhs.left.localId;
+        offset = lhs.op === "+" ? lhs.right.value : -lhs.right.value;
+      }
+      if (counterId === null) continue;
       const bound = limit(other);
       if (!bound) continue;
-      const hi = c.op === "<" || c.op === ">" ? bound.max - 1 : bound.max;
-      const previous = ceiling.get(counter.localId);
-      ceiling.set(counter.localId, previous === undefined ? hi : Math.min(previous, hi));
+      const hi = (c.op === "<" || c.op === ">" ? bound.max - 1 : bound.max) - offset;
+      const previous = ceiling.get(counterId);
+      ceiling.set(counterId, previous === undefined ? hi : Math.min(previous, hi));
     }
     return ceiling;
   };
@@ -412,6 +462,7 @@ export function guardedLoopCounterFacts(
     if (refused.has(id) || !local || local.boxed || local.tdz || !start || hi === undefined)
       continue;
     const max = Math.max(start.max, highestCount(loop.body, id, hi, ceilings));
+    if (wrappedCounters.has(id) && (start.min < INT32_MIN || max > INT32_MAX)) continue;
     if (Number.isSafeInteger(start.min) && Number.isSafeInteger(max))
       result.set(id, { min: start.min, max });
   }
@@ -438,6 +489,7 @@ export function guardedLoopCounterFacts(
     if (result.has(id) || refused.has(id) || repeated.has(id) || ceiling.has(id)) continue;
     if (!local || local.boxed || local.tdz || !start) continue;
     const max = start.max + passes * total;
+    if (wrappedCounters.has(id) && (start.min < INT32_MIN || max > INT32_MAX)) continue;
     if (Number.isSafeInteger(start.min) && Number.isSafeInteger(max))
       result.set(id, { min: start.min, max });
   }
@@ -515,7 +567,12 @@ function binarySearchLoopFacts(
     !hiStart
   )
     return;
-  if (loStart.min < 0 || loStart.max > 2147483647 || hiStart.min < -2147483648 || hiStart.max > 2147483647)
+  if (
+    loStart.min < 0 ||
+    loStart.max > 2147483647 ||
+    hiStart.min < -2147483648 ||
+    hiStart.max > 2147483647
+  )
     return;
   const hiMin = Math.min(loStart.min, hiStart.min);
   const max = Math.max(loStart.max, hiStart.max);
@@ -576,7 +633,7 @@ function guaranteedStep(body: readonly IrStmt[], id: string): number {
   let step = 0;
   for (const s of body) {
     if (s.kind === "assign" && s.localId === id) {
-      const delta = increment(id, s.value);
+      const delta = wrappedIncrement(id, s.value)?.delta ?? null;
       if (delta === null || delta <= 0) return 0;
       step += delta;
       continue;
@@ -638,12 +695,14 @@ function highestCount(
   const increments = (e: IrExpr | IrStmt, expression: boolean): number => {
     let total = 0;
     const expr = (x: IrExpr): boolean => {
-      if (x.kind === "assignExpr" && x.localId === id) total += increment(id, x.value) ?? 0;
+      if (x.kind === "assignExpr" && x.localId === id)
+        total += wrappedIncrement(id, x.value)?.delta ?? 0;
       if (x.kind === "incDec" && x.localId === id) total += 1;
       return everyExprChild(x, expr, stmt);
     };
     const stmt = (x: IrStmt): boolean => {
-      if (x.kind === "assign" && x.localId === id) total += increment(id, x.value) ?? 0;
+      if (x.kind === "assign" && x.localId === id)
+        total += wrappedIncrement(id, x.value)?.delta ?? 0;
       // A loop reached here, inside an expression or a labeled region rather
       // than through `walk`, can repeat its increments: no bound.
       if (

@@ -128,9 +128,11 @@ function emitIntegerOrNaNCompare(
   const compare = B.tmp();
   if (mixed64) {
     const lw = l.nanInteger && !li ? l.nanInteger : B.tmp();
-    if (lw !== l.nanInteger || li) B.line(`${lw} = ${lSigned ? "sext" : "zext"} i32 ${left} to i64`);
+    if (lw !== l.nanInteger || li)
+      B.line(`${lw} = ${lSigned ? "sext" : "zext"} i32 ${left} to i64`);
     const rw = r.nanInteger && !ri ? r.nanInteger : B.tmp();
-    if (rw !== r.nanInteger || ri) B.line(`${rw} = ${rSigned ? "sext" : "zext"} i32 ${right} to i64`);
+    if (rw !== r.nanInteger || ri)
+      B.line(`${rw} = ${rSigned ? "sext" : "zext"} i32 ${right} to i64`);
     B.line(`${compare} = icmp ${INTEGER_COMPARES[e.op]} i64 ${lw}, ${rw}`);
   } else {
     B.line(
@@ -143,11 +145,13 @@ function emitIntegerOrNaNCompare(
     [r, ri],
   ] as const) {
     if (integer || value.ordered === "true") continue;
-    const ordered = value.ordered ?? (() => {
-      const t = B.tmp();
-      B.line(`${t} = fcmp ord double ${value.name}, 0.0`);
-      return t;
-    })();
+    const ordered =
+      value.ordered ??
+      (() => {
+        const t = B.tmp();
+        B.line(`${t} = fcmp ord double ${value.name}, 0.0`);
+        return t;
+      })();
     const combined = B.tmp();
     if (e.op === "!==") {
       const unordered = B.tmp();
@@ -579,12 +583,27 @@ export function emitOperatorExpr(
         const li = exactInteger(host, l, e.left),
           ri = exactInteger(host, r, e.right);
         if (li && ri) {
-          const range = e.op === "%" ? null : integerArithmeticRange(e.op, li.range, ri.range);
-          if (range && withinInt32(range) && withinInt32(li.range) && withinInt32(ri.range)) {
+          const arithRange = e.op === "%" ? null : integerArithmeticRange(e.op, li.range, ri.range);
+          const knownRange = host.integerRanges.get(e);
+          const range =
+            arithRange && knownRange
+              ? {
+                  min: Math.max(arithRange.min, knownRange.min),
+                  max: Math.min(arithRange.max, knownRange.max),
+                }
+              : arithRange;
+          if (
+            range &&
+            range.min <= range.max &&
+            withinInt32(range) &&
+            withinInt32(li.range) &&
+            withinInt32(ri.range)
+          ) {
             // Int32 operands and result: 32-bit arithmetic that cannot
             // overflow. The nsw flag survives where a truncated 64-bit
             // result would lose it, so LLVM can widen loop counters such
-            // as `i = (i + 1) | 0` into 64-bit address arithmetic.
+            // as `i = (i + 1) | 0` and bounded sums `(off + i) | 0` into
+            // 64-bit address arithmetic and hoist bounds guards.
             const result = B.tmp();
             B.line(
               `${result} = ${e.op === "+" ? "add" : e.op === "-" ? "sub" : "mul"} nsw i32 ${narrowInteger(host, li)}, ${narrowInteger(host, ri)}`,
@@ -615,12 +634,13 @@ export function emitOperatorExpr(
           }
           const left = widenInteger(host, li),
             right = widenInteger(host, ri);
-          if (range) {
+          if (range && range.min <= range.max) {
             const result = B.tmp();
             B.line(
               `${result} = ${e.op === "+" ? "add" : e.op === "-" ? "sub" : "mul"} nsw i64 ${left}, ${right}`,
             );
             const number = integerNumber(host, result, range, e.type);
+            if (withinInt32(range)) return number;
             const wrapped = emitWrappingSum(host, e, l, r, li, ri);
             return wrapped === undefined ? number : { ...number, ...wrapped };
           }
@@ -726,7 +746,20 @@ export function emitOperatorExpr(
           right = shift;
         }
         const result = B.tmp();
-        B.line(`${result} = ${bit[e.op]} i32 ${left}, ${right}`);
+        let bitInstr: string = bit[e.op]!;
+        if (e.op === "<<" && e.right.kind === "numLit" && Number.isSafeInteger(e.right.value)) {
+          const shiftAmount = (e.right.value >>> 0) & 31;
+          const leftRange = l.integer?.range ?? host.integerRanges.get(e.left);
+          if (
+            shiftAmount <= 30 &&
+            withinInt32(leftRange) &&
+            leftRange!.min * 2 ** shiftAmount >= -2147483648 &&
+            leftRange!.max * 2 ** shiftAmount <= 2147483647
+          ) {
+            bitInstr = "shl nsw";
+          }
+        }
+        B.line(`${result} = ${bitInstr} i32 ${left}, ${right}`);
         B.line(`${t} = ${e.op === ">>>" ? "uitofp" : "sitofp"} i32 ${result} to double`);
         return { name: t, type: e.type, uint32: result };
       } else {
@@ -755,8 +788,7 @@ export function emitOperatorExpr(
           B.line(`${neg32} = sub i32 0, ${narrowInteger(host, vi)}`);
           return { name: t, type: e.type, uint32: neg32 };
         }
-      }
-      else if (e.op === "!") B.line(`${t} = xor i1 ${v.name}, true`);
+      } else if (e.op === "!") B.line(`${t} = xor i1 ${v.name}, true`);
       else {
         const value = host.emitToUint32(v.name, e.operand, v.uint32);
         const result = B.tmp();

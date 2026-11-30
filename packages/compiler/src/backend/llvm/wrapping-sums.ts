@@ -1,6 +1,6 @@
 import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
-import { integerArithmeticRange, type IntegerRange } from "../../ir/integer-ranges.js";
+import { integerArithmeticRange, withinInt32, type IntegerRange } from "../../ir/integer-ranges.js";
 import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { widenInteger, type LlInteger } from "./integer-values.js";
 
@@ -188,9 +188,17 @@ export function emitWrappingSum(
   const B = host.B;
   const left = wrappingOperand(host, l, li, leftRange!);
   const right = wrappingOperand(host, r, ri, rightRange);
+  const arithRange = e.op === "*" ? null : integerArithmeticRange(e.op, leftRange!, rightRange);
+  const knownRange = host.integerRanges.get(e);
+  const noSignedWrap =
+    left.valid === null &&
+    right.valid === null &&
+    withinInt32(leftRange) &&
+    withinInt32(rightRange) &&
+    (withinInt32(arithRange) || withinInt32(knownRange));
   const sum = B.tmp();
   B.line(
-    `${sum} = ${e.op === "+" ? "add" : e.op === "-" ? "sub" : "mul"} i32 ${left.low}, ${right.low}`,
+    `${sum} = ${e.op === "+" ? "add" : e.op === "-" ? "sub" : "mul"}${noSignedWrap ? " nsw" : ""} i32 ${left.low}, ${right.low}`,
   );
   let valid = left.valid ?? right.valid;
   if (valid === null) return { uint32: sum, ordered: "true" };

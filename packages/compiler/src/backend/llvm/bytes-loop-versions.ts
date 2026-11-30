@@ -1122,8 +1122,11 @@ function matchVersion(
   )
     return null;
   const counterChecks: CounterCheck[] = [];
-  for (const [id, min] of counterMins) {
+  for (const [id, rawMin] of counterMins) {
     const info = whileAccesses!.counters.get(id)!;
+    // A counter with `(c + k) | 0` increments stays non-wrapping in the fast
+    // copy when entry >= INT32_MIN and every bound <= 2^31 - info.sum - adj.
+    const min = info.wraps ? Math.max(rawMin, INT32_RANGE.min) : rawMin;
     counterChecks.push({
       ref: { kind: "varRef", localId: id, type: F64, loc: loop.loc },
       min,
@@ -1131,6 +1134,12 @@ function matchVersion(
         ? info.bounds!.map((b) => ({ bound: b.bound, limit: 2 ** 31 - info.sum - b.adj }))
         : [],
     });
+    if (info.wraps) {
+      for (const stepExpr of info.stepExprs) {
+        narrow(stepExpr.sum, INT32_RANGE);
+        narrow(stepExpr.left, INT32_RANGE);
+      }
+    }
   }
   // Alias scopes: at least two views, one of them written on a non-exiting
   // path, each read only through plain loads (in a worker program, a view
@@ -1306,10 +1315,15 @@ interface WhileCounter {
   /** One bound from the condition of the loop and of every nested while
    * loop that advances the counter; null when one of them has none. */
   bounds: { bound: IrExpr; adj: number }[] | null;
+  /** Inner `c + k` expressions of wrapped `c = (c + k) | 0` increments,
+   * proven non-overflowing in int32 inside the version's fast copy. */
+  stepExprs: { sum: IrExpr; left: IrExpr }[];
 }
 
 /** `counter = counter + k`, `counter = (counter + k) | 0` or `counter++`. */
-function counterStep(s: IrStmt): { id: string; k: number; wraps: boolean } | null {
+function counterStep(
+  s: IrStmt,
+): { id: string; k: number; wraps: boolean; sumExpr?: { sum: IrExpr; left: IrExpr } } | null {
   if (s.kind === "exprStmt" && s.expr.kind === "incDec" && s.expr.op === "+")
     return { id: s.expr.localId, k: 1, wraps: false };
   if (s.kind !== "assign") return null;
@@ -1336,7 +1350,12 @@ function counterStep(s: IrStmt): { id: string; k: number; wraps: boolean } | nul
     value.right.value > MAX_OFFSET
   )
     return null;
-  return { id: s.localId, k: value.right.value, wraps };
+  return {
+    id: s.localId,
+    k: value.right.value,
+    wraps,
+    ...(wraps ? { sumExpr: { sum: value, left: value.left } } : {}),
+  };
 }
 
 /** Typed-array and string accesses of a while loop that happen at a
@@ -1363,7 +1382,10 @@ function findWhileCounterAccesses(
     temp: (id: string) => IrExpr | null;
   },
 ): { accesses: Map<Node, WhileAccess>; counters: Map<string, WhileCounter> } {
-  const steps = new Map<string, { sum: number; wraps: boolean }>();
+  const steps = new Map<
+    string,
+    { sum: number; wraps: boolean; stepExprs: { sum: IrExpr; left: IrExpr }[] }
+  >();
   const refused = new Set<string>();
   // Increments count only as statements of the loop's straight-line
   // structure; any other write refuses the binding.
@@ -1372,9 +1394,12 @@ function findWhileCounterAccesses(
       const step = counterStep(s);
       if (step && direct) {
         const prior = steps.get(step.id);
+        const stepExprs = prior?.stepExprs ?? [];
+        if (step.sumExpr !== undefined) stepExprs.push(step.sumExpr);
         steps.set(step.id, {
           sum: (prior?.sum ?? 0) + step.k,
           wraps: (prior?.wraps ?? false) || step.wraps,
+          stepExprs,
         });
         continue;
       }
