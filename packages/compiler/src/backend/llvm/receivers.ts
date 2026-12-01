@@ -67,6 +67,12 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
   }
   if (e.kind === "varRef") {
     emitter.materializeSplitLocal(e.localId);
+    if (emitter.uint64Locals.has(e.localId)) return emitter.emitExpr(e);
+    if (emitter.unboxedRecordUnionLocals.has(e.localId)) {
+      throw new InternalCompilerError(
+        `llvm emitter bug: emitReadReceiver reached unboxed record-union local "${e.localId}"`,
+      );
+    }
     const binding = emitter.binding(e.localId);
     if (binding.kind === "boxed") {
       // A projection consumes this pointer before any user code runs.

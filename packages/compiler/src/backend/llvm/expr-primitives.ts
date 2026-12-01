@@ -244,6 +244,11 @@ export function emitLiteralExpr(
         B.line(`${bits} = load i64, ptr %${mangleLocal(e.localId)}`);
         return boxUInt64(host, bits, e.type);
       }
+      if (host.unboxedRecordUnionLocals.has(e.localId)) {
+        throw new InternalCompilerError(
+          `llvm emitter bug: emitExpr reached unboxed record-union local "${e.localId}"`,
+        );
+      }
       const b = host.binding(e.localId);
       if (b.kind === "global") host.checkGlobalTdz(e.localId);
       if (b.kind === "boxed") {

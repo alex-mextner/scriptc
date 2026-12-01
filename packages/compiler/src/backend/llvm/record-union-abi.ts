@@ -1357,7 +1357,9 @@ function loadWordFromSlot(
 /** Emit `recordGet(unionNarrow(varRef(L), unionId, tag), shapeId, field)` (and
  * checked narrow ternaries) directly from an unboxed local's stack slot.
  * When `borrow` is `true`, refcounted fields are borrowed without retaining
- * (sound only when `L` is never reassigned). */
+ * only when `L` is never reassigned; reassigned locals take a frame-owned
+ * retain (`borrow = false`) so callers never fall through to boxed `load ptr`
+ * on the unboxed struct alloca. */
 export function emitUnboxedRecordGet(
   host: LlvmEmitterContext,
   e: ExprOf<"recordGet">,
@@ -1366,15 +1368,14 @@ export function emitUnboxedRecordGet(
   const field = matchUnboxedField(host, e);
   if (field === null) return null;
   const { narrowed, layout, loc } = field;
-  if (borrow && loc.kind === "ptr" && host.unboxedRecordUnionWritten.has(narrowed.localId)) {
-    return null;
-  }
+  const canBorrow =
+    borrow && !(loc.kind === "ptr" && host.unboxedRecordUnionWritten.has(narrowed.localId));
   return loadFieldFromSlot(
     host,
     emitUnboxedFieldGuards(host, narrowed, layout),
     layout,
     loc,
-    borrow,
+    canBorrow,
   );
 }
 

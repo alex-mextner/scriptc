@@ -35,7 +35,12 @@ async function compileAndRun(
     }
     const llvm = await readFile(llPath, "utf8");
 
-    const binRes = await compile(entry, { outDir: dir, outPath: binPath, outputKind: "exe" });
+    const binRes = await compile(entry, {
+      outDir: dir,
+      outPath: binPath,
+      outputKind: "exe",
+      sanitize: process.env["SCRIPTC_SAN"] === "1",
+    });
     if (!binRes.ok) {
       throw new Error(binRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
     }
@@ -143,7 +148,7 @@ console.log(runBatch(cases));
   // Bit-exact parity against boxed baseline.
   const boxed = await compileAndRun(source, { SCRIPTC_UNBOX_RESULT: "0" });
   expect(unboxed.stdout).toBe(boxed.stdout);
-}, 30_000);
+}, 60_000);
 
 test("owner-preservation & asymmetric multi-field loop: zero stale field bleed across ok/err reassignments", async () => {
   // Mirrors Astra result_abi.bend: `cold_sret_overwrites_old_error_but_not_from_the_success_arm`
@@ -214,7 +219,7 @@ console.log(verifyLoop());
   expect(unboxed.stdout.trim()).toBe(
     "ERR:10:11:3:307|OK:20:300:101|ERR:30:22:9:0|ERR:40:11:0:7|OK:50:0:1|ERR:60:22:17:0",
   );
-}, 30_000);
+}, 60_000);
 
 test("escape, identity, mutation, indirect call, bigint/string payloads, switch discriminant, and exceptions stay 100% sound", async () => {
   const source = `
@@ -320,4 +325,47 @@ console.log(mainTest());
   const boxed = await compileAndRun(source, { SCRIPTC_UNBOX_RESULT: "0" });
   expect(unboxed.stdout).toBe(boxed.stdout);
   expect(unboxed.stdout.trim()).toBe("6000000000010|21|boom|3|true|true|777|18|true");
-}, 30_000);
+}, 60_000);
+
+test("borrowed pointer-field read on reassigned unboxed record-union local retains in statement frame without boxed fallback", async () => {
+  const source = `
+function caseBranch(x: number): { receiver: string; key: string; returns: boolean } | null {
+  if (x < 0) return null;
+  return { receiver: "r", key: "k" + x, returns: (x & 1) === 1 };
+}
+function caseBranchRuns(xs: number[]): number {
+  let total = 0;
+  let i = 0;
+  while (i < xs.length) {
+    const first = caseBranch(xs[i]!);
+    if (first === null) {
+      i++;
+      continue;
+    }
+    const runReturns = new Map<string, boolean>();
+    let branch: ReturnType<typeof caseBranch> = first;
+    while (branch !== null && branch.receiver === first.receiver) {
+      const earlier = runReturns.get(branch.key);
+      if (earlier === false) break;
+      if (earlier === undefined) runReturns.set(branch.key, branch.returns);
+      total++;
+      i++;
+      branch = i < xs.length ? caseBranch(xs[i]!) : null;
+    }
+  }
+  return total;
+}
+console.log(caseBranchRuns([1, 2, 3]), caseBranchRuns([-1, 2, 2, 1, 1]));
+`;
+  const unboxed = await compileAndRun(source);
+  const runsFn = extractFn(
+    unboxed.llvm,
+    /^define internal double @sc_bf_caseBranchRuns\([^\n]*\{[^]*?^}/m,
+  );
+  expect(runsFn).toMatch(/call \{ i32, i32, ptr, ptr \} @sc_b?f_caseBranch/);
+  expect(runsFn).not.toContain("load ptr, ptr %sc_l_branch_0");
+  expect(unboxed.stdout.trim()).toBe("3 4");
+
+  const boxed = await compileAndRun(source, { SCRIPTC_UNBOX_RESULT: "0" });
+  expect(unboxed.stdout).toBe(boxed.stdout);
+}, 60_000);
