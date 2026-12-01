@@ -12,15 +12,19 @@ import {
   type IrExpr,
   type IrFunction,
   type IrModule,
+  type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
 import {
   bigintLiteralValue,
-  provenNonZeroBigInt,
+  inferExactUInt64Locals,
   isUInt64Value,
+  narrowedBits,
+  provenNonZeroBigInt,
   uint64Mode,
   type UInt64Mode,
 } from "../../ir/uint64-trees.js";
+import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex, LOCAL_BINDING_KINDS } from "../../ir/node-index.js";
 import { emitCallExpr } from "./expr-calls.js";
 import { noteBytesReceiver } from "./expr-bytes.js";
@@ -210,13 +214,19 @@ export function findUInt64Globals(mod: IrModule, nodes: IrNodeIndex): Map<string
   return held;
 }
 
-/** Local bindings of `fn` stored as unboxed `i64` slots. */
-export function findUInt64Locals(fn: IrFunction, mod: IrModule): Set<string> {
-  const result = new Set<string>();
-  if (fn.async || fn.generator) return result;
+/** Local bindings of `fn` stored as unboxed `i64` slots: explicit UInt64
+ * contract locals/params plus unannotated locals whose every write is
+ * statically proven an exact UInt64 and whose reads do not regress boxing. */
+export function findUInt64Locals(
+  fn: IrFunction,
+  mod: IrModule,
+  host?: LlvmEmitterContext,
+  excluded?: ReadonlySet<string>,
+): Set<string> {
+  const declared = new Set<string>();
+  if (fn.async || fn.generator) return declared;
   const list = mod.contracts?.uint64Locals;
   const params = mod.contracts?.uint64Params;
-  if ((!list || list.length === 0) && (!params || params.length === 0)) return result;
   const allowed = new Set<string>([...(list ?? []), ...(params ?? [])]);
   const captured = new Set(
     [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
@@ -224,9 +234,316 @@ export function findUInt64Locals(fn: IrFunction, mod: IrModule): Set<string> {
   for (const local of fn.locals) {
     if (local.type.kind !== "bigint" || local.boxed || local.tdz) continue;
     if (captured.has(local.id)) continue;
-    if (allowed.has(`${fn.name}\0${local.id}`)) result.add(local.id);
+    if (allowed.has(`${fn.name}\0${local.id}`)) declared.add(local.id);
   }
-  return result;
+  if (host === undefined) return declared;
+
+  const below64 = (count: IrExpr): boolean => shiftCountBelow64(host, count);
+  const externalLeaf = (e: IrExpr): UInt64Mode | null =>
+    e.kind === "varRef" && host.uint64Globals.has(e.localId)
+      ? "exact"
+      : uint64ExternalLeaf(host, e);
+  const { inferred, writes } = inferExactUInt64Locals(
+    fn,
+    declared,
+    externalLeaf,
+    below64,
+    excluded,
+  );
+  if (inferred.size === 0) return declared;
+
+  // Record minimum write loop depth and whether every write is a constant
+  // literal (immortal static when boxed, so boxing at reads would allocate
+  // where keeping the binding boxed allocates nothing).
+  const minWriteDepth = new Map<string, number>();
+  const noteWriteDepth = (id: string, depth: number): void => {
+    if (!inferred.has(id)) return;
+    const prev = minWriteDepth.get(id);
+    if (prev === undefined || depth < prev) minWriteDepth.set(id, depth);
+  };
+  const walkWriteDepthStmt = (s: IrStmt, depth: number): void => {
+    if (s.kind === "varDecl") {
+      if (s.init !== null) {
+        noteWriteDepth(s.localId, depth);
+        walkWriteDepthExpr(s.init, depth);
+      }
+      return;
+    }
+    if (s.kind === "assign") {
+      noteWriteDepth(s.localId, depth);
+      walkWriteDepthExpr(s.value, depth);
+      return;
+    }
+    if (s.kind === "for") {
+      if (s.init) walkWriteDepthStmt(s.init, depth);
+      if (s.cond) walkWriteDepthExpr(s.cond, depth + 1);
+      if (s.update) walkWriteDepthStmt(s.update, depth + 1);
+      for (const child of s.body) walkWriteDepthStmt(child, depth + 1);
+      return;
+    }
+    if (s.kind === "while" || s.kind === "doWhile") {
+      walkWriteDepthExpr(s.cond, depth + 1);
+      for (const child of s.body) walkWriteDepthStmt(child, depth + 1);
+      return;
+    }
+    if (s.kind === "forOf") {
+      walkWriteDepthExpr(s.iterable, depth);
+      for (const child of s.body) walkWriteDepthStmt(child, depth + 1);
+      return;
+    }
+    everyStmtChild(
+      s,
+      (e) => {
+        walkWriteDepthExpr(e, depth);
+        return true;
+      },
+      (st) => {
+        walkWriteDepthStmt(st, depth);
+        return true;
+      },
+    );
+  };
+  const walkWriteDepthExpr = (e: IrExpr, depth: number): void => {
+    if (e.kind === "assignExpr") noteWriteDepth(e.localId, depth);
+    everyExprChild(
+      e,
+      (child) => {
+        walkWriteDepthExpr(child, depth);
+        return true;
+      },
+      (st) => {
+        walkWriteDepthStmt(st, depth);
+        return true;
+      },
+    );
+  };
+  for (const s of fn.body) walkWriteDepthStmt(s, 0);
+
+  const allLiteralWrites = new Map<string, boolean>();
+  for (const id of inferred) {
+    const list = writes.get(id)!;
+    allLiteralWrites.set(
+      id,
+      list.every((rhs) => bigintLiteralValue(rhs) !== null),
+    );
+  }
+
+  // Profitability fixpoint: keep an inferred local unboxed when all of its
+  // reads stay in unboxed UInt64 contexts, or when it comes from a non-literal
+  // unboxed producer and has at most one boxed read outside deeper loops.
+  let changed = true;
+  while (changed && inferred.size > 0) {
+    changed = false;
+    const isActive = (id: string): boolean => declared.has(id) || inferred.has(id);
+    const exprLeaf = (e: IrExpr): UInt64Mode | null =>
+      (e.kind === "varRef" || e.kind === "assignExpr") && isActive(e.localId)
+        ? "exact"
+        : uint64ExternalLeaf(host, e);
+    const emitLeaf = (e: IrExpr): UInt64Mode | null =>
+      e.kind === "varRef" && host.uint64Globals.has(e.localId) ? "exact" : exprLeaf(e);
+    const isU64Expr = (e: IrExpr): boolean => uint64Mode(e, exprLeaf, below64) === "exact";
+    const canCompare = (e: IrExpr): boolean => isU64Expr(e) || bigintLiteralValue(e) !== null;
+    const emitMode = (e: IrExpr): UInt64Mode | null => uint64Mode(e, emitLeaf, below64);
+
+    const boxedReads = new Map<string, number>();
+    const boxedInDeeperLoop = new Set<string>();
+    const noteRead = (id: string, depth: number, inU64: boolean): void => {
+      if (inU64 || !inferred.has(id)) return;
+      boxedReads.set(id, (boxedReads.get(id) ?? 0) + 1);
+      if (depth > (minWriteDepth.get(id) ?? 0)) boxedInDeeperLoop.add(id);
+    };
+
+    const walkStmt = (s: IrStmt, depth: number): void => {
+      switch (s.kind) {
+        case "varDecl":
+          if (s.init !== null) walkExpr(s.init, depth, isActive(s.localId));
+          return;
+        case "assign":
+          walkExpr(s.value, depth, isActive(s.localId));
+          return;
+        case "return":
+          if (s.value !== null) walkExpr(s.value, depth, host.currentUInt64Result);
+          return;
+        case "for":
+          if (s.init) walkStmt(s.init, depth);
+          if (s.cond) walkExpr(s.cond, depth + 1, false);
+          if (s.update) walkStmt(s.update, depth + 1);
+          for (const child of s.body) walkStmt(child, depth + 1);
+          return;
+        case "while":
+        case "doWhile":
+          walkExpr(s.cond, depth + 1, false);
+          for (const child of s.body) walkStmt(child, depth + 1);
+          return;
+        case "forOf":
+          walkExpr(s.iterable, depth, false);
+          for (const child of s.body) walkStmt(child, depth + 1);
+          return;
+        default:
+          everyStmtChild(
+            s,
+            (e) => {
+              walkExpr(e, depth, false);
+              return true;
+            },
+            (st) => {
+              walkStmt(st, depth);
+              return true;
+            },
+          );
+      }
+    };
+
+    const walkExpr = (e: IrExpr, depth: number, inU64: boolean): void => {
+      switch (e.kind) {
+        case "varRef":
+          noteRead(e.localId, depth, inU64);
+          return;
+        case "assignExpr":
+          walkExpr(e.value, depth, isActive(e.localId));
+          return;
+        case "ternary": {
+          walkExpr(e.cond, depth, false);
+          const armsInU64 = inU64 && emitMode(e) !== null;
+          walkExpr(e.then, depth, armsInU64);
+          walkExpr(e.else_, depth, armsInU64);
+          return;
+        }
+        case "call": {
+          const abi = host.int32Abis.get(e.callee);
+          for (let i = 0; i < e.args.length; i++) {
+            walkExpr(e.args[i]!, depth, abi?.uint64Params?.[i] === true);
+          }
+          return;
+        }
+        case "new": {
+          const abi = host.int32Abis.get(`%${e.className}.constructor`);
+          for (let i = 0; i < e.args.length; i++) {
+            walkExpr(e.args[i]!, depth, abi?.uint64Params?.[i + 1] === true);
+          }
+          return;
+        }
+        case "intrinsic": {
+          if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64") {
+            for (let i = 0; i < e.args.length; i++) walkExpr(e.args[i]!, depth, i === 0);
+            return;
+          }
+          break;
+        }
+        case "libCall": {
+          if (inU64) {
+            if (e.fn === "bigint.asUintN" && narrowedBits(e) !== null) {
+              walkExpr(e.args[0]!, depth, false);
+              walkExpr(e.args[1]!, depth, true);
+              return;
+            }
+            if (emitMode(e) !== null) {
+              if (
+                e.fn === "bigint.add" ||
+                e.fn === "bigint.sub" ||
+                e.fn === "bigint.mul" ||
+                e.fn === "bigint.and" ||
+                e.fn === "bigint.or" ||
+                e.fn === "bigint.xor" ||
+                e.fn === "bigint.div" ||
+                e.fn === "bigint.mod"
+              ) {
+                for (const arg of e.args) walkExpr(arg, depth, true);
+                return;
+              }
+              if (e.fn === "bigint.shl" || e.fn === "bigint.shr") {
+                walkExpr(e.args[0]!, depth, true);
+                walkExpr(e.args[1]!, depth, bigintLiteralValue(e.args[1]!) === null);
+                return;
+              }
+              if (e.fn === "bigint.not") {
+                walkExpr(e.args[0]!, depth, true);
+                return;
+              }
+              for (const arg of e.args) walkExpr(arg, depth, false);
+              return;
+            }
+          }
+          // Boxed-position libCalls that emitUInt64LibCall intercepts without boxing.
+          if (
+            (e.fn === "bigint.toF64" || e.fn === "bigint.truthy") &&
+            e.args.length === 1 &&
+            isU64Expr(e.args[0]!)
+          ) {
+            walkExpr(e.args[0]!, depth, true);
+            return;
+          }
+          if (
+            (e.fn === "bigint.eq" || e.fn === "bigint.cmp") &&
+            e.args.length === 2 &&
+            (isU64Expr(e.args[0]!) || isU64Expr(e.args[1]!)) &&
+            canCompare(e.args[0]!) &&
+            canCompare(e.args[1]!)
+          ) {
+            walkExpr(e.args[0]!, depth, true);
+            walkExpr(e.args[1]!, depth, true);
+            return;
+          }
+          if (
+            !host.mod.workers &&
+            e.fn === "bigint.dataViewSet" &&
+            e.args.length === 4 &&
+            (isU64Expr(e.args[2]!) ||
+              bigintLiteralValue(e.args[2]!) !== null ||
+              host.currentCheckFree)
+          ) {
+            for (let i = 0; i < e.args.length; i++) walkExpr(e.args[i]!, depth, i === 2);
+            return;
+          }
+          if (
+            !host.mod.workers &&
+            e.fn === "bigint.bufferWrite" &&
+            e.args.length === 5 &&
+            e.args[3]?.kind === "boolLit" &&
+            e.args[3].value === false &&
+            (isU64Expr(e.args[1]!) ||
+              (() => {
+                const lit = bigintLiteralValue(e.args[1]!);
+                return lit !== null && lit >= 0n && lit <= U64_MAX;
+              })())
+          ) {
+            for (let i = 0; i < e.args.length; i++) walkExpr(e.args[i]!, depth, i === 1);
+            return;
+          }
+          for (const arg of e.args) walkExpr(arg, depth, false);
+          return;
+        }
+        default:
+          break;
+      }
+      everyExprChild(
+        e,
+        (child) => {
+          walkExpr(child, depth, false);
+          return true;
+        },
+        (st) => {
+          walkStmt(st, depth);
+          return true;
+        },
+      );
+    };
+
+    for (const s of fn.body) walkStmt(s, 0);
+    for (const id of inferred) {
+      const boxed = boxedReads.get(id) ?? 0;
+      if (
+        boxed > 0 &&
+        (allLiteralWrites.get(id) === true || boxedInDeeperLoop.has(id) || boxed > 1)
+      ) {
+        inferred.delete(id);
+        changed = true;
+      }
+    }
+  }
+
+  for (const id of inferred) declared.add(id);
+  return declared;
 }
 
 /** The mode of `BigInt(number)`: exact when `number` is proven a
@@ -273,13 +590,10 @@ function shiftCountBelow64(host: LlvmEmitterContext, count: IrExpr): boolean {
   return range != null && range.min >= 0 && range.max <= 63;
 }
 
-/** The mode of a leaf of the trees ir/uint64-trees.ts classifies: a
- * variable read, a member read, a call, or a conversion `BigInt(number)`. */
-function uint64Leaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | null {
+/** The mode of a non-local leaf of the trees ir/uint64-trees.ts classifies:
+ * a member read, a call, or a conversion `BigInt(number)`. */
+function uint64ExternalLeaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | null {
   switch (e.kind) {
-    case "varRef":
-    case "assignExpr":
-      return host.uint64Locals.has(e.localId) ? "exact" : null;
     case "recordGet":
       return isUnboxedUInt64Get(host, e) ? "exact" : null;
     case "call": {
@@ -310,6 +624,15 @@ function uint64Leaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | null {
     default:
       return null;
   }
+}
+
+/** The mode of a leaf of the trees ir/uint64-trees.ts classifies: a
+ * variable read, a member read, a call, or a conversion `BigInt(number)`. */
+function uint64Leaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | null {
+  if (e.kind === "varRef" || e.kind === "assignExpr") {
+    return host.uint64Locals.has(e.localId) ? "exact" : null;
+  }
+  return uint64ExternalLeaf(host, e);
 }
 
 /** Whether `e` is evaluated in an `i64` and the result is its value: a
@@ -660,6 +983,18 @@ function emitUInt64Arm(host: LlvmEmitterContext, expr: IrExpr): string {
  * literal is that literal's word, and its read loads nothing. */
 export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
   const B = host.B;
+  // `BigInt.asUintN(bits, x)` with `bits in 1..64` always yields the low
+  // `bits` bits of `x` (two's complement for negative `x`), which matches
+  // `emitUInt64(host, x)` masked to `bits` even when `x` itself evaluates
+  // through the boxed BigInt path (via `scr_bigint_to_u64`).
+  const asUintBits = narrowedBits(e);
+  if (asUintBits !== null && e.kind === "libCall") {
+    const v = emitUInt64(host, e.args[1]!);
+    if (asUintBits === 64) return v;
+    const masked = B.tmp();
+    B.line(`${masked} = and i64 ${v}, ${u64Const((1n << BigInt(asUintBits)) - 1n)}`);
+    return masked;
+  }
   const leaf = (node: IrExpr): UInt64Mode | null =>
     node.kind === "varRef" && host.uint64Globals.has(node.localId)
       ? "exact"

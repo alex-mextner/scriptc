@@ -30,7 +30,7 @@
  * The contract checker (contracts/check.ts) and the LLVM backend
  * (backend/llvm/uint64-values.ts) both classify with uint64Mode. They
  * differ only in which leaves they know to be UInt64s. */
-import type { IrExpr, IrStmt } from "./ir.js";
+import type { IrExpr, IrFunction, IrStmt } from "./ir.js";
 import { everyStmtList } from "./traverse.js";
 
 export type UInt64Mode = "exact" | "wrap";
@@ -64,7 +64,7 @@ export function bigintLiteralValue(e: IrExpr): bigint | null {
 
 /** The width `BigInt.asUintN(bits, x)` narrows to, when it is a constant of
  * at most 64 bits. */
-function narrowedBits(e: IrExpr): number | null {
+export function narrowedBits(e: IrExpr): number | null {
   if (e.kind !== "libCall" || e.fn !== "bigint.asUintN" || e.args.length !== 2) return null;
   const bits = e.args[0]!.kind === "numLit" ? e.args[0]!.value : null;
   return bits !== null && Number.isInteger(bits) && bits >= 1 && bits <= 64 ? bits : null;
@@ -72,8 +72,95 @@ function narrowedBits(e: IrExpr): number | null {
 
 /** Whether the value of `e` is a UInt64: an exact expression, or any value
  * narrowed to at most 64 bits (whose operand may need a BigInt). */
-export function isUInt64Value(e: IrExpr, leaf: UInt64Leaf): boolean {
-  return narrowedBits(e) !== null || uint64Mode(e, leaf) === "exact";
+export function isUInt64Value(e: IrExpr, leaf: UInt64Leaf, below64?: UInt64ShiftCount): boolean {
+  return narrowedBits(e) !== null || uint64Mode(e, leaf, below64) === "exact";
+}
+
+/** Unannotated non-parameter, non-captured, non-boxed `bigint` locals of `fn`
+ * whose every write in `fn.body` is statically proven to produce an exact
+ * UInt64 value in `[0, 2^64 - 1]`.
+ *
+ * Uses an optimistic fixpoint seeded by `declared` (contract-pinned UInt64
+ * locals/params) and `externalLeaf` (calls returning UInt64, unboxed record
+ * lanes, UInt64 globals, proven non-negative integer conversions, etc.).
+ * Operations that may wrap past 64 bits (`+`, `-`, `*`, `<<`, `~`) return
+ * `"wrap"` rather than `"exact"`, so an unannotated local holding `u + 1n`
+ * is never narrowed unless explicitly wrapped with `BigInt.asUintN(64, ...)`. */
+export function inferExactUInt64Locals(
+  fn: IrFunction,
+  declared: ReadonlySet<string>,
+  externalLeaf: UInt64Leaf,
+  below64?: UInt64ShiftCount,
+  excluded?: ReadonlySet<string>,
+): { inferred: Set<string>; writes: Map<string, IrExpr[]> } {
+  const inferred = new Set<string>();
+  const writes = new Map<string, IrExpr[]>();
+  if (fn.async || fn.generator) return { inferred, writes };
+  const captured = new Set(
+    [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
+  );
+  const paramIds = new Set(fn.params.map((p) => p.localId));
+  for (const local of fn.locals) {
+    if (local.type.kind !== "bigint" || local.boxed || local.tdz) continue;
+    if (
+      declared.has(local.id) ||
+      captured.has(local.id) ||
+      paramIds.has(local.id) ||
+      excluded?.has(local.id) === true
+    )
+      continue;
+    writes.set(local.id, []);
+  }
+  if (writes.size === 0) return { inferred, writes };
+  const disqualified = new Set<string>();
+  everyStmtList(fn.body, {
+    stmt: (s) => {
+      if (s.kind === "varDecl") {
+        if (s.init !== null) writes.get(s.localId)?.push(s.init);
+      } else if (s.kind === "assign") {
+        writes.get(s.localId)?.push(s.value);
+      } else if (s.kind === "forOf") {
+        disqualified.add(s.localId);
+      } else if (s.kind === "tryCatch") {
+        if (s.catchLocalId !== null) disqualified.add(s.catchLocalId);
+      } else if ("localId" in s && typeof s.localId === "string") {
+        disqualified.add(s.localId);
+      }
+      return true;
+    },
+    expr: (e) => {
+      if (e.kind === "assignExpr") {
+        writes.get(e.localId)?.push(e.value);
+      } else if (e.kind !== "varRef" && "localId" in e && typeof e.localId === "string") {
+        disqualified.add(e.localId);
+      }
+      return true;
+    },
+  });
+  for (const [id, list] of writes) {
+    if (!disqualified.has(id) && list.length > 0) inferred.add(id);
+  }
+  if (inferred.size === 0) return { inferred, writes };
+  const leaf: UInt64Leaf = (e) => {
+    if (
+      (e.kind === "varRef" || e.kind === "assignExpr") &&
+      (declared.has(e.localId) || inferred.has(e.localId))
+    )
+      return "exact";
+    return externalLeaf(e);
+  };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const id of inferred) {
+      const list = writes.get(id)!;
+      if (!list.every((rhs) => isUInt64Value(rhs, leaf, below64))) {
+        inferred.delete(id);
+        changed = true;
+      }
+    }
+  }
+  return { inferred, writes };
 }
 
 /** How `e` evaluates in 64 bits (see the head of this file), or null.

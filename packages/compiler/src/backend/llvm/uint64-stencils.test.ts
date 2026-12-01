@@ -1,4 +1,10 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { expect, test } from "vitest";
+import { compile } from "../../index.js";
+import { inferExactUInt64Locals } from "../../ir/uint64-trees.js";
 import {
   BIGINT_T,
   BOOL,
@@ -1012,3 +1018,258 @@ test("a UInt64 module binding is its literal's word only where its one store is 
   expect(ll).toMatch(/define internal ptr @sc_b?f_show\([^\n]*\{[\s\S]*?load ptr, ptr @sc_g_MAX\b/);
   expect(ll).toMatch(/store ptr [^,\n]+, ptr @sc_g_MAX\b/);
 });
+
+test("inferExactUInt64Locals infers exact const/let chains and rejects wrapping or escaping writes", () => {
+  const fn: IrFunction = {
+    name: "probe",
+    params: [{ localId: "p", name: "p", type: BIGINT_T }],
+    locals: [
+      { id: "p", name: "p", type: BIGINT_T, mutable: false },
+      { id: "c1", name: "c1", type: BIGINT_T, mutable: false },
+      { id: "c2", name: "c2", type: BIGINT_T, mutable: false },
+      { id: "wrap", name: "wrap", type: BIGINT_T, mutable: false },
+      { id: "loop", name: "loop", type: BIGINT_T, mutable: true },
+      { id: "mutWrap", name: "mutWrap", type: BIGINT_T, mutable: true },
+      { id: "narrow", name: "narrow", type: BIGINT_T, mutable: false },
+    ],
+    returnType: VOID,
+    body: [
+      {
+        kind: "varDecl",
+        localId: "c1",
+        init: { kind: "call", callee: "getU64", args: [], type: BIGINT_T, loc },
+        loc,
+      },
+      {
+        kind: "varDecl",
+        localId: "c2",
+        init: {
+          kind: "libCall",
+          fn: "bigint.shr",
+          args: [ref("c1", BIGINT_T), bigLit("8")],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "varDecl",
+        localId: "wrap",
+        init: {
+          kind: "libCall",
+          fn: "bigint.add",
+          args: [ref("c1", BIGINT_T), bigLit("1")],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      { kind: "varDecl", localId: "loop", init: ref("c1", BIGINT_T), loc },
+      {
+        kind: "assign",
+        localId: "loop",
+        value: {
+          kind: "libCall",
+          fn: "bigint.shr",
+          args: [ref("loop", BIGINT_T), bigLit("1")],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      { kind: "varDecl", localId: "mutWrap", init: ref("c1", BIGINT_T), loc },
+      {
+        kind: "assign",
+        localId: "mutWrap",
+        value: {
+          kind: "libCall",
+          fn: "bigint.add",
+          args: [ref("mutWrap", BIGINT_T), bigLit("1")],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "varDecl",
+        localId: "narrow",
+        init: {
+          kind: "libCall",
+          fn: "bigint.asUintN",
+          args: [num(64), ref("p", BIGINT_T)],
+          type: BIGINT_T,
+          loc,
+        },
+        loc,
+      },
+      { kind: "return", value: null, loc },
+    ],
+    loc,
+  };
+  const { inferred } = inferExactUInt64Locals(fn, new Set(), (e) =>
+    e.kind === "call" && e.callee === "getU64" ? "exact" : null,
+  );
+  expect([...inferred].sort()).toEqual(["c1", "c2", "loop", "narrow"]);
+});
+
+test("unannotated UInt64 const/let bindings stay unboxed i64 and keep exact arbitrary-precision BigInt semantics", async () => {
+  const source = `
+import type { CheckFree, UInt64 } from "@scriptc/types";
+
+class WordReader {
+  dv: DataView;
+  constructor(dv: DataView) {
+    this.dv = dv;
+  }
+  getU64(off: number): CheckFree<UInt64> {
+    return this.dv.getBigUint64(off, true);
+  }
+}
+
+function getU64(dv: DataView, off: number): CheckFree<UInt64> {
+  return dv.getBigUint64(off, true);
+}
+
+function useU64(x: UInt64, y: UInt64): CheckFree<UInt64> {
+  return BigInt.asUintN(64, (x ^ y) + 1n);
+}
+
+export function foldUnannotated(dv: DataView, reader: WordReader, n: number): UInt64 {
+  let acc: UInt64 = 0n;
+  for (let i = 0; i < n; i++) {
+    const v = getU64(dv, i * 8);
+    const m = reader.getU64(i * 8);
+    const hi = v >> 32n;
+    const masked = hi & 0xffffn;
+    acc = useU64(acc, v ^ m ^ masked);
+  }
+  return acc;
+}
+
+export function scanUnannotated(dv: DataView, n: number, target: UInt64): CheckFree<number> {
+  for (let i = 0; i < n; i++) {
+    const val = dv.getBigUint64(i * 8, true);
+    if (val === target) return i;
+  }
+  return -1;
+}
+
+export function shiftCountLoop(dv: DataView): CheckFree<number> {
+  let cur = getU64(dv, 0);
+  let steps = 0;
+  while (cur > 0n) {
+    cur = cur >> 1n;
+    steps++;
+  }
+  return steps;
+}
+
+export function narrowAndUse(x: bigint): UInt64 {
+  const v = BigInt.asUintN(64, x);
+  return useU64(v, 7n);
+}
+
+export function mixedBigInt(dv: DataView): string {
+  const v = getU64(dv, 0);
+  const plus1 = v + 1n;
+  const wide = v + (1n << 100n);
+  let mut = getU64(dv, 0);
+  mut = mut + 1n;
+  const captured = getU64(dv, 8);
+  const readCaptured = (): bigint => captured + 1n;
+  return plus1.toString() + "|" + wide.toString() + "|" + mut.toString() + "|" + readCaptured().toString();
+}
+
+export function boxedLiteralLoop(seed: bigint, n: number): bigint {
+  const one = 1n;
+  let sum = seed;
+  for (let i = 0; i < n; i++) {
+    sum = sum + one;
+  }
+  return sum;
+}
+
+const buf = new ArrayBuffer(32);
+const dv = new DataView(buf);
+const U64_MAX = 18446744073709551615n;
+dv.setBigUint64(0, U64_MAX, true);
+dv.setBigUint64(8, 0x123456789abcdef0n, true);
+dv.setBigUint64(16, 42n, true);
+dv.setBigUint64(24, 99n, true);
+const reader = new WordReader(dv);
+console.log(
+  foldUnannotated(dv, reader, 4).toString(),
+  scanUnannotated(dv, 4, 42n),
+  shiftCountLoop(dv),
+  narrowAndUse(-1n).toString(),
+  mixedBigInt(dv),
+  boxedLiteralLoop(1n << 100n, 3).toString(),
+);
+`;
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-u64-infer-"));
+  try {
+    await symlink(resolve(process.cwd(), "node_modules"), join(dir, "node_modules"));
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    const binPath = join(dir, "main");
+    await writeFile(entry, source);
+    const llRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(llRes.ok).toBe(true);
+    const ll = await readFile(llPath, "utf8");
+    for (const name of ["foldUnannotated", "scanUnannotated", "shiftCountLoop"]) {
+      const fnDef = new RegExp(
+        `^define internal [^\\n]*@sc_b?f_${name}(?:\\.i32)?\\([^]*?^}`,
+        "m",
+      ).exec(ll)?.[0];
+      expect(fnDef).toBeDefined();
+      expect(fnDef).not.toContain("@scr_bigint_from_mag64");
+      expect(fnDef).not.toContain("@scr_bigint_from_u64");
+      expect(fnDef).not.toContain("@scr_bigint_to_u64");
+      expect(fnDef).not.toContain("@scr_bigint_retain");
+      expect(fnDef).not.toContain("@scr_bigint_release");
+    }
+    const narrowDef = /^define internal [^\n]*@sc_b?f_narrowAndUse\.i32\([^]*?^}/m.exec(ll)?.[0];
+    expect(narrowDef).toBeDefined();
+    expect(narrowDef).not.toContain("@scr_bigint_as_uint_n");
+    expect(narrowDef).not.toContain("@scr_bigint_from_mag64");
+
+    // A boxed literal used in a plain BigInt loop must stay boxed (no per-iteration boxing).
+    const litLoopDef = /^define internal [^\n]*@sc_b?f_boxedLiteralLoop\([^]*?^}/m.exec(ll)?.[0];
+    expect(litLoopDef).toBeDefined();
+    expect(litLoopDef).not.toContain("@scr_bigint_from_mag64");
+
+    const binRes = await compile(entry, {
+      outDir: dir,
+      outPath: binPath,
+      sanitize: process.env["SCRIPTC_SAN"] === "1",
+    });
+    expect(binRes.ok).toBe(true);
+    const stdout = execFileSync(binPath, [], { encoding: "utf8", timeout: 10000 }).trim();
+    const u64Max = (1n << 64n) - 1n;
+    const expectedFold = (() => {
+      const words = [u64Max, 0x123456789abcdef0n, 42n, 99n];
+      let acc = 0n;
+      for (const w of words) {
+        const masked = (w >> 32n) & 0xffffn;
+        acc = BigInt.asUintN(64, (acc ^ (w ^ w ^ masked)) + 1n);
+      }
+      return acc;
+    })();
+    const expectedNarrow = BigInt.asUintN(64, (u64Max ^ 7n) + 1n);
+    const expectedMixed = [
+      (u64Max + 1n).toString(),
+      (u64Max + (1n << 100n)).toString(),
+      (u64Max + 1n).toString(),
+      (0x123456789abcdef0n + 1n).toString(),
+    ].join("|");
+    const expectedBoxed = ((1n << 100n) + 3n).toString();
+    expect(stdout).toBe(`${expectedFold} 2 64 ${expectedNarrow} ${expectedMixed} ${expectedBoxed}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30000);

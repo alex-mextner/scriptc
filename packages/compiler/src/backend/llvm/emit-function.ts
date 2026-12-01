@@ -420,7 +420,6 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       : null;
   emitter.int32Locals = int32Locals?.locals ?? new Map();
   emitter.int32LocalWrites = int32Locals?.values ?? new Set();
-  emitter.uint64Locals = emitter.debug === null ? findUInt64Locals(fn, emitter.mod) : new Set();
   const localizedGlobals = new Set<string>();
   for (const global of initializerLocals) {
     if (!emitter.int32Locals.has(global.id)) continue;
@@ -454,15 +453,33 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       : { locals: new Map<string, RecordUnionLayout>(), written: new Set<string>() };
   emitter.unboxedRecordUnionLocals = unboxedRecordUnions.locals;
   emitter.unboxedRecordUnionWritten = unboxedRecordUnions.written;
+  emitter.uint64Locals =
+    emitter.debug === null
+      ? findUInt64Locals(
+          fn,
+          emitter.mod,
+          emitter,
+          new Set([...emitter.valueBindings, ...emitter.lazyCaptureBoxes.keys()]),
+        )
+      : new Set();
   for (const id of emitter.unboxedRecordUnionLocals.keys()) {
     emitter.localStackUnions.delete(id);
     emitter.localUnionStorageProofs.delete(id);
     emitter.localArrayReads.delete(id);
     emitter.mapReadLifetimes.locals.delete(id);
   }
-  if (emitter.walkBorrows.size > 0 && emitter.unboxedRecordUnionLocals.size > 0) {
+  for (const id of emitter.uint64Locals) {
+    emitter.localArrayReads.delete(id);
+    emitter.mapReadLifetimes.locals.delete(id);
+  }
+  if (
+    emitter.walkBorrows.size > 0 &&
+    (emitter.unboxedRecordUnionLocals.size > 0 || emitter.uint64Locals.size > 0)
+  ) {
     emitter.walkBorrows = new Set(
-      [...emitter.walkBorrows].filter((id) => !emitter.unboxedRecordUnionLocals.has(id)),
+      [...emitter.walkBorrows].filter(
+        (id) => !emitter.unboxedRecordUnionLocals.has(id) && !emitter.uint64Locals.has(id),
+      ),
     );
   }
   emitter.currentGenerator = fn.generator ?? null;
