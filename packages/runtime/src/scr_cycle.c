@@ -1295,7 +1295,13 @@ static size_t scr_cyc_nursery_bypassing = 0;
 
 /* Closure bodies' statistics (see "closures ... are judged per closure
  * body" above): a direct-mapped table, allocated on first use. */
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_CYC_SITE_BITS 8
+#define SCR_CYC_KINDS_INIT 32u
+#else
 #define SCR_CYC_SITE_BITS 12
+#define SCR_CYC_KINDS_INIT 256u
+#endif
 #define SCR_CYC_SITES (1u << SCR_CYC_SITE_BITS)
 typedef struct ScrCycSite {
   const void *fn;
@@ -1349,7 +1355,7 @@ static inline const void *scr_cyc_site_fn(const void *obj, uint32_t kind) {
 
 /* The statistics of `kind` (nonzero), growing the table to cover it. */
 static SCR_CYC_COMPACT ScrCycKind *scr_cyc_kind_grow(uint32_t kind) {
-  size_t cap = scr_cyc_kinds_cap ? scr_cyc_kinds_cap : 256;
+  size_t cap = scr_cyc_kinds_cap ? scr_cyc_kinds_cap : SCR_CYC_KINDS_INIT;
   while (cap <= kind) cap *= 2;
   ScrCycKind *kinds = realloc(scr_cyc_kinds, cap * sizeof *kinds);
   if (!kinds) scr_cyc_oom();

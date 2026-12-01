@@ -40,7 +40,11 @@
 #include <sched.h>
 #endif
 
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_ITABLE_SEGMENT_BITS 3
+#else
 #define SCR_ITABLE_SEGMENT_BITS 6
+#endif
 #define SCR_ITABLE_SEGMENTS (1u << SCR_ITABLE_SEGMENT_BITS)
 #define SCR_ITABLE_FIRST_SLOTS 8u
 #define SCR_ITABLE_FIRST_CHUNK ((size_t)512)
@@ -93,8 +97,13 @@ typedef struct ScrITableChunk {
  * write the rest. The two halves sit on separate cache lines, so inserts
  * into a segment do not evict its index pointer from readers' caches. */
 typedef struct {
+#if defined(__wasm__) && !defined(__wasi__)
+  ScrITableIndex *_Atomic index;
+  atomic_uint lock;
+#else
   _Alignas(64) ScrITableIndex *_Atomic index;
   _Alignas(64) atomic_uint lock;
+#endif
   _Atomic uint64_t count;
   ScrITableChunk *chunks; /* the newest first */
 } ScrITableSegment;

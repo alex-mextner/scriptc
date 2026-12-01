@@ -1083,7 +1083,11 @@ static void scr_layout_insert(ScrLayout *child) {
 
 static void scr_layout_transitions_grow(void) {
   size_t old_cap = scr_layout_transition_mask ? scr_layout_transition_mask + 1 : 0;
+#if defined(__wasm__) && !defined(__wasi__)
+  size_t cap = old_cap ? old_cap * 2 : 32;
+#else
   size_t cap = old_cap ? old_cap * 2 : 256;
+#endif
   ScrLayout **old = scr_layout_transitions;
   scr_layout_transitions = calloc(cap, sizeof *scr_layout_transitions);
   if (!scr_layout_transitions) scr_json_oom();
@@ -1379,7 +1383,11 @@ static void scr_typed_ref_reserve(void) {
   }
   size_t old_capacity = scr_typed_ref_capacity;
   ScrDyn **old = scr_typed_ref_slots;
+#if defined(__wasm__) && !defined(__wasi__)
+  scr_typed_ref_capacity = old_capacity ? old_capacity * 2 : 64;
+#else
   scr_typed_ref_capacity = old_capacity ? old_capacity * 2 : 1024;
+#endif
   scr_typed_ref_slots = calloc(scr_typed_ref_capacity, sizeof *scr_typed_ref_slots);
   if (!scr_typed_ref_slots) scr_json_oom();
   for (size_t i = 0; i < old_capacity; i++) {
@@ -1679,7 +1687,11 @@ static void scr_weak_disposed(void *key);
  * here (each table's own name for its count is defined below). So the
  * clear reads nothing of a table the program does not link, and a program
  * that links one observer carries no symbol of the others. */
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_DISPOSE_FILTER_BITS ((size_t)1 << 13)
+#else
 #define SCR_DISPOSE_FILTER_BITS ((size_t)1 << 16)
+#endif
 static SCR_TL struct {
   uint64_t bits[SCR_DISPOSE_FILTER_BITS / 64];
   size_t noted;
@@ -3113,6 +3125,73 @@ ScrDyn *scr_dyn_symbol_get(const ScrDyn *value, const ScrStr *key) {
  * (scr_message.c, scr_publish.c) may hold these nodes after the thread that
  * created them has exited. It is filled before main, so no thread writes it
  * later, and it neither grows nor owns heap references. */
+#if defined(__wasm__) && !defined(__wasi__)
+/* Freestanding wasm32 allocates small-int and ASCII dyn caches lazily on first
+ * use so modules that never box dynamic primitives pay 0 static BSS bytes and
+ * run no eager startup constructor over 27+ KiB of BSS. */
+#define SCR_DYN_SMALL_INT_MIN (-16)
+#define SCR_DYN_SMALL_INT_MAX 127
+#define SCR_DYN_SMALL_INT_COUNT (SCR_DYN_SMALL_INT_MAX - SCR_DYN_SMALL_INT_MIN + 1)
+static ScrDyn *scr_dyn_small_ints = NULL;
+static ScrDyn *scr_dyn_ascii_chars = NULL;
+
+static ScrDyn *scr_dyn_small_int_at(int value) {
+  if (!scr_dyn_small_ints) {
+    ScrDyn *table = calloc(SCR_DYN_SMALL_INT_COUNT, sizeof *table);
+    if (!table) return NULL;
+    for (int i = 0; i < SCR_DYN_SMALL_INT_COUNT; i++) {
+      table[i].rc = SIZE_MAX;
+      table[i].kind = SCR_DYN_NUM;
+      table[i].v.num = (double)(i + SCR_DYN_SMALL_INT_MIN);
+    }
+    scr_dyn_small_ints = table;
+  }
+  return &scr_dyn_small_ints[value - SCR_DYN_SMALL_INT_MIN];
+}
+
+static ScrDyn *scr_dyn_ascii_fill(unsigned char c) {
+  if (!scr_dyn_ascii_chars) {
+    ScrDyn *table = calloc(128, sizeof *table);
+    if (!table) return NULL;
+    for (unsigned i = 0; i < 128; i++) {
+      table[i].rc = SIZE_MAX;
+      table[i].kind = SCR_DYN_STR;
+      table[i].v.str = scr_str_ascii_char(i);
+    }
+    scr_dyn_ascii_chars = table;
+  }
+  return &scr_dyn_ascii_chars[c];
+}
+
+const char *(*scr_gen_tag_reader)(const ScrGen *g) = NULL;
+
+ScrDyn *scr_dyn_new_num(double n) {
+  /* Preserve negative zero as a distinct payload. */
+  if (n >= SCR_DYN_SMALL_INT_MIN && n <= SCR_DYN_SMALL_INT_MAX) {
+    int value = (int)n;
+    if ((double)value == n && (value != 0 || !signbit(n))) {
+      ScrDyn *shared = scr_dyn_small_int_at(value);
+      if (shared != NULL) return shared;
+    }
+  }
+  ScrDyn *d = scr_dyn_leaf_alloc(SCR_DYN_NUM);
+  d->v.num = n;
+  return d;
+}
+
+ScrDyn *scr_dyn_new_str(ScrStr *s) {
+  /* A one-byte ASCII string is one of 128 shared values. The caller keeps
+   * its own reference to `s`, which the shared box does not need. */
+  if (s->ascii && s->len == 1) {
+    unsigned char c = (unsigned char)s->data[0];
+    ScrDyn *shared = scr_dyn_ascii_chars ? &scr_dyn_ascii_chars[c] : scr_dyn_ascii_fill(c);
+    if (shared != NULL) return shared;
+  }
+  ScrDyn *d = scr_dyn_leaf_alloc(SCR_DYN_STR);
+  d->v.str = scr_str_retain(s);
+  return d;
+}
+#else
 static ScrDyn scr_dyn_small_ints[384];
 
 /* Single-character ASCII strings are primitives with one value each, so
@@ -3179,6 +3258,7 @@ ScrDyn *scr_dyn_new_str(ScrStr *s) {
   d->v.str = scr_str_retain(s);
   return d;
 }
+#endif
 
 static void scr_builtin_array_prototype_cleanup(void) {
   ScrDyn *prototype = scr_builtin_array_prototype;
@@ -5111,7 +5191,11 @@ static SCR_TL size_t scr_record_source_deleted;
 /* Every native object free reports to the dispose hook, and most freed
  * objects have no entry: a bit filter over the entry keys (cleared when the
  * table empties) answers those without probing the table. */
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_RECORD_SOURCE_FILTER_BITS 14
+#else
 #define SCR_RECORD_SOURCE_FILTER_BITS 20
+#endif
 static SCR_TL uint64_t *scr_record_source_filter;
 
 static size_t scr_record_source_filter_bit(const void *rec) {

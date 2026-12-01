@@ -4096,7 +4096,16 @@ ScrBytes *scr_bytes_from_str(const ScrStr *s, const ScrStr *enc) {
  * one reference to the current slab and each view another, so a slab is
  * freed once it is replaced and its last view is released (Node keeps a
  * slab alive the same way). */
+#if defined(__wasm__) && !defined(__wasi__)
+/* Freestanding wasm32 keeps a compact 8 KiB default Buffer pool slab so a
+ * first pooled Buffer fits inside the module's initial heap tail instead of
+ * forcing a 2-page (128 KiB) memory.grow. */
+#define SCR_BUFFER_POOL_DEFAULT 8192.0
+#define SCR_BUFFER_POOL_DEFAULT_HALF 4096u
+#else
 #define SCR_BUFFER_POOL_DEFAULT 65536.0
+#define SCR_BUFFER_POOL_DEFAULT_HALF 32768u
+#endif
 size_t scr_num_received(double v, char out[48]);
 static SCR_TL double scr_pool_setting = SCR_BUFFER_POOL_DEFAULT;
 static SCR_TL ScrBytes *scr_pool_slab;
@@ -4105,7 +4114,7 @@ static SCR_TL bool scr_pool_started;
 static SCR_TL bool scr_pool_registered; /* scr_buffer_pool_reset runs at context exit */
 
 /* Buffer.poolSize >>> 1, kept with the setting. */
-static SCR_TL size_t scr_pool_half = 32768;
+static SCR_TL size_t scr_pool_half = SCR_BUFFER_POOL_DEFAULT_HALF;
 
 SCR_TL void (*scr_buffer_pool_refresh_hook)(void) = NULL;
 SCR_TL void (*scr_buffer_pool_publish_hook)(double size) = NULL;

@@ -265,29 +265,6 @@ static void alloc_add_segment(uintptr_t start, uintptr_t end) {
   alloc_bin_insert(blk, usable);
 }
 
-static bool alloc_grow(uint32_t min_bytes) {
-  if (!alloc_heap_tail_seeded) {
-    alloc_heap_tail_seeded = true;
-    uintptr_t hb = (uintptr_t)&__heap_base;
-    uintptr_t page_end = (hb + WASM_PAGE_SIZE - 1u) & ~(uintptr_t)(WASM_PAGE_SIZE - 1u);
-    uintptr_t mem_bytes = (uintptr_t)__builtin_wasm_memory_size(0) * WASM_PAGE_SIZE;
-    if (page_end > mem_bytes) page_end = mem_bytes;
-    if (page_end > hb + ALLOC_MIN_BLOCK + ALLOC_HDR_SIZE * 2u) {
-      alloc_add_segment(hb, page_end);
-      if (page_end - hb >= min_bytes + ALLOC_HDR_SIZE * 2u) return true;
-    }
-  }
-  uint32_t need = min_bytes + ALLOC_HDR_SIZE * 4u;
-  uint32_t pages = (need + WASM_PAGE_SIZE - 1u) / WASM_PAGE_SIZE;
-  if (pages < 1u) pages = 1u;
-  int32_t prev = __builtin_wasm_memory_grow(0, (int32_t)pages);
-  if (prev < 0) return false;
-  uintptr_t seg_start = (uintptr_t)(uint32_t)prev * WASM_PAGE_SIZE;
-  uintptr_t seg_end = seg_start + (uintptr_t)pages * WASM_PAGE_SIZE;
-  alloc_add_segment(seg_start, seg_end);
-  return true;
-}
-
 static uint8_t *alloc_find_fit(uint32_t need) {
   uint32_t start_bin = alloc_bin_index(need);
   uint32_t mask = alloc_bin_mask & (~0u << start_bin);
@@ -301,6 +278,47 @@ static uint8_t *alloc_find_fit(uint32_t need) {
     mask &= mask - 1u;
   }
   return NULL;
+}
+
+static bool alloc_grow(uint32_t min_bytes) {
+  if (!alloc_heap_tail_seeded) {
+    alloc_heap_tail_seeded = true;
+    uintptr_t hb = (uintptr_t)&__heap_base;
+    uintptr_t page_end = (hb + WASM_PAGE_SIZE - 1u) & ~(uintptr_t)(WASM_PAGE_SIZE - 1u);
+    uintptr_t mem_bytes = (uintptr_t)__builtin_wasm_memory_size(0) * WASM_PAGE_SIZE;
+    if (page_end > mem_bytes) page_end = mem_bytes;
+    if (page_end > hb + ALLOC_MIN_BLOCK + ALLOC_HDR_SIZE * 2u) {
+      alloc_add_segment(hb, page_end);
+      if (alloc_find_fit(min_bytes) != NULL) return true;
+    }
+  }
+  /* If our last segment ends at the top of linear memory and its trailing block
+   * is free, the new contiguous pages coalesce into it with zero per-page
+   * header loss, so only request the remaining deficit. */
+  uintptr_t mem_bytes = (uintptr_t)__builtin_wasm_memory_size(0) * WASM_PAGE_SIZE;
+  uint32_t need = min_bytes + ALLOC_HDR_SIZE * 2u;
+  if (alloc_last_epilogue != NULL && alloc_last_seg_end == mem_bytes &&
+      (alloc_hdr_load(alloc_last_epilogue) & ALLOC_PREV_INUSE) == 0) {
+    uint32_t tail_free = alloc_ftr_load(alloc_last_epilogue, 0);
+    need = min_bytes > tail_free ? (min_bytes - tail_free) : 1u;
+  }
+  uint32_t pages = (need + WASM_PAGE_SIZE - 1u) / WASM_PAGE_SIZE;
+  if (pages < 1u) pages = 1u;
+  int32_t prev = __builtin_wasm_memory_grow(0, (int32_t)pages);
+  if (prev < 0) return false;
+  uintptr_t seg_start = (uintptr_t)(uint32_t)prev * WASM_PAGE_SIZE;
+  uintptr_t seg_end = seg_start + (uintptr_t)pages * WASM_PAGE_SIZE;
+  alloc_add_segment(seg_start, seg_end);
+  if (alloc_find_fit(min_bytes) != NULL) return true;
+  /* Fallback if the grown segment was non-contiguous with the prior tail. */
+  uint32_t full_pages = (min_bytes + ALLOC_HDR_SIZE * 2u + WASM_PAGE_SIZE - 1u) / WASM_PAGE_SIZE;
+  if (full_pages < 1u) full_pages = 1u;
+  prev = __builtin_wasm_memory_grow(0, (int32_t)full_pages);
+  if (prev < 0) return false;
+  seg_start = (uintptr_t)(uint32_t)prev * WASM_PAGE_SIZE;
+  seg_end = seg_start + (uintptr_t)full_pages * WASM_PAGE_SIZE;
+  alloc_add_segment(seg_start, seg_end);
+  return true;
 }
 
 void *malloc(size_t size) {

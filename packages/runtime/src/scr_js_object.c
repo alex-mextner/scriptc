@@ -48,7 +48,11 @@ static SCR_TL size_t scr_js_filled_group_capacity;
 /* The second-level cache of load sites whose own record is full: one entry
  * per (receiver layout, key bytes) slot, filled by the probe and checked
  * like a site entry. It names layouts, so the reset clears it. */
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_JS_SHARED_LOADS 256
+#else
 #define SCR_JS_SHARED_LOADS 2048
+#endif
 typedef struct ScrJsSharedLoad {
   const char *key;
   ScrJsIcEntry entry;

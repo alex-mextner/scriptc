@@ -124,7 +124,11 @@ static SCR_TL bool scr_sidx_cleanup_registered;
 static SCR_TL size_t scr_sidx_active;
 
 /* UTF-16 length table (scr_str_utf16_len below). */
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_U16LEN_N 128
+#else
 #define SCR_U16LEN_N 1024
+#endif
 typedef struct {
   const ScrStr *s;
   size_t units;
