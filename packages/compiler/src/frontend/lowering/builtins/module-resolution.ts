@@ -1154,7 +1154,7 @@ function staticResolveOptionPathEntry(lowerer: Lowerer, node: ts.Expression): st
     // on the build host; the guest form belongs to the emitted value, not to
     // this lookup.
     const file =
-      lowerer.targetPlatform === "wasi"
+      lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32"
         ? source
         : runtimePathForTarget(source, lowerer.targetPlatform);
     return lowerer.targetPlatform === "win32" ? win32.dirname(file) : posix.dirname(file);

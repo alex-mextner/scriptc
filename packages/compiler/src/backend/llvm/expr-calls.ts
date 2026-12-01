@@ -709,10 +709,12 @@ export function emitCallExpr(
             const len = B.tmp();
             const data = B.tmp();
             B.line(`${lenPtr} = getelementptr inbounds %ScrStr, ptr ${arg.name}, i64 0, i32 1`);
-            B.line(`${len} = load i64, ptr ${lenPtr}`);
-            B.line(`${data} = getelementptr inbounds i8, ptr ${arg.name}, i64 24`);
-            nativeParamTypes.push("ptr", "i64");
-            nativeArgs.push(`ptr ${data}`, `i64 ${len}`);
+            B.line(`${len} = load ${host.sizeType}, ptr ${lenPtr}`);
+            B.line(
+              `${data} = getelementptr inbounds i8, ptr ${arg.name}, i64 ${host.abiOffset(24, 12)}`,
+            );
+            nativeParamTypes.push("ptr", host.sizeType);
+            nativeArgs.push(`ptr ${data}`, `${host.sizeType} ${len}`);
             break;
           }
           case "bytes":
@@ -726,12 +728,16 @@ export function emitCallExpr(
             const len = B.tmp();
             const dataPtr = B.tmp();
             const data = B.tmp();
-            B.line(`${lenPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 8`);
-            B.line(`${len} = load i64, ptr ${lenPtr}`);
-            B.line(`${dataPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 24`);
+            B.line(
+              `${lenPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 ${host.abiOffset(8, 4)}`,
+            );
+            B.line(`${len} = load ${host.sizeType}, ptr ${lenPtr}`);
+            B.line(
+              `${dataPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 ${host.abiOffset(24, 12)}`,
+            );
             B.line(`${data} = load ptr, ptr ${dataPtr}`);
-            nativeParamTypes.push("ptr", "i64");
-            nativeArgs.push(`ptr ${data}`, `i64 ${len}`);
+            nativeParamTypes.push("ptr", host.sizeType);
+            nativeArgs.push(`ptr ${data}`, `${host.sizeType} ${len}`);
             break;
           }
         }
@@ -800,6 +806,9 @@ export function emitCallExpr(
         }
       };
       const callbacksMayThrow = callbackArgs.size > 0 || host.ffiHasRetainedCallback;
+      const wasmImportAttrs = host.wasi
+        ? ` "wasm-import-module"="${(entry.wasmModule ?? "env").replaceAll('"', '\\"')}" "wasm-import-name"="${entry.symbol.replaceAll('"', '\\"')}"`
+        : "";
       if (isFfiBorrowedReturn(returns)) {
         // `uint8_t *symbol(params..., size_t *len)`: the view aliases the
         // native bytes (scr_bytes_from_external) and is registered under its
@@ -809,7 +818,9 @@ export function emitCallExpr(
         const lenSlot = B.tmp();
         B.entryAllocas.push(`${lenSlot} = alloca ${host.sizeType}`);
         B.line(`store ${host.sizeType} 0, ptr ${lenSlot}`);
-        host.declare(`declare ptr @${entry.symbol}(${[...nativeParamTypes, "ptr"].join(", ")})`);
+        host.declare(
+          `declare ptr @${entry.symbol}(${[...nativeParamTypes, "ptr"].join(", ")})${wasmImportAttrs}`,
+        );
         const data = B.tmp();
         B.line(
           `${data} = call ptr @${entry.symbol}(${[...nativeArgs, `ptr ${lenSlot}`].join(", ")})`,
@@ -829,7 +840,9 @@ export function emitCallExpr(
       }
       const retTy = ffiNativeTypeLl(returns);
       const retAbi = ffiNativeReturnLl(returns, host.ffiExtendNarrowIntegers);
-      host.declare(`declare ${retAbi} @${entry.symbol}(${nativeParamTypes.join(", ")})`);
+      host.declare(
+        `declare ${retAbi} @${entry.symbol}(${nativeParamTypes.join(", ")})${wasmImportAttrs}`,
+      );
       const call = `call ${retAbi} @${entry.symbol}(${nativeArgs.join(", ")})`;
       if (entry.returns === "void") {
         B.line(call);

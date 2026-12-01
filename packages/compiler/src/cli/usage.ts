@@ -23,6 +23,9 @@ export const CLI_OPTIONS = {
   libnode: { type: "string" },
   "large-pages": { type: "boolean", default: false },
   exceptions: { type: "string" },
+  target: { type: "string" },
+  "wasm-import-memory": { type: "boolean", default: false },
+  "import-memory": { type: "boolean", default: false },
   "target-cpu": { type: "string" },
   cpu: { type: "string" },
   "cpu-dispatch": { type: "boolean" },
@@ -136,7 +139,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       {
         term: "--emit <kind>",
         help: [
-          "primary output: ir, llvm, asm, obj, or exe",
+          "primary output: ir, llvm, asm, obj, wasm, or exe",
           "(default: exe). asm/obj use the matching platform helper",
         ],
       },
@@ -311,6 +314,32 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
         ],
       },
     ],
+  },
+  target: {
+    entries: [
+      {
+        term: "--target <triple>",
+        help: [
+          "target triple (e.g. wasm32, wasm32-wasi, x86_64-linux-musl);",
+          "overrides SCRIPTC_TARGET for this build",
+        ],
+      },
+    ],
+  },
+  "wasm-import-memory": {
+    entries: [
+      {
+        term: "--wasm-import-memory",
+        help: [
+          "wasm32: import linear memory from env.memory instead of",
+          "exporting module-owned memory (alias: --import-memory)",
+        ],
+      },
+    ],
+  },
+  "import-memory": {
+    entries: [],
+    summary: "alias for --wasm-import-memory",
   },
   "target-cpu": {
     entries: [
@@ -857,6 +886,9 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "libnode",
   "large-pages",
   "exceptions",
+  "target",
+  "wasm-import-memory",
+  "import-memory",
   "target-cpu",
   "cpu",
   "cpu-dispatch",

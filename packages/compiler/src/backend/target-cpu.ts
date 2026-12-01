@@ -260,17 +260,18 @@ export function targetCpuTargetRefusal(
 ): string | null {
   if (cpu === undefined || cpu === "baseline") return null;
   if (isX86TargetCpu(cpu)) {
-    if (architecture !== "x64" || platform === "wasi")
+    if (architecture !== "x64" || platform === "wasi" || platform === "wasm32")
       return `--target-cpu=${cpu} requires an x86-64 target`;
     return null;
   }
   if (isArm64TargetCpu(cpu)) {
-    if (architecture !== "arm64" || platform === "wasi")
+    if (architecture !== "arm64" || platform === "wasi" || platform === "wasm32")
       return `--target-cpu=${cpu} requires an arm64 target`;
     return null;
   }
   if (isWasmTargetCpu(cpu)) {
-    if (platform !== "wasi") return `--target-cpu=${cpu} requires a wasm32-wasi target`;
+    if (platform !== "wasi" && platform !== "wasm32")
+      return `--target-cpu=${cpu} requires a wasm32-wasi target`;
     return null;
   }
   return `unknown target CPU "${cpu}"`;

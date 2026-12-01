@@ -4262,6 +4262,55 @@ function validateFunction(
       if (e.type.kind !== "f64") err(`${e.name} must have type f64`, e.loc);
       return;
     }
+    if (e.name === "experimental.pointerSize" || e.name === "experimental.wasmMemorySize") {
+      if (e.args.length !== 0) err(`${e.name} takes no arguments`, e.loc);
+      if (e.type.kind !== "f64") err(`${e.name} must have type f64`, e.loc);
+      return;
+    }
+    if (e.name === "experimental.wasmMemoryGrow") {
+      if (e.args.length !== 1) err("experimental.wasmMemoryGrow takes exactly one argument", e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.type.kind !== "f64") err("experimental.wasmMemoryGrow argument must be f64", a.loc);
+      }
+      if (e.type.kind !== "f64") err("experimental.wasmMemoryGrow must have type f64", e.loc);
+      return;
+    }
+    if (e.name === "experimental.wasmLinearMemoryView") {
+      if (e.args.length !== 0) err("experimental.wasmLinearMemoryView takes no arguments", e.loc);
+      if (e.type.kind !== "bytes" || e.type.elem !== "u8")
+        err("experimental.wasmLinearMemoryView must have type u8 bytes", e.loc);
+      return;
+    }
+    if (e.name === "experimental.externalBytesView") {
+      if (e.args.length !== 2)
+        err("experimental.externalBytesView takes exactly two arguments", e.loc);
+      for (const a of e.args) checkExpr(a);
+      if (e.args[0] && e.args[0].type.kind !== "f64" && e.args[0].type.kind !== "bigint")
+        err("experimental.externalBytesView ptr argument must be f64 or bigint", e.args[0].loc);
+      if (e.args[1] && e.args[1].type.kind !== "f64")
+        err("experimental.externalBytesView length argument must be f64", e.args[1].loc);
+      if (e.type.kind !== "bytes" || e.type.elem !== "u8")
+        err("experimental.externalBytesView must have type u8 bytes", e.loc);
+      return;
+    }
+    if (e.name === "experimental.updateExternalBytesView") {
+      if (e.args.length !== 3)
+        err("experimental.updateExternalBytesView takes exactly three arguments", e.loc);
+      for (const a of e.args) checkExpr(a);
+      if (e.args[0] && (e.args[0].type.kind !== "bytes" || e.args[0].type.elem !== "u8"))
+        err("experimental.updateExternalBytesView view must be u8 bytes", e.args[0].loc);
+      if (e.args[1] && e.args[1].type.kind !== "f64" && e.args[1].type.kind !== "bigint")
+        err(
+          "experimental.updateExternalBytesView ptr argument must be f64 or bigint",
+          e.args[1].loc,
+        );
+      if (e.args[2] && e.args[2].type.kind !== "f64")
+        err("experimental.updateExternalBytesView length argument must be f64", e.args[2].loc);
+      if (e.type.kind !== "void")
+        err("experimental.updateExternalBytesView must have type void", e.loc);
+      return;
+    }
     if (e.name === "experimental.probeEnabled") {
       if (e.args.length !== 2) err("experimental.probeEnabled takes exactly two arguments", e.loc);
       for (const a of e.args) {

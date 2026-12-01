@@ -762,18 +762,34 @@ function prepareRound(
     if (validation.length > 0) {
       return fail(validation.map((v) => iceDiag(v.message, v.loc)));
     }
-    if (buildPlatform === "wasi") {
+    if (buildPlatform === "wasi" || buildPlatform === "wasm32") {
+      const targetName = buildPlatform === "wasm32" ? "wasm32" : "wasm32-wasi";
       const entryLoc: SrcLoc = { file: entryPath, start: 0, end: 0 };
       if (opts.sanitize) {
-        return fail([targetRefusalDiag("wasm32-wasi", "--sanitize", entryLoc)]);
+        return fail([targetRefusalDiag(targetName, "--sanitize", entryLoc)]);
       }
       if (ffi !== null) {
-        return fail([targetRefusalDiag("wasm32-wasi", "native FFI manifests", entryLoc)]);
+        if (ffi.functions.some((fn) => fn.library !== undefined)) {
+          return fail([targetRefusalDiag(targetName, "dynamic library FFI (dlopen)", entryLoc)]);
+        }
+        if (
+          ffi.functions.some((fn) =>
+            fn.params.some(
+              (param) =>
+                typeof param === "object" &&
+                "callback" in param &&
+                "invoke" in param.callback &&
+                param.callback.invoke === "foreign",
+            ),
+          )
+        ) {
+          return fail([targetRefusalDiag(targetName, "foreign-thread FFI callbacks", entryLoc)]);
+        }
       }
       fenceSpeculativeWasiFunctions(lowered.module);
       const unavailable = moduleWasiUnavailableSurface(lowered.module);
       if (unavailable !== null) {
-        return fail([targetRefusalDiag("wasm32-wasi", unavailable.surface, unavailable.loc)]);
+        return fail([targetRefusalDiag(targetName, unavailable.surface, unavailable.loc)]);
       }
     }
     sourceTexts = fe.sourceTexts();

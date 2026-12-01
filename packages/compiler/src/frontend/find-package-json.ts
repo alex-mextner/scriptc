@@ -164,7 +164,9 @@ function resolvedPackageJson(specifier: string, baseHref: string): FindPackageJs
 
 /** Whether the host's path rules can answer a findPackageJSON for `target`. */
 export function findPackageJsonPathsMatchHost(target: string): boolean {
-  return process.platform !== "win32" && target !== "win32" && target !== "wasi";
+  return (
+    process.platform !== "win32" && target !== "win32" && target !== "wasi" && target !== "wasm32"
+  );
 }
 
 /** module.findPackageJSON(specifier, base) at build time. `baseHref` is the

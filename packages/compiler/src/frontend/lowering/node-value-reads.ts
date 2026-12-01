@@ -116,7 +116,12 @@ export function isConstructibleGlobalClass(name: string): boolean {
  * target has no worker threads, so there the value keeps the direct
  * construction's refusal (the SC2020 the read's refusing value throws). */
 function constructibleGlobalValue(lowerer: Lowerer, name: string, loc: SrcLoc): IrExpr | null {
-  if (!CONSTRUCTIBLE_GLOBAL_CLASSES.has(name) || lowerer.targetPlatform === "wasi") return null;
+  if (
+    !CONSTRUCTIBLE_GLOBAL_CLASSES.has(name) ||
+    lowerer.targetPlatform === "wasi" ||
+    lowerer.targetPlatform === "wasm32"
+  )
+    return null;
   if (name === "MessageChannel") lowerer.usesWorkers = true;
   return {
     kind: "libCall",

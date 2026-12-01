@@ -2,13 +2,14 @@ import { basename, dirname, join, resolve } from "node:path";
 import { configuredTargetPlatform as sourceTargetPlatform } from "../backend/target-platform.js";
 export { wasiEnvironment, wasiPreopens } from "./wasi-paths.js";
 
-export type CliOutputKind = "ir" | "llvm" | "asm" | "obj" | "exe";
+export type CliOutputKind = "ir" | "llvm" | "asm" | "obj" | "wasm" | "exe";
 
 const POSIX_SUFFIXES: Record<CliOutputKind, string> = {
   ir: ".ir.json",
   llvm: ".ll",
   asm: ".s",
   obj: ".o",
+  wasm: ".wasm",
   exe: "",
 };
 
@@ -16,12 +17,14 @@ const WINDOWS_SUFFIXES: Record<CliOutputKind, string> = {
   ...POSIX_SUFFIXES,
   asm: ".asm",
   obj: ".obj",
+  wasm: ".wasm",
   exe: ".exe",
 };
 
 export function defaultOutputName(stem: string, kind: CliOutputKind, platform?: string): string {
   const selectedPlatform = platform ?? (kind === "exe" ? sourceTargetPlatform() : process.platform);
-  if (kind === "exe" && selectedPlatform === "wasi") return `${stem}.wasm`;
+  if (kind === "exe" && (selectedPlatform === "wasi" || selectedPlatform === "wasm32"))
+    return `${stem}.wasm`;
   return `${stem}${(selectedPlatform === "win32" ? WINDOWS_SUFFIXES : POSIX_SUFFIXES)[kind]}`;
 }
 

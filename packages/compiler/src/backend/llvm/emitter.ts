@@ -699,6 +699,10 @@ export interface LlvmTargetOptions {
   boxedUnions?: ReadonlySet<string>;
   /** Select the WASI libc entry-point convention. */
   wasi?: boolean;
+  /** Freestanding WebAssembly module (`--target=wasm32 --emit=wasm`): emit
+   * zero-boilerplate lazy module initialization in exported wrappers, Wasm
+   * export/import attributes, and library trap-overlay symbols. */
+  wasmFreestanding?: boolean;
   /** Library archive assembly may move the volatile identity getters into a
    * separate translation unit. Public/direct emission keeps them by default. */
   emitLibraryIdentity?: boolean;
@@ -1831,6 +1835,7 @@ export class LlEmitter {
   readonly runtimeAbiMarker: boolean;
   readonly keepExports: boolean;
   readonly ltoExports: boolean;
+  readonly wasmFreestanding: boolean;
   readonly exportInit: string | null;
   readonly supportClosure: boolean;
   readonly omitMain: boolean;
@@ -2838,6 +2843,7 @@ export class LlEmitter {
     this.runtimeAbiMarker = options.runtimeAbiMarker === true;
     this.keepExports = options.keepExports === true;
     this.ltoExports = options.ltoExports === true;
+    this.wasmFreestanding = options.wasmFreestanding === true;
     this.exportInit = options.exportInit ?? null;
     this.supportClosure = options.supportClosure === true;
     this.omitMain = options.omitMain === true;
@@ -9377,6 +9383,15 @@ export class LlEmitter {
     if (e.name === "bytes.firstEqual") return emitByteSearch(this, e);
     if (e.name === "experimental.probeFire") return this.emitProbeFire(e);
     if (
+      e.name === "experimental.pointerSize" ||
+      e.name === "experimental.wasmMemorySize" ||
+      e.name === "experimental.wasmMemoryGrow" ||
+      e.name === "experimental.wasmLinearMemoryView" ||
+      e.name === "experimental.externalBytesView" ||
+      e.name === "experimental.updateExternalBytesView"
+    )
+      return this.emitMemoryIntrinsic(e);
+    if (
       e.name === "region.create" ||
       e.name === "region.enter" ||
       e.name === "region.leave" ||
@@ -9469,6 +9484,121 @@ export class LlEmitter {
       uint32: bits,
       integer: { name: bits, type: "i32", signed: true, range: { min: 0, max: 64 } },
     };
+  }
+
+  private emitPtrArgU64(expr: IrExpr): string {
+    if (expr.type.kind === "bigint") return emitUInt64(this, expr);
+    const B = this.B;
+    const val = this.emitExpr(expr);
+    if (val.uint32 !== undefined) {
+      const z = B.tmp();
+      B.line(`${z} = zext i32 ${val.uint32} to i64`);
+      return z;
+    }
+    const addr = B.tmp();
+    B.line(`${addr} = fptoui double ${val.name} to i64`);
+    return addr;
+  }
+
+  private emitSizeArg(expr: IrExpr): string {
+    const B = this.B;
+    const val = this.emitExpr(expr);
+    if (this.sizeType === "i32") {
+      return this.emitToUint32(val.name, expr, val.uint32);
+    }
+    if (val.uint32 !== undefined) {
+      const z = B.tmp();
+      B.line(`${z} = zext i32 ${val.uint32} to i64`);
+      return z;
+    }
+    const n = B.tmp();
+    B.line(`${n} = fptoui double ${val.name} to i64`);
+    return n;
+  }
+
+  emitMemoryIntrinsic(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    if (e.name === "experimental.pointerSize") {
+      const width = this.sizeType === "i32" ? 4 : 8;
+      return {
+        name: f64Lit(width),
+        type: { kind: "f64" },
+        uint32: String(width),
+        integer: {
+          name: String(width),
+          type: "i32",
+          signed: false,
+          range: { min: width, max: width },
+        },
+      };
+    }
+    if (e.name === "experimental.wasmMemorySize") {
+      if (!this.wasi) {
+        return {
+          name: f64Lit(0),
+          type: { kind: "f64" },
+          uint32: "0",
+          integer: { name: "0", type: "i32", signed: false, range: { min: 0, max: 0 } },
+        };
+      }
+      this.declare(`declare i32 @llvm.wasm.memory.size.i32(i32 immarg)`);
+      const pages = B.tmp();
+      const num = B.tmp();
+      B.line(`${pages} = call i32 @llvm.wasm.memory.size.i32(i32 0)`);
+      B.line(`${num} = uitofp i32 ${pages} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        uint32: pages,
+        integer: { name: pages, type: "i32", signed: false, range: { min: 0, max: 65536 } },
+      };
+    }
+    if (e.name === "experimental.wasmMemoryGrow") {
+      const deltaExpr = e.args[0]!;
+      if (!this.wasi) {
+        this.emitExpr(deltaExpr);
+        return {
+          name: f64Lit(-1),
+          type: { kind: "f64" },
+          integer: { name: "-1", type: "i32", signed: true, range: { min: -1, max: -1 } },
+        };
+      }
+      const deltaVal = this.emitExpr(deltaExpr);
+      const deltaI32 = this.emitToUint32(deltaVal.name, deltaExpr, deltaVal.uint32);
+      this.declare(`declare i32 @llvm.wasm.memory.grow.i32(i32 immarg, i32)`);
+      const prev = B.tmp();
+      const num = B.tmp();
+      B.line(`${prev} = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 ${deltaI32})`);
+      B.line(`${num} = sitofp i32 ${prev} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        integer: { name: prev, type: "i32", signed: true, range: { min: -1, max: 65536 } },
+      };
+    }
+    if (e.name === "experimental.wasmLinearMemoryView") {
+      this.declare(`declare ptr @scr_bytes_wasm_linear_memory()`);
+      const view = B.tmp();
+      B.line(`${view} = call ptr @scr_bytes_wasm_linear_memory()`);
+      return this.own({ name: view, type: e.type });
+    }
+    if (e.name === "experimental.externalBytesView") {
+      const addr = this.emitPtrArgU64(e.args[0]!);
+      const len = this.emitSizeArg(e.args[1]!);
+      this.declare(`declare ptr @scr_bytes_from_ptr(i64, ${this.sizeType})`);
+      const view = B.tmp();
+      B.line(`${view} = call ptr @scr_bytes_from_ptr(i64 ${addr}, ${this.sizeType} ${len})`);
+      return this.own({ name: view, type: e.type });
+    }
+    // experimental.updateExternalBytesView
+    const view = this.emitExpr(e.args[0]!);
+    const addr = this.emitPtrArgU64(e.args[1]!);
+    const len = this.emitSizeArg(e.args[2]!);
+    this.declare(`declare void @scr_bytes_update_external(ptr, i64, ${this.sizeType})`);
+    B.line(
+      `call void @scr_bytes_update_external(ptr ${view.name}, i64 ${addr}, ${this.sizeType} ${len})`,
+    );
+    return { name: "", type: e.type };
   }
 
   private usdtTargetKind(): "wasm" | "darwin" | "elf" {

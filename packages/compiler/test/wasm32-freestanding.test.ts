@@ -1,0 +1,678 @@
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { describe, expect, test } from "vitest";
+import { runCli } from "../src/cli/command.js";
+import type { CliHost } from "../src/cli/host.js";
+import {
+  analyzeCached,
+  compile,
+  compileLibrary,
+  mergeProfiles,
+  resolveProvenanceSources,
+  sourceTargetPlatform,
+  typePatches,
+  warmNativeCaches,
+} from "../src/index.js";
+
+const execFileAsync = promisify(execFile);
+
+const EXPERIMENTAL_PKG = resolve(import.meta.dirname, "../../experimental");
+
+async function linkExperimental(dir: string): Promise<void> {
+  const scopeDir = join(dir, "node_modules", "@scriptc");
+  await mkdir(scopeDir, { recursive: true });
+  await symlink(EXPERIMENTAL_PKG, join(scopeDir, "experimental"), "dir");
+}
+
+/** Parse the minimum linear memory page count declared by a .wasm binary's
+ * Memory section (id 5) or imported memory entry in the Import section (id 2). */
+function wasmMemoryMinPages(bytes: Uint8Array): number | null {
+  let pos = 8; // skip \0asm + version
+  const readU32 = (): number => {
+    let result = 0;
+    let shift = 0;
+    for (;;) {
+      const b = bytes[pos++]!;
+      result |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return result >>> 0;
+      shift += 7;
+    }
+  };
+  while (pos < bytes.length) {
+    const id = bytes[pos++]!;
+    const size = readU32();
+    const end = pos + size;
+    if (id === 2) {
+      // Import section
+      const count = readU32();
+      for (let i = 0; i < count; i++) {
+        const modLen = readU32();
+        pos += modLen;
+        const nameLen = readU32();
+        pos += nameLen;
+        const kind = bytes[pos++]!;
+        if (kind === 0) {
+          readU32(); // typeidx
+        } else if (kind === 1) {
+          pos++; // reftype
+          const flags = bytes[pos++]!;
+          readU32();
+          if (flags & 1) readU32();
+        } else if (kind === 2) {
+          const flags = bytes[pos++]!;
+          const min = readU32();
+          if (flags & 1) readU32();
+          return min;
+        } else if (kind === 3) {
+          pos += 2; // valtype + mut
+        }
+      }
+    } else if (id === 5) {
+      // Memory section
+      const count = readU32();
+      if (count > 0) {
+        const flags = bytes[pos++]!;
+        const min = readU32();
+        if (flags & 1) readU32();
+        return min;
+      }
+    }
+    pos = end;
+  }
+  return null;
+}
+
+describe("freestanding wasm32 compilation (--target=wasm32 --emit=wasm)", () => {
+  test("emits standalone .wasm with 0 WASI imports, lazy auto-init, explicit --export-init, and compact static RSS", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-basic-"));
+    try {
+      const entry = join(dir, "basic.ts");
+      const outWasm = join(dir, "basic.wasm");
+      await writeFile(
+        entry,
+        `
+const TABLE = new Uint32Array([10, 20, 30, 40]);
+let counter = 100;
+
+export function getTable(i: number): number {
+  return TABLE[i | 0]!;
+}
+
+export function bump(delta: number): number {
+  counter = (counter + delta) | 0;
+  return counter;
+}
+
+export function add(a: number, b: number): number {
+  return a + b;
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+        exportInit: "init_module",
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const wasmBytes = new Uint8Array(await readFile(outWasm));
+      const mod = new WebAssembly.Module(wasmBytes);
+
+      // Zero WASI or unexpected imports.
+      const imports = WebAssembly.Module.imports(mod);
+      expect(imports).toEqual([]);
+
+      // Verify compact static data: scr_cyc_types 512 KiB bloat is gone!
+      // With 64 KiB stack + tiny static data, minPages must be <= 2 (<= 128 KiB).
+      const minPages = wasmMemoryMinPages(wasmBytes);
+      expect(minPages).not.toBeNull();
+      expect(minPages!).toBeLessThanOrEqual(2);
+
+      // Instance 1: call exports immediately WITHOUT calling init_module (lazy once-guard).
+      const inst1 = new WebAssembly.Instance(mod);
+      const exp1 = inst1.exports as {
+        getTable: (i: number) => number;
+        bump: (d: number) => number;
+        add: (a: number, b: number) => number;
+        init_module: () => number;
+      };
+      expect(exp1.getTable(0)).toBe(10);
+      expect(exp1.getTable(3)).toBe(40);
+      expect(exp1.bump(5)).toBe(105);
+      expect(exp1.bump(7)).toBe(112);
+      expect(exp1.add(1.5, 2.25)).toBe(3.75);
+      // Repeat init call is idempotent and does not reset state.
+      expect(exp1.init_module()).toBe(0);
+      expect(exp1.bump(1)).toBe(113);
+
+      // Instance 2: call explicit init_module first, then exports.
+      const inst2 = new WebAssembly.Instance(mod);
+      const exp2 = inst2.exports as typeof exp1;
+      expect(exp2.init_module()).toBe(0);
+      expect(exp2.getTable(2)).toBe(30);
+      expect(exp2.bump(10)).toBe(110);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("supports --wasm-import-memory (env.memory) and --ffi WASM host imports", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-ffi-"));
+    try {
+      const entry = join(dir, "host_ffi.ts");
+      const ffiPath = join(dir, "ffi.json");
+      const outWasm = join(dir, "host_ffi.wasm");
+
+      await writeFile(
+        ffiPath,
+        JSON.stringify({
+          ffi_format: 7,
+          functions: [
+            { name: "hostAdd", symbol: "host_add", params: ["i32", "i32"], returns: "i32" },
+            {
+              name: "hostScale",
+              symbol: "host_scale",
+              wasm_module: "custom",
+              params: ["f64", "f64"],
+              returns: "f64",
+            },
+            { name: "hostSumBytes", symbol: "host_sum_bytes", params: ["bytes"], returns: "i32" },
+            {
+              name: "hostStrLen",
+              symbol: "host_str_len",
+              params: ["string"],
+              returns: "i32",
+            },
+          ],
+          libraries: [],
+          system_libraries: [],
+        }),
+      );
+
+      await writeFile(
+        entry,
+        `
+declare function hostAdd(a: number, b: number): number;
+declare function hostScale(x: number, k: number): number;
+declare function hostSumBytes(buf: Uint8Array): number;
+declare function hostStrLen(s: string): number;
+
+export function runHostCalls(x: number, y: number): number {
+  const a = hostAdd(x, y);
+  const b = hostScale(a, 2.5);
+  const bytes = new Uint8Array([1, 2, 3, 4, 5]);
+  const s = hostSumBytes(bytes);
+  const n = hostStrLen("hello wasm");
+  return b + s + n;
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        wasmImportMemory: true,
+        ffiProfilePath: ffiPath,
+        outDir: dir,
+        outPath: outWasm,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const wasmBytes = new Uint8Array(await readFile(outWasm));
+      const mod = new WebAssembly.Module(wasmBytes);
+      const imports = WebAssembly.Module.imports(mod);
+
+      // Zero WASI imports!
+      expect(imports.filter((imp) => imp.module.includes("wasi"))).toEqual([]);
+      expect(imports).toContainEqual({ module: "env", name: "memory", kind: "memory" });
+      expect(imports).toContainEqual({ module: "env", name: "host_add", kind: "function" });
+      expect(imports).toContainEqual({ module: "custom", name: "host_scale", kind: "function" });
+      expect(imports).toContainEqual({
+        module: "env",
+        name: "host_sum_bytes",
+        kind: "function",
+      });
+      expect(imports).toContainEqual({ module: "env", name: "host_str_len", kind: "function" });
+
+      const memory = new WebAssembly.Memory({ initial: 16 });
+      const inst = new WebAssembly.Instance(mod, {
+        env: {
+          memory,
+          host_add: (a: number, b: number) => (a + b) | 0,
+          host_sum_bytes: (ptr: number, len: number) => {
+            const view = new Uint8Array(memory.buffer, ptr, len);
+            let total = 0;
+            for (let i = 0; i < len; i++) total += view[i]!;
+            return total | 0;
+          },
+          host_str_len: (ptr: number, len: number) => {
+            const text = new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len));
+            return text === "hello wasm" ? len : -1;
+          },
+        },
+        custom: {
+          host_scale: (x: number, k: number) => x * k,
+        },
+      });
+
+      const { runHostCalls } = inst.exports as { runHostCalls: (x: number, y: number) => number };
+      // hostAdd(10, 4) = 14 -> hostScale(14, 2.5) = 35 -> + sum([1..5]=15) + len("hello wasm"=10) = 60
+      expect(runHostCalls(10, 4)).toBe(60);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("zero-copy linear-memory and external-bytes views coexist with host-placed env.memory regions and memory.grow", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-mem-"));
+    try {
+      const entry = join(dir, "memview.ts");
+      const outWasm = join(dir, "memview.wasm");
+      await linkExperimental(dir);
+
+      await writeFile(
+        entry,
+        `
+import {
+  pointerSize,
+  wasmMemorySize,
+  wasmMemoryGrow,
+  wasmLinearMemoryView,
+  externalBytesView,
+  updateExternalBytesView,
+} from "@scriptc/experimental";
+
+export function getPtrSize(): number {
+  return pointerSize();
+}
+
+export function getPages(): number {
+  return wasmMemorySize();
+}
+
+export function mutateRegionViaLinearView(offset: number, len: number): number {
+  const mem = wasmLinearMemoryView();
+  const dv = new DataView(mem.buffer, offset, len);
+  const before = dv.getUint32(0, true);
+  // Write directly into host-visible linear memory (zero copy).
+  dv.setUint32(4, before ^ 0x12345678, true);
+  mem[offset + 8] = 0xab;
+  mem[offset + 9] = 0xcd;
+  return before;
+}
+
+export function mutateRegionViaExternalPtr(ptr: number, len: number): number {
+  const view = externalBytesView(ptr, len);
+  let sum = 0;
+  for (let i = 0; i < len; i++) {
+    sum += view[i]!;
+    view[i] = (view[i]! + 1) & 0xff;
+  }
+  return sum;
+}
+
+export function growAndTouchNewPage(): number {
+  const view = wasmLinearMemoryView();
+  const prevPages = wasmMemoryGrow(2);
+  if (prevPages < 0) return -1;
+  const newPages = wasmMemorySize();
+  updateExternalBytesView(view, 0, newPages * 65536);
+  const newOffset = prevPages * 65536 + 16;
+  view[newOffset] = 0x5a;
+  view[newOffset + 1] = 0xa5;
+  return newOffset;
+}
+
+export function allocateWhileHostRegionIntact(): number {
+  // Allocate ~256 KiB of temporary buffers to force memory.grow inside malloc.
+  let acc = 0;
+  for (let i = 0; i < 64; i++) {
+    const tmp = new Uint8Array(4096);
+    tmp[0] = i & 0xff;
+    tmp[4095] = (i * 3) & 0xff;
+    acc += tmp[0]! + tmp[4095]!;
+  }
+  return acc;
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        wasmImportMemory: true,
+        outDir: dir,
+        outPath: outWasm,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const wasmBytes = new Uint8Array(await readFile(outWasm));
+      const mod = new WebAssembly.Module(wasmBytes);
+      expect(WebAssembly.Module.imports(mod)).toEqual([
+        { module: "env", name: "memory", kind: "memory" },
+      ]);
+
+      // Host allocates 32 pages (2 MiB) and places a host-owned buffer at 1 MiB.
+      const memory = new WebAssembly.Memory({ initial: 32 });
+      const hostOffset = 1024 * 1024;
+      const hostDv = new DataView(memory.buffer, hostOffset, 64);
+      hostDv.setUint32(0, 0xdeadbeef, true);
+      // Also place a sentinel pattern at hostOffset + 32 to verify allocator never collides.
+      const sentinel = new Uint8Array(memory.buffer, hostOffset + 32, 16);
+      for (let i = 0; i < 16; i++) sentinel[i] = 0xe0 + i;
+
+      const inst = new WebAssembly.Instance(mod, { env: { memory } });
+      const exp = inst.exports as {
+        getPtrSize: () => number;
+        getPages: () => number;
+        mutateRegionViaLinearView: (off: number, len: number) => number;
+        mutateRegionViaExternalPtr: (ptr: number, len: number) => number;
+        growAndTouchNewPage: () => number;
+        allocateWhileHostRegionIntact: () => number;
+      };
+
+      expect(exp.getPtrSize()).toBe(4);
+      expect(exp.getPages()).toBe(32);
+
+      // Zero-copy read + write via wasmLinearMemoryView() + DataView.
+      const before = exp.mutateRegionViaLinearView(hostOffset, 16);
+      expect(before >>> 0).toBe(0xdeadbeef);
+      const dvAfter = new DataView(memory.buffer, hostOffset, 16);
+      expect(dvAfter.getUint32(4, true) >>> 0).toBe((0xdeadbeef ^ 0x12345678) >>> 0);
+      const u8After = new Uint8Array(memory.buffer, hostOffset, 16);
+      expect(u8After[8]).toBe(0xab);
+      expect(u8After[9]).toBe(0xcd);
+
+      // Zero-copy read + write via externalBytesView(ptr, len).
+      const ptrOffset = hostOffset + 16;
+      const ptrRegion = new Uint8Array(memory.buffer, ptrOffset, 4);
+      ptrRegion.set([10, 20, 30, 40]);
+      expect(exp.mutateRegionViaExternalPtr(ptrOffset, 4)).toBe(100);
+      expect([...new Uint8Array(memory.buffer, ptrOffset, 4)]).toEqual([11, 21, 31, 41]);
+
+      // Allocator churn must NOT overwrite host-placed region at 1 MiB.
+      expect(exp.allocateWhileHostRegionIntact()).toBeGreaterThan(0);
+      const sentinelAfter = new Uint8Array(memory.buffer, hostOffset + 32, 16);
+      for (let i = 0; i < 16; i++) expect(sentinelAfter[i]).toBe(0xe0 + i);
+
+      // memory.grow + updateExternalBytesView refreshes view over newly grown pages.
+      const newOffset = exp.growAndTouchNewPage();
+      expect(newOffset).toBeGreaterThanOrEqual(32 * 65536);
+      const grownView = new Uint8Array(memory.buffer);
+      expect(grownView[newOffset]).toBe(0x5a);
+      expect(grownView[newOffset + 1]).toBe(0xa5);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("freestanding runtime handles real malloc/realloc/free churn, qsort, strtod, fmod, math, and 128-bit BigInt ops", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-runtime-"));
+    try {
+      const entry = join(dir, "runtime_stress.ts");
+      const outWasm = join(dir, "runtime_stress.wasm");
+      await linkExperimental(dir);
+
+      await writeFile(
+        entry,
+        `
+import { wasmMemorySize } from "@scriptc/experimental";
+
+export function allocatorChurn(iters: number): number {
+  let acc = 0;
+  for (let i = 0; i < iters; i++) {
+    const n = 32 + ((i * 37) % 1024);
+    const buf = new Uint8Array(n);
+    buf[0] = i & 0xff;
+    buf[n - 1] = (i * 7) & 0xff;
+    acc = (acc + buf[0]! + buf[n - 1]!) | 0;
+  }
+  return acc;
+}
+
+export function pagesNow(): number {
+  return wasmMemorySize();
+}
+
+export function testSortAndParse(): number {
+  const arr = [42, 7, 19, -3, 100, 0, 5, 19, -50, 88, 12, 3, 99, 1, 2, 64, 33, 22, 11];
+  arr.sort((a, b) => a - b);
+  if (arr[0] !== -50 || arr[arr.length - 1] !== 100) return -1;
+  const parsed = Number("3.5e1") + Number("-2.25");
+  if (parsed !== 32.75) return -2;
+  const rem = 10.5 % 3.0;
+  if (rem !== 1.5) return -3;
+  const p = Math.pow(2, 10);
+  if (p !== 1024) return -4;
+  return 1;
+}
+
+export function testBigInt128(): number {
+  const a = 0x123456789abcdef0n;
+  const b = 0xfedcba9876543210n;
+  const prod = a * b;
+  const q = prod / b;
+  const r = prod % b;
+  if (q !== a || r !== 0n) return -1;
+  const shifted = (prod >> 37n) & 0xffffn;
+  return Number(shifted);
+}
+
+class CycleNode {
+  next: CycleNode | null = null;
+  value: number;
+  constructor(v: number) {
+    this.value = v;
+  }
+}
+
+export function testCycleAndMath(): number {
+  const a = new CycleNode(10);
+  const b = new CycleNode(32);
+  a.next = b;
+  b.next = a;
+  const sum = a.value + a.next.value;
+  a.next = null;
+  b.next = null;
+  const m =
+    Math.min(5, 3) +
+    Math.max(-2, 4) +
+    Math.round(2.6) +
+    Math.floor(3.9) +
+    Math.ceil(1.1) +
+    Math.trunc(-4.8) +
+    Math.sqrt(16) +
+    Math.log2(8);
+  // 3 + 4 + 3 + 3 + 2 - 4 + 4 + 3 = 18
+  const fmt = (3.14159).toFixed(2);
+  if (fmt !== "3.14") return -1;
+  return sum + m;
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const wasmBytes = new Uint8Array(await readFile(outWasm));
+      const mod = new WebAssembly.Module(wasmBytes);
+      expect(WebAssembly.Module.imports(mod)).toEqual([]);
+      // Even with a cycle-collected class + BigInt + Ryū number formatting in the module,
+      // lazy scr_cyc_type_slabs eliminates the 512 KiB (8-page) static BSS table,
+      // keeping initial linear memory at <= 3 pages (<= 192 KiB including 64 KiB stack).
+      expect(wasmMemoryMinPages(wasmBytes)).toBeLessThanOrEqual(3);
+
+      const inst = new WebAssembly.Instance(mod);
+      const exp = inst.exports as {
+        allocatorChurn: (iters: number) => number;
+        pagesNow: () => number;
+        testSortAndParse: () => number;
+        testBigInt128: () => number;
+        testCycleAndMath: () => number;
+      };
+
+      // 4000 allocations averaging ~544 bytes (~2.1 MiB total churn) must reuse freed blocks!
+      const beforePages = exp.pagesNow();
+      const acc = exp.allocatorChurn(4000);
+      expect(acc).not.toBe(0);
+      const afterPages = exp.pagesNow();
+      // A bump-only leaker would grow by >= 32 pages; a coalescing free-list stays <= +2 pages!
+      expect(afterPages - beforePages).toBeLessThanOrEqual(2);
+
+      expect(exp.testSortAndParse()).toBe(1);
+
+      const expectedBig = Number(((0x123456789abcdef0n * 0xfedcba9876543210n) >> 37n) & 0xffffn);
+      expect(exp.testBigInt128()).toBe(expectedBig);
+      expect(exp.testCycleAndMath()).toBe(60);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("CLI --target=wasm32 --emit=wasm --wasm-import-memory builds a module runnable in Bun and Node", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-cli-"));
+    try {
+      const entry = join(dir, "cli_mod.ts");
+      const outWasm = join(dir, "cli_mod.wasm");
+      await writeFile(
+        entry,
+        `
+export function mulAdd(a: number, b: number, c: number): number {
+  return (a * b + c) | 0;
+}
+`,
+      );
+
+      const cliHost: CliHost = {
+        version: () => "0.0.0-test",
+        analyze: analyzeCached,
+        compile,
+        compileLibrary,
+        resolveProvenanceSources,
+        sourceTargetPlatform,
+        warmNativeCaches,
+        mergeProfiles,
+        typePatches,
+        run: async () => 0,
+        reinvoke: () => ({ file: process.execPath, args: [] }),
+      };
+      const code = await runCli(
+        ["build", "--target=wasm32", "--emit=wasm", "--wasm-import-memory", "-o", outWasm, entry],
+        cliHost,
+      );
+      expect(code).toBe(0);
+
+      const wasmBytes = new Uint8Array(await readFile(outWasm));
+      const mod = new WebAssembly.Module(wasmBytes);
+      expect(WebAssembly.Module.imports(mod)).toEqual([
+        { module: "env", name: "memory", kind: "memory" },
+      ]);
+      const mem = new WebAssembly.Memory({ initial: 4 });
+      const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
+      const { mulAdd } = inst.exports as { mulAdd: (a: number, b: number, c: number) => number };
+      expect(mulAdd(6, 7, 1)).toBe(43);
+
+      // Also instantiate and execute directly inside Bun when available.
+      const bunCheck = await execFileAsync("bun", ["--version"]).catch(() => null);
+      if (bunCheck !== null) {
+        const { stdout } = await execFileAsync("bun", [
+          "-e",
+          `
+const bytes = await Bun.file(process.argv[1]).bytes();
+const mod = new WebAssembly.Module(bytes);
+const imports = WebAssembly.Module.imports(mod);
+const mem = new WebAssembly.Memory({ initial: 4 });
+const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
+console.log(JSON.stringify({ imports, result: inst.exports.mulAdd(6, 7, 1) }));
+`,
+          outWasm,
+        ]);
+        const parsed = JSON.parse(stdout.trim()) as {
+          imports: WebAssembly.ModuleImportDescriptor[];
+          result: number;
+        };
+        expect(parsed.imports).toEqual([{ module: "env", name: "memory", kind: "memory" }]);
+        expect(parsed.result).toBe(43);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("native sanitized build exercises lazy scr_cyc_type_slabs and memory intrinsics cleanly under ASan/UBSan + RC audit", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-native-mem-san-"));
+    try {
+      const entry = join(dir, "native_mem.ts");
+      const outBin = join(dir, "native_mem");
+      await linkExperimental(dir);
+
+      await writeFile(
+        entry,
+        `
+import {
+  pointerSize,
+  wasmMemorySize,
+  wasmMemoryGrow,
+  externalBytesView,
+} from "@scriptc/experimental";
+
+class Node {
+  next: Node | null = null;
+  v: number;
+  constructor(v: number) {
+    this.v = v;
+  }
+}
+
+const a = new Node(20);
+const b = new Node(22);
+a.next = b;
+b.next = a;
+const empty = externalBytesView(0, 0);
+console.log(
+  JSON.stringify({
+    ptrSize: pointerSize(),
+    wasmPages: wasmMemorySize(),
+    wasmGrow: wasmMemoryGrow(1),
+    emptyLen: empty.byteLength,
+    sum: a.v + a.next.v,
+  }),
+);
+a.next = null;
+b.next = null;
+`,
+      );
+
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: outBin,
+        sanitize: true,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const { stdout } = await execFileAsync(outBin, [], {
+        env: { ...process.env, UBSAN_OPTIONS: "halt_on_error=1" },
+      });
+      expect(JSON.parse(stdout.trim())).toEqual({
+        ptrSize: 8,
+        wasmPages: 0,
+        wasmGrow: -1,
+        emptyLen: 0,
+        sum: 42,
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+});

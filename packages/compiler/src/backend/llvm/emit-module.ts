@@ -313,7 +313,7 @@ function functionAttributes(emitter: LlEmitter, hasNoInlineRecordClone: boolean)
   // carry. LLVM inlines a function with these attributes only into a caller
   // that has them too, so exports linked by LTO (`--lto-exports`) omit them.
   const noBuiltins =
-    emitter.keepExports && !emitter.ltoExports
+    emitter.keepExports && !emitter.ltoExports && !emitter.wasmFreestanding
       ? ' "no-builtin-memset" "no-builtin-bzero" "no-builtin-memcpy" "no-builtin-memmove"'
       : "";
   const common = `${asan}${emitter.wasi ? "" : " uwtable"}${noBuiltins}`;
@@ -1510,6 +1510,34 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     );
   }
   if (emitter.omitMain) {
+    if (emitter.wasmFreestanding) {
+      if (asyncEntry) {
+        throw new InternalCompilerError(
+          "llvm emitter bug: freestanding wasm32 reached a module with top-level await",
+        );
+      }
+      out.push(
+        `@__scriptc_wasm_inited = internal global i8 0`,
+        `declare void @__wasm_call_ctors()`,
+        ``,
+        `define internal void @__scriptc_wasm_ensure_init() ${FN_ATTRS} {`,
+        `entry:`,
+        `  %done = load i8, ptr @__scriptc_wasm_inited`,
+        `  %ok = icmp ne i8 %done, 0`,
+        `  br i1 %ok, label %ready, label %run`,
+        `run:`,
+        `  store i8 1, ptr @__scriptc_wasm_inited`,
+        `  call void @__wasm_call_ctors()`,
+        ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+        ...stamps,
+        `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
+        `  br label %ready`,
+        `ready:`,
+        `  ret void`,
+        `}`,
+        ``,
+      );
+    }
     if (emitter.exportInit !== null) {
       if (asyncEntry) {
         throw new InternalCompilerError(
@@ -1530,15 +1558,20 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       // library. An object that carries its support closure owns its runtime
       // instance instead, so its initializer also stamps the intervals first,
       // as main does; both are stores a repeat call makes again unchanged.
-      const owned = [
-        ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
-        ...(emitter.supportClosure ? stamps : []),
-      ];
+      const owned = emitter.wasmFreestanding
+        ? [`  call void @__scriptc_wasm_ensure_init()`]
+        : [
+            ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+            ...(emitter.supportClosure ? stamps : []),
+            `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
+          ];
+      const exportInitAttr = emitter.wasmFreestanding
+        ? ` "wasm-export-name"="${emitter.exportInit}"`
+        : "";
       out.push(
-        `define i32 @${exportInitSymbol(emitter.mod, emitter.exportInit)}() ${FN_ATTRS} {`,
+        `define i32 @${exportInitSymbol(emitter.mod, emitter.exportInit)}() ${FN_ATTRS}${exportInitAttr} {`,
         `entry:`,
         ...owned,
-        `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
         ...(entryMayThrow
           ? [`  %exc = call zeroext i1 @scr_exc_pending()`, `  %threw = zext i1 %exc to i32`]
           : []),
@@ -1566,7 +1599,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
         );
       }
     }
-    if (emitter.supportClosure) {
+    if (emitter.supportClosure || emitter.wasmFreestanding) {
       // The library trap funnel the closure links consults the overlay
       // table a library profile fills; a kept-export object declares none.
       out.push(

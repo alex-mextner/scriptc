@@ -217,6 +217,8 @@ export interface FfiFunction {
   name: string;
   /** The external C symbol linked into the executable. */
   symbol: string;
+  /** WebAssembly import module name (defaults to "env" on wasm32 targets). */
+  wasmModule?: string;
   /** Exact node:ffi.dlopen library name; exposes a checked callable instead of an ambient binding. */
   library?: string;
   /** Compiler-generated callback pool operations; never accepted in function JSON. */
@@ -276,6 +278,14 @@ function stringField(value: unknown, path: string): string {
   }
   if (value === "") throw new FfiProfileError(`'${path}' must be non-empty`);
   return value;
+}
+
+function wasmModuleField(value: unknown, path: string): string {
+  const name = stringField(value, path);
+  if (name.includes("\0")) {
+    throw new FfiProfileError(`'${path}' must not contain NUL bytes`);
+  }
+  return name;
 }
 
 function stringArray(value: unknown, path: string): string[] {
@@ -549,7 +559,12 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
       "system_libraries",
       "frameworks",
       "callbacks",
+      "wasm_module",
     ]);
+    const defaultWasmModule =
+      root["wasm_module"] === undefined
+        ? undefined
+        : wasmModuleField(root["wasm_module"], "wasm_module");
 
     const functionsRaw = root["functions"];
     if (!Array.isArray(functionsRaw)) {
@@ -563,7 +578,14 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
         if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
           throw new FfiProfileError(`'${path}' must be an object`);
         }
-        rejectUnknownKeys(entry, path, ["name", "symbol", "params", "returns", "library"]);
+        rejectUnknownKeys(entry, path, [
+          "name",
+          "symbol",
+          "params",
+          "returns",
+          "library",
+          "wasm_module",
+        ]);
         const row = entry as Record<string, unknown>;
         const name = stringField(row["name"], `${path}.name`);
         if (!TS_IDENT.test(name)) {
@@ -688,6 +710,10 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
             );
           }
         }
+        const wasmModule =
+          row["wasm_module"] === undefined
+            ? defaultWasmModule
+            : wasmModuleField(row["wasm_module"], `${path}.wasm_module`);
         // node:ffi spells its uint8 ABI alias "bool"; direct manifest bool
         // continues to mean a JavaScript boolean and C _Bool.
         return {
@@ -696,6 +722,7 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
           params: library === undefined ? params : params.map((p) => (p === "bool" ? "u8" : p)),
           returns: library !== undefined && returns === "bool" ? "u8" : returns,
           ...(library === undefined ? {} : { library }),
+          ...(wasmModule === undefined ? {} : { wasmModule }),
         };
       },
     );
@@ -723,6 +750,7 @@ export function loadFfiProfile(profilePath: string): FfiProfileLoadResult {
       symbol: fn.symbol,
       returns: fn.returns,
       ...(fn.library === undefined ? {} : { library: fn.library }),
+      ...(fn.wasmModule === undefined ? {} : { wasmModule: fn.wasmModule }),
       params: fn.params.map((param, j): FfiParamClass => {
         if (typeof param !== "object" || !("callback" in param)) return param;
         if (!("release" in param.callback)) return { callback: param.callback };

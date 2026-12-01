@@ -392,7 +392,10 @@ export function captureFreeFunctions(
             e.name === "experimental.popcnt64" ||
             e.name === "experimental.ctz64" ||
             e.name === "experimental.probeEnabled" ||
-            e.name === "experimental.probeFire"
+            e.name === "experimental.probeFire" ||
+            e.name === "experimental.pointerSize" ||
+            e.name === "experimental.wasmMemorySize" ||
+            e.name === "experimental.wasmMemoryGrow"
           )
             break;
           return false;

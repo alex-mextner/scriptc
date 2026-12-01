@@ -1681,6 +1681,8 @@ export interface IrFfiImport {
   name: string;
   /** The external C symbol. */
   symbol: string;
+  /** WebAssembly import module name (defaults to "env" on wasm32 targets). */
+  wasmModule?: string;
   /** Exact node:ffi.dlopen library name when exposed as a checked callable. */
   library?: string;
   callbackOperation?: "register" | "release";
@@ -4601,6 +4603,12 @@ export type IrExpr =
         | "experimental.ctz64"
         | "experimental.probeEnabled"
         | "experimental.probeFire"
+        | "experimental.pointerSize"
+        | "experimental.wasmMemorySize"
+        | "experimental.wasmMemoryGrow"
+        | "experimental.wasmLinearMemoryView"
+        | "experimental.externalBytesView"
+        | "experimental.updateExternalBytesView"
         /* A proven first-equal byte search (backend/llvm/byte-searches.ts):
          * bytes.firstEqual (receiver bytes, base f64, end f64, needle f64,
          * width numLit 4 | 16, tail numLit 1 when `base + width` is proven

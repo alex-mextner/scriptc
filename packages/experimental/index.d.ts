@@ -243,3 +243,42 @@ export declare function parallelFor(
   body: (start: number, end: number) => void,
   options?: ParallelOptions,
 ): void;
+
+/** Returns the target's pointer width in bytes: `4` on 32-bit targets (such as
+ * `wasm32` and `wasm32-wasi`) and `8` on 64-bit native targets. Lowers to a
+ * compile-time constant in scriptc builds. */
+export declare function pointerSize(): number;
+
+/** Returns the current WebAssembly linear memory size in 64 KiB pages
+ * (`memory.size 0`). Lowers directly to `@llvm.wasm.memory.size.i32` on
+ * WebAssembly targets; returns `0` on native targets and under Node.js. */
+export declare function wasmMemorySize(): number;
+
+/** Grows WebAssembly linear memory by `deltaPages` 64 KiB pages
+ * (`memory.grow 0`). Returns the previous size in pages, or `-1` if growth
+ * failed. Lowers directly to `@llvm.wasm.memory.grow.i32` on WebAssembly
+ * targets; returns `-1` on native targets and under Node.js. */
+export declare function wasmMemoryGrow(deltaPages: number): number;
+
+/** Returns a zero-copy `Uint8Array` viewing the full WebAssembly linear memory
+ * `[0 .. wasmMemorySize() * 65536)`. Releasing the returned view never frees
+ * linear memory. Returns an empty `Uint8Array` on native targets and under
+ * Node.js. */
+export declare function wasmLinearMemoryView(): Uint8Array;
+
+/** Returns a zero-copy `Uint8Array` viewing `[ptr .. ptr + byteLength)` in
+ * external/linear memory without copying. Accepts a `number` (byte offset /
+ * 32-bit pointer) or `bigint` (exact 64-bit pointer). Releasing the view never
+ * frees the underlying memory. Under Node.js, throws because raw addresses are
+ * unavailable. */
+export declare function externalBytesView(ptr: number | bigint, byteLength: number): Uint8Array;
+
+/** Updates an external `Uint8Array` created by `externalBytesView` or
+ * `wasmLinearMemoryView` to point at `[ptr .. ptr + byteLength)` in place with
+ * zero allocation. Traps if `view` is not an unborrowed external root view.
+ * Under Node.js, throws because raw addresses are unavailable. */
+export declare function updateExternalBytesView(
+  view: Uint8Array,
+  ptr: number | bigint,
+  byteLength: number,
+): void;

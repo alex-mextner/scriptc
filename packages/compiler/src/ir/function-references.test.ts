@@ -201,6 +201,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "unions[].discriminant.cases[].values[]": "other",
   "ffiImports[].name": "other",
   "ffiImports[].symbol": "other",
+  "ffiImports[].wasmModule": "other",
   "ffiImports[].library": "other",
   "ffiImports[].callbackTarget": "other",
   "ffiImports[].params[].context": "other",

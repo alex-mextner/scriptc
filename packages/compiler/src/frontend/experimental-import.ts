@@ -26,7 +26,13 @@ export type ExperimentalMember =
   | "descriptorWatchOpen"
   | "descriptorWatchArm"
   | "descriptorWatchDisarm"
-  | "descriptorWatchClose";
+  | "descriptorWatchClose"
+  | "pointerSize"
+  | "wasmMemorySize"
+  | "wasmMemoryGrow"
+  | "wasmLinearMemoryView"
+  | "externalBytesView"
+  | "updateExternalBytesView";
 
 /** The @scriptc/experimental export an identifier is a named-import binding of. */
 export function experimentalImportOf(
@@ -61,7 +67,13 @@ export function experimentalImportOf(
     member === "descriptorWatchOpen" ||
     member === "descriptorWatchArm" ||
     member === "descriptorWatchDisarm" ||
-    member === "descriptorWatchClose"
+    member === "descriptorWatchClose" ||
+    member === "pointerSize" ||
+    member === "wasmMemorySize" ||
+    member === "wasmMemoryGrow" ||
+    member === "wasmLinearMemoryView" ||
+    member === "externalBytesView" ||
+    member === "updateExternalBytesView"
     ? member
     : null;
 }

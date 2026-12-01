@@ -54,7 +54,9 @@ export function probeEnabled(_provider, _name) {
 export function probeFire(_provider, _name, ..._args) {}
 
 function noDescriptorWatch() {
-  throw new Error("descriptorWatch needs a scriptc build: this runtime has no descriptor registration");
+  throw new Error(
+    "descriptorWatch needs a scriptc build: this runtime has no descriptor registration",
+  );
 }
 
 export function descriptorWatchOpen(_ready) {
@@ -71,6 +73,32 @@ export function descriptorWatchDisarm(_watch) {
 
 export function descriptorWatchClose(_watch) {
   return noDescriptorWatch();
+}
+
+export function pointerSize() {
+  return 8;
+}
+
+export function wasmMemorySize() {
+  return 0;
+}
+
+export function wasmMemoryGrow(_deltaPages) {
+  return -1;
+}
+
+export function wasmLinearMemoryView() {
+  return new Uint8Array(0);
+}
+
+export function externalBytesView(_ptr, _byteLength) {
+  throw new Error("externalBytesView needs a scriptc build: raw memory addresses are unavailable");
+}
+
+export function updateExternalBytesView(_view, _ptr, _byteLength) {
+  throw new Error(
+    "updateExternalBytesView needs a scriptc build: raw memory addresses are unavailable",
+  );
 }
 
 export class LifetimeRegion {

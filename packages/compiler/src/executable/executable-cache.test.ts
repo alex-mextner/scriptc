@@ -996,6 +996,15 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   define: {
     keyed: (o) => ({ ...o, define: JSON.stringify({ "process.env.NODE_ENV": '"production"' }) }),
   },
+  target: { keyed: (o) => ({ ...o, target: "wasm32-wasi:wasi:arm64:runtime-pack" }) },
+  "wasm-import-memory": {
+    unkeyed:
+      "--wasm-import-memory applies to freestanding wasm32 builds, which bypass the native executable cache (cacheRoot is null)",
+  },
+  "import-memory": {
+    unkeyed:
+      "alias for --wasm-import-memory; freestanding wasm32 builds bypass the native executable cache",
+  },
 };
 
 test("every build and run option is in the cache keys or says why it need not be", async () => {

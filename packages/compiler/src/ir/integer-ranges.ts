@@ -583,6 +583,9 @@ export function analyzeIntegerRangeFacts(
             if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64")
               return { min: 0, max: 64 };
             if (e.name === "experimental.probeEnabled") return SIGNED;
+            if (e.name === "experimental.pointerSize") return { min: 4, max: 8 };
+            if (e.name === "experimental.wasmMemorySize") return UNSIGNED;
+            if (e.name === "experimental.wasmMemoryGrow") return SIGNED;
             if (e.name === "bytes.firstEqual") return { min: -2, max: 15 };
             return null;
           }
@@ -965,6 +968,9 @@ export function analyzeIntegerRangeFacts(
         else if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64")
           range = { min: 0, max: 64 };
         else if (e.name === "experimental.probeEnabled") range = SIGNED;
+        else if (e.name === "experimental.pointerSize") range = { min: 4, max: 8 };
+        else if (e.name === "experimental.wasmMemorySize") range = UNSIGNED;
+        else if (e.name === "experimental.wasmMemoryGrow") range = SIGNED;
         else if (e.name === "bytes.firstEqual") range = { min: -2, max: 15 };
         break;
       }

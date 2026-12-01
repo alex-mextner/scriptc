@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "e2357348f7d12afb";
+export const IR_CODEC_LAYOUT = "ebe1fcd3cbe1a430";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -92,7 +92,7 @@ const KEYS64: readonly string[] = ["file","pkg"];
 const KEYS65: readonly string[] = ["file","text","edits"];
 const KEYS66: readonly string[] = ["pair","from","to","compose"];
 const KEYS67: readonly string[] = ["root","files","links","location"];
-const KEYS68: readonly string[] = ["name","symbol","library","callbackOperation","callbackTarget","params","returns"];
+const KEYS68: readonly string[] = ["name","symbol","wasmModule","library","callbackOperation","callbackTarget","params","returns"];
 const KEYS69: readonly string[] = ["buildIdSymbol","abiVersionSymbol","buildId","abiVersion"];
 const KEYS70: readonly string[] = ["sha256","bytes"];
 const KEYS71: readonly string[] = ["sha256","size","reason"];
@@ -1900,6 +1900,11 @@ function encIrFfiImport(w: IrWriter, v: IrFfiImport): void {
   w.keys(Object.keys(v), KEYS68);
   w.str(v.name);
   w.str(v.symbol);
+  if (v.wasmModule === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    w.str(v.wasmModule);
+  }
   if (v.library === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -1921,12 +1926,13 @@ function encIrFfiImport(w: IrWriter, v: IrFfiImport): void {
 function decIrFfiImport(r: IrReader): IrFfiImport {
   const f0 = r.str();
   const f1 = r.str();
-  const f2 = r.tag(2, "IrModule.ffiImports[].library") === 0 ? undefined : r.str();
-  const f3 = r.tag(2, "IrModule.ffiImports[].callbackOperation") === 0 ? undefined : (r.str() as NonNullable<IrFfiImport["callbackOperation"]>);
-  const f4 = r.tag(2, "IrModule.ffiImports[].callbackTarget") === 0 ? undefined : r.str();
-  const f5 = decT55(r);
-  const f6 = decT56(r);
-  const o: IrFfiImport = { name: f0, symbol: f1, ...(f2 !== undefined ? { library: f2 } : {}), ...(f3 !== undefined ? { callbackOperation: f3 } : {}), ...(f4 !== undefined ? { callbackTarget: f4 } : {}), params: f5, returns: f6 };
+  const f2 = r.tag(2, "IrModule.ffiImports[].wasmModule") === 0 ? undefined : r.str();
+  const f3 = r.tag(2, "IrModule.ffiImports[].library") === 0 ? undefined : r.str();
+  const f4 = r.tag(2, "IrModule.ffiImports[].callbackOperation") === 0 ? undefined : (r.str() as NonNullable<IrFfiImport["callbackOperation"]>);
+  const f5 = r.tag(2, "IrModule.ffiImports[].callbackTarget") === 0 ? undefined : r.str();
+  const f6 = decT55(r);
+  const f7 = decT56(r);
+  const o: IrFfiImport = { name: f0, symbol: f1, ...(f2 !== undefined ? { wasmModule: f2 } : {}), ...(f3 !== undefined ? { library: f3 } : {}), ...(f4 !== undefined ? { callbackOperation: f4 } : {}), ...(f5 !== undefined ? { callbackTarget: f5 } : {}), params: f6, returns: f7 };
   return o;
 }
 

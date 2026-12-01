@@ -51,12 +51,23 @@ export function mobileTargetRefusal(
   return null;
 }
 
+export function isWasmPlatform(platform: string): boolean {
+  return platform === "wasi" || platform === "wasm32";
+}
+
 export function configuredTargetPlatform(
   env: NodeJS.ProcessEnv = process.env,
   hostPlatform: NodeJS.Platform = process.platform,
 ): string {
   const target = env["SCRIPTC_TARGET"] ?? "";
   if (target === "") return hostPlatform;
+  if (
+    target === "wasm32" ||
+    target === "wasm32-unknown-unknown" ||
+    target === "wasm32-freestanding"
+  ) {
+    return "wasm32";
+  }
   if (target === "wasm32-wasi") return "wasi";
   if (target.includes("wasi")) {
     throw new Error(`unsupported WASI target '${target}' (supported: wasm32-wasi)`);
@@ -75,6 +86,6 @@ export function configuredTargetPlatform(
   if (target.includes("windows")) return "win32";
   if (target.includes("macos") || target.includes("darwin")) return "darwin";
   throw new Error(
-    `unsupported target '${target}' (supported OS families: linux, windows, macos/darwin, wasm32-wasi)`,
+    `unsupported target '${target}' (supported OS families: linux, windows, macos/darwin, wasm32, wasm32-wasi)`,
   );
 }

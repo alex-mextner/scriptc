@@ -82,6 +82,8 @@ export type {
   AnalyzeResult,
 } from "./compile-types.js";
 import { compilePackedLibrary } from "./backend/library-pack.js";
+import { isWasmPlatform } from "./backend/target-platform.js";
+import { linkFreestandingWasm } from "./backend/wasm-freestanding.js";
 import { node24FetchCompatProfile } from "./compat/fetch-profile.js";
 import { libFnSignatures } from "./ir/builtin-signatures.js";
 import {
@@ -618,6 +620,8 @@ export async function compile(
   const overlayEnv = process.env["SCRIPTC_SHAPE_OVERLAY"];
   if (opts.shapeOverlay !== undefined)
     process.env["SCRIPTC_SHAPE_OVERLAY"] = opts.shapeOverlay ? "1" : "0";
+  const targetEnv = process.env["SCRIPTC_TARGET"];
+  if (opts.target !== undefined) process.env["SCRIPTC_TARGET"] = opts.target;
   const frontendInputs = new NodeFrontendInputTracker();
   const warnings: CompileWarningSink = { warnings: [], sourceTexts: null };
   // compileTracked starts it for a build with no earlier build of the same invocation.
@@ -630,6 +634,10 @@ export async function compile(
   } finally {
     setLibDiagnosticsStore(null);
     frontendProcess?.release();
+    if (opts.target !== undefined) {
+      if (targetEnv === undefined) delete process.env["SCRIPTC_TARGET"];
+      else process.env["SCRIPTC_TARGET"] = targetEnv;
+    }
     if (opts.shapeOverlay !== undefined) {
       if (overlayEnv === undefined) delete process.env["SCRIPTC_SHAPE_OVERLAY"];
       else process.env["SCRIPTC_SHAPE_OVERLAY"] = overlayEnv;
@@ -1292,12 +1300,16 @@ async function prepareExecutableInput(
     opts.fromLowered === undefined
       ? await nodeUnitStore(entryPath, opts, ffi, buildPlatform)
       : null;
+  const freestandingWasm =
+    outputKind === "wasm" || (outputKind === "exe" && buildPlatform === "wasm32");
+  const prepareOpts =
+    freestandingWasm && opts.keepExports !== true ? { ...opts, keepExports: true } : opts;
   const frontend = (): PreparedExecutableModule | CompileFailure => {
     const services = beginCompileServices();
     try {
       return prepareExecutableModule(
         entryPath,
-        opts,
+        prepareOpts,
         ffi,
         buildPlatform,
         nodeFrontend,
@@ -1381,9 +1393,9 @@ async function prepareExecutableInput(
     return { ok: true, artifact: { kind: "ir", path: opts.outPath } };
   }
 
-  if (outputKind === "llvm" || outputKind === "asm" || outputKind === "obj") {
+  if (outputKind === "llvm" || outputKind === "asm" || outputKind === "obj" || freestandingWasm) {
     if (
-      opts.exportInit !== undefined &&
+      (opts.exportInit !== undefined || freestandingWasm) &&
       mod.functions.some((f) => f.name === mod.entry && f.async === true)
     ) {
       return {
@@ -1391,7 +1403,9 @@ async function prepareExecutableInput(
         diagnostics: [
           nativeCodegenDiag(
             "SC3002",
-            "--export-init evaluates the entry module synchronously: a module graph with top-level await has no such initializer",
+            freestandingWasm && opts.exportInit === undefined
+              ? "freestanding wasm32 modules evaluate module initialization synchronously: a module graph with top-level await is not supported"
+              : "--export-init evaluates the entry module synchronously: a module graph with top-level await has no such initializer",
             entryPath,
           ),
         ],
@@ -1427,10 +1441,16 @@ async function prepareExecutableInput(
       }
       return null;
     };
+    const isWasm = isWasmPlatform(buildPlatform);
+    const keepExports = opts.keepExports === true || freestandingWasm;
     let llvm: string | readonly string[];
     try {
       llvm = emitLlvmModuleSource(mod, {
-        targetTriple: objectTarget?.llvmTriple ?? process.env["SCRIPTC_TARGET"] ?? "",
+        targetTriple:
+          objectTarget?.llvmTriple ??
+          (buildPlatform === "wasm32"
+            ? "wasm32-unknown-unknown"
+            : (process.env["SCRIPTC_TARGET"] ?? "")),
         ...debugOptions,
         positionSources: sourceTexts,
         ...(outputKind === "llvm" ? { sourceOrigins: true } : {}),
@@ -1438,10 +1458,11 @@ async function prepareExecutableInput(
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
         ...traceOptions,
         ...(await readFunctionLayout(opts)),
-        pointerBits: objectTarget?.pointerBits ?? (buildPlatform === "wasi" ? 32 : 64),
-        wasi: buildPlatform === "wasi",
-        runtimeAbiMarker: outputKind === "obj" && opts.keepExports !== true,
-        ...(opts.keepExports === true ? { keepExports: true, omitMain: true } : {}),
+        pointerBits: objectTarget?.pointerBits ?? (isWasm ? 32 : 64),
+        wasi: isWasm,
+        ...(freestandingWasm ? { wasmFreestanding: true } : {}),
+        runtimeAbiMarker: outputKind === "obj" && !keepExports,
+        ...(keepExports ? { keepExports: true, omitMain: true } : {}),
         ...(opts.ltoExports === true ? { ltoExports: true } : {}),
         ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
         ...(opts.supportClosure === true ? { supportClosure: true } : {}),
@@ -1528,6 +1549,72 @@ async function prepareExecutableInput(
       }
       timing("support-link");
     }
+    if (freestandingWasm) {
+      const wasmScratch = await mkdtemp(join(tmpdir(), "scriptc-wasm-link-"));
+      try {
+        const objPath = join(wasmScratch, "program.o");
+        const wasmTarget = objectTarget ?? nativeCodegenTarget();
+        if (wasmTarget === null) {
+          throw new NativeCodegenError(
+            "SC3002",
+            nativeCodegenTargetRefusal() ?? "freestanding wasm32 target is unavailable",
+            "unsupported_target",
+          );
+        }
+        await emitNativeArtifact({
+          outputPath: objPath,
+          llvm,
+          outputKind: "obj",
+          sourcePath: entryPath,
+          optimization:
+            opts.optimization === "dev" ? "0" : opts.optimization === "speed" ? "3" : "2",
+          target: wasmTarget,
+        });
+        const features = moduleRuntimeFeatures(mod);
+        await linkFreestandingWasm({
+          programObject: objPath,
+          outPath: opts.outPath,
+          exports: mod.exportedFunctions ?? [],
+          ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
+          ...(opts.wasmImportMemory === true ? { importMemory: true } : {}),
+          optimization: opts.optimization ?? "release",
+          ...(opts.strip === true ? { strip: true } : {}),
+          ...(ffi !== null && ffi.libraries.length > 0 ? { extraLibraries: ffi.libraries } : {}),
+          ...(opts.targetCpu !== undefined ? { targetCpu: opts.targetCpu } : {}),
+          ...(features.bigintBytes || features.mutableBuffers ? { jsObjectModel: true } : {}),
+        });
+      } catch (err) {
+        if (!(err instanceof NativeCodegenError)) throw err;
+        const diag = nativeCodegenDiag(err.diagnosticCode, err.message, entryPath);
+        const loc = invalidIrSourceLoc(mod, err.message);
+        return {
+          ok: false,
+          diagnostics: [loc === null ? diag : { ...diag, loc }],
+          sourceTexts,
+        };
+      } finally {
+        await rm(wasmScratch, { recursive: true, force: true });
+      }
+      const sameFile = await publishInitBodies();
+      if (sameFile !== null) return { ok: false, diagnostics: [sameFile], sourceTexts };
+      if (outputKind === "exe") {
+        await mkdir(opts.outDir, { recursive: true });
+        await writeTextParts(defaultSourcePaths.llvm, llvm);
+        return {
+          ok: true,
+          binaryPath: opts.outPath,
+          llvmPath: defaultSourcePaths.llvm,
+          backend: "llvm",
+          artifact: {
+            kind: "exe",
+            path: opts.outPath,
+            translationUnitPath: defaultSourcePaths.llvm,
+            backend: "llvm",
+          },
+        };
+      }
+      return { ok: true, artifact: { kind: "wasm", path: opts.outPath } };
+    }
     if (outputKind === "llvm") {
       await mkdir(dirname(opts.outPath), { recursive: true });
       await writeTextParts(opts.outPath, llvm);
@@ -1542,33 +1629,34 @@ async function prepareExecutableInput(
           ...(objectTarget && { llvmTriple: objectTarget.llvmTriple }),
         },
       };
-    } else {
-      try {
-        await emitNativeArtifact({
-          outputPath: opts.outPath,
-          llvm,
-          outputKind,
-          sourcePath: entryPath,
-          optimization:
-            opts.optimization === "dev" ? "0" : opts.optimization === "speed" ? "3" : "2",
-          ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
-        });
-      } catch (err) {
-        if (!(err instanceof NativeCodegenError)) throw err;
-        // The helper reports the emitted IR it rejected. When its message
-        // quotes a slot, name the construct whose lowering wrote it instead
-        // of pointing at the entry (1:1).
-        const diag = nativeCodegenDiag(err.diagnosticCode, err.message, entryPath);
-        const loc = invalidIrSourceLoc(mod, err.message);
-        return {
-          ok: false,
-          diagnostics: [loc === null ? diag : { ...diag, loc }],
-          sourceTexts,
-        };
-      }
-      const sameFile = await publishInitBodies();
-      if (sameFile !== null) return { ok: false, diagnostics: [sameFile], sourceTexts };
     }
+    if (outputKind !== "asm" && outputKind !== "obj") {
+      throw new InternalCompilerError(`unexpected native outputKind '${outputKind}'`);
+    }
+    try {
+      await emitNativeArtifact({
+        outputPath: opts.outPath,
+        llvm,
+        outputKind,
+        sourcePath: entryPath,
+        optimization: opts.optimization === "dev" ? "0" : opts.optimization === "speed" ? "3" : "2",
+        ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
+      });
+    } catch (err) {
+      if (!(err instanceof NativeCodegenError)) throw err;
+      // The helper reports the emitted IR it rejected. When its message
+      // quotes a slot, name the construct whose lowering wrote it instead
+      // of pointing at the entry (1:1).
+      const diag = nativeCodegenDiag(err.diagnosticCode, err.message, entryPath);
+      const loc = invalidIrSourceLoc(mod, err.message);
+      return {
+        ok: false,
+        diagnostics: [loc === null ? diag : { ...diag, loc }],
+        sourceTexts,
+      };
+    }
+    const sameFile = await publishInitBodies();
+    if (sameFile !== null) return { ok: false, diagnostics: [sameFile], sourceTexts };
     if (outputKind === "obj" && opts.nativeLinkInfo === true) {
       const target = nativeCodegenTarget();
       if (target === null) {
@@ -2063,14 +2151,14 @@ async function compileTracked(
   const outputKind = opts.outputKind ?? "exe";
   if (
     (opts.backend !== undefined && opts.backend !== "llvm") ||
-    !["ir", "llvm", "asm", "obj", "exe"].includes(outputKind)
+    !["ir", "llvm", "asm", "obj", "wasm", "exe"].includes(outputKind)
   ) {
     return {
       ok: false,
       diagnostics: [
         nativeCodegenDiag(
           "SC3002",
-          "LLVM is the only backend; supported outputs are ir, llvm, asm, obj, and exe",
+          "LLVM is the only backend; supported outputs are ir, llvm, asm, obj, wasm, and exe",
           entryPath,
         ),
       ],
@@ -2090,11 +2178,15 @@ async function compileTracked(
       sourceTexts: new Map(),
     };
   }
-  if (opts.strip === true && outputKind !== "exe") {
+  if (opts.strip === true && outputKind !== "exe" && outputKind !== "wasm") {
     return {
       ok: false,
       diagnostics: [
-        nativeCodegenDiag("SC3002", "--strip is only supported for executable output", entryPath),
+        nativeCodegenDiag(
+          "SC3002",
+          "--strip is only supported for executable or wasm output",
+          entryPath,
+        ),
       ],
       sourceTexts: new Map(),
     };
@@ -2198,7 +2290,8 @@ async function compileTracked(
   }
   if (
     opts.exportInit !== undefined &&
-    (opts.keepExports !== true || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(opts.exportInit))
+    ((opts.keepExports !== true && outputKind !== "wasm") ||
+      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(opts.exportInit))
   ) {
     return {
       ok: false,
@@ -2385,7 +2478,7 @@ async function compileTracked(
         sourceTexts: new Map(),
       };
     }
-    if (outputKind === "asm" || outputKind === "obj") {
+    if (outputKind === "asm" || outputKind === "obj" || outputKind === "wasm") {
       const refusal = nativeCodegenTargetRefusal();
       if (refusal !== null) {
         return {
@@ -2409,10 +2502,36 @@ async function compileTracked(
       }
     }
   }
+  if (outputKind === "wasm" && !isWasmPlatform(buildPlatform)) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--emit=wasm requires a wasm32 or wasm32-wasi target (use --target=wasm32 or SCRIPTC_TARGET=wasm32)",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
+  if (opts.wasmImportMemory === true && !isWasmPlatform(buildPlatform)) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--wasm-import-memory requires a wasm32 or wasm32-wasi target",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
   // wasm32 without the atomics feature lowers thread-local storage to
   // ordinary globals: its object would hold one process instance under the
   // per-thread initializer's name.
-  if (opts.threadInstances === true && buildPlatform === "wasi") {
+  if (opts.threadInstances === true && isWasmPlatform(buildPlatform)) {
     return {
       ok: false,
       diagnostics: [
@@ -2483,14 +2602,19 @@ async function compileTracked(
       sourceTexts: new Map(),
     };
   }
+  const freestandingWasm =
+    outputKind === "wasm" || (outputKind === "exe" && buildPlatform === "wasm32");
   // A build that records block counts reuses no cached executable.
   const cacheRoot =
-    outputKind === "exe" && provenanceSources() === null && profile?.recordBlocks === undefined
+    outputKind === "exe" &&
+    !freestandingWasm &&
+    provenanceSources() === null &&
+    profile?.recordBlocks === undefined
       ? await prepareBuildCacheRoot(buildCacheRoot())
       : null;
   configureLibDiagnostics(cacheRoot);
   let earlyCacheOptions: EarlyExecutableCacheOptions | null = null;
-  if (outputKind === "exe") {
+  if (outputKind === "exe" && !freestandingWasm) {
     const helperObjectRoute =
       opts.nativeProgramObject === true || usesPrecompiledRuntimePack(opts, "llvm");
     // An attribution build emits different code, so it is its own cache entry.

@@ -684,7 +684,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     const fileName = moduleFileName(lowerer, sf);
     const value =
       expr.text === "__dirname"
-        ? lowerer.targetPlatform === "wasi"
+        ? lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32"
           ? posix.dirname(fileName)
           : dirname(fileName)
         : fileName;

@@ -32,7 +32,7 @@ export function isImportMeta(expr: ts.Expression): boolean {
 /** The module's file name as the compiled program reports it
  * (import.meta.filename): the WASI guest path on wasi targets. */
 export function moduleFileName(lowerer: Lowerer, sf: ts.SourceFile): string {
-  return lowerer.targetPlatform === "wasi"
+  return lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32"
     ? (wasiGuestPath(sf.fileName) ?? sf.fileName.replace(/\\/g, "/"))
     : sf.fileName;
 }
@@ -56,7 +56,10 @@ function importMetaConstant(lowerer: Lowerer, node: ts.Node, name: string): IrEx
     case "dirname":
       return {
         kind: "strLit",
-        value: lowerer.targetPlatform === "wasi" ? posix.dirname(fileName) : dirname(fileName),
+        value:
+          lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32"
+            ? posix.dirname(fileName)
+            : dirname(fileName),
         type: STRING,
         loc,
       };

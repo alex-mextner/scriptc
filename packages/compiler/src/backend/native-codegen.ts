@@ -471,6 +471,11 @@ export async function linkNativeSupport(
   const output = join(scratchDir, "support.ll");
   if (isLlvmFile(llvm)) await copyFile(llvm.file, input);
   else await writeLlvmSource(input, llvm, 0o600);
+  const helperTarget =
+    target.llvmTriple === "wasm32-unknown-unknown" &&
+    !helper.identity.version.supported_targets.includes("wasm32-unknown-unknown")
+      ? "wasm32-unknown-wasi"
+      : target.llvmTriple;
   await invoke(helper.binaryPath, [
     "link-support",
     "--input",
@@ -478,7 +483,7 @@ export async function linkNativeSupport(
     "--output",
     output,
     "--target",
-    target.llvmTriple,
+    helperTarget,
     ...bitcode.flatMap((unit) => ["--bitcode", unit]),
   ]);
   return readFile(output, "utf8");
@@ -567,6 +572,11 @@ export async function emitNativeArtifact(
   try {
     if (isLlvmFile(options.llvm)) await copyFile(options.llvm.file, input);
     else await writeLlvmSource(input, options.llvm, 0o600);
+    const helperTarget =
+      target.llvmTriple === "wasm32-unknown-unknown" &&
+      !helper.identity.version.supported_targets.includes("wasm32-unknown-unknown")
+        ? "wasm32-unknown-wasi"
+        : target.llvmTriple;
     const { stdout } = await invoke(helper.binaryPath, [
       "emit",
       "--input",
@@ -575,7 +585,7 @@ export async function emitNativeArtifact(
       "--filetype",
       options.outputKind,
       "--target",
-      target.llvmTriple,
+      helperTarget,
       "--opt-level",
       options.optimization ?? "2",
       "--relocation-model",

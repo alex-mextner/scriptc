@@ -299,3 +299,41 @@ test("format 8 borrowed-bytes returns name an integer owner and a release of the
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("wasm_module defaults on root and overrides per function", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-wasm-module-"));
+  const file = join(dir, "ffi.json");
+  try {
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ffi_format: 7,
+        wasm_module: "host",
+        functions: [
+          { name: "fnA", symbol: "fn_a", params: ["i32"], returns: "i32" },
+          { name: "fnB", symbol: "fn_b", wasm_module: "custom", params: ["i32"], returns: "i32" },
+        ],
+      }),
+    );
+    const ok = loadFfiProfile(file);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.profile.functions[0]?.wasmModule).toBe("host");
+      expect(ok.profile.functions[1]?.wasmModule).toBe("custom");
+    }
+
+    for (const bad of [
+      { ffi_format: 7, wasm_module: "", functions: [] },
+      { ffi_format: 7, wasm_module: "a\0b", functions: [] },
+      {
+        ffi_format: 7,
+        functions: [{ name: "fnA", symbol: "fn_a", wasm_module: "", params: [], returns: "void" }],
+      },
+    ]) {
+      writeFileSync(file, JSON.stringify(bad));
+      expect(loadFfiProfile(file).ok).toBe(false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

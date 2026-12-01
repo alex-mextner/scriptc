@@ -1731,6 +1731,89 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         loc,
       };
     }
+    if (expMember === "pointerSize") {
+      if (expr.arguments.nodes.length !== 0)
+        lowerer.noLowering(`pointerSize takes no arguments`, expr);
+      return { kind: "intrinsic", name: "experimental.pointerSize", args: [], type: F64, loc };
+    }
+    if (expMember === "wasmMemorySize") {
+      if (expr.arguments.nodes.length !== 0)
+        lowerer.noLowering(`wasmMemorySize takes no arguments`, expr);
+      return { kind: "intrinsic", name: "experimental.wasmMemorySize", args: [], type: F64, loc };
+    }
+    if (expMember === "wasmMemoryGrow") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`wasmMemoryGrow requires 1 numeric argument`, expr);
+      const delta = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
+      if (delta.type.kind !== "f64")
+        lowerer.noLowering(`wasmMemoryGrow argument must be a number`, expr);
+      return {
+        kind: "intrinsic",
+        name: "experimental.wasmMemoryGrow",
+        args: [delta],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "wasmLinearMemoryView") {
+      if (expr.arguments.nodes.length !== 0)
+        lowerer.noLowering(`wasmLinearMemoryView takes no arguments`, expr);
+      return {
+        kind: "intrinsic",
+        name: "experimental.wasmLinearMemoryView",
+        args: [],
+        type: BYTES_U8,
+        loc,
+      };
+    }
+    if (expMember === "externalBytesView") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length !== 2 || ts.isSpreadElement(nodes[0]!) || ts.isSpreadElement(nodes[1]!))
+        lowerer.noLowering(`externalBytesView requires 2 arguments (ptr, byteLength)`, expr);
+      const ptr = lowerer.lowerExpr(nodes[0]!);
+      if (ptr.type.kind !== "f64" && ptr.type.kind !== "bigint")
+        lowerer.noLowering(`externalBytesView ptr argument must be a number or bigint`, expr);
+      const len = lowerer.lowerExprExpecting(nodes[1]!, F64);
+      if (len.type.kind !== "f64")
+        lowerer.noLowering(`externalBytesView byteLength argument must be a number`, expr);
+      return {
+        kind: "intrinsic",
+        name: "experimental.externalBytesView",
+        args: [ptr, len],
+        type: BYTES_U8,
+        loc,
+      };
+    }
+    if (expMember === "updateExternalBytesView") {
+      const nodes = expr.arguments.nodes;
+      if (
+        nodes.length !== 3 ||
+        ts.isSpreadElement(nodes[0]!) ||
+        ts.isSpreadElement(nodes[1]!) ||
+        ts.isSpreadElement(nodes[2]!)
+      )
+        lowerer.noLowering(
+          `updateExternalBytesView requires 3 arguments (view, ptr, byteLength)`,
+          expr,
+        );
+      const view = lowerer.lowerExpr(nodes[0]!);
+      if (view.type.kind !== "bytes" || view.type.elem !== "u8")
+        lowerer.noLowering(`updateExternalBytesView first argument must be a Uint8Array`, expr);
+      const ptr = lowerer.lowerExpr(nodes[1]!);
+      if (ptr.type.kind !== "f64" && ptr.type.kind !== "bigint")
+        lowerer.noLowering(`updateExternalBytesView ptr argument must be a number or bigint`, expr);
+      const len = lowerer.lowerExprExpecting(nodes[2]!, F64);
+      if (len.type.kind !== "f64")
+        lowerer.noLowering(`updateExternalBytesView byteLength argument must be a number`, expr);
+      lowerer.externalViewsMutated = true;
+      return {
+        kind: "intrinsic",
+        name: "experimental.updateExternalBytesView",
+        args: [view, ptr, len],
+        type: VOID,
+        loc,
+      };
+    }
     if (expMember === "descriptorWatchOpen") {
       if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
         lowerer.noLowering(`descriptorWatchOpen requires 1 callback argument`, expr);

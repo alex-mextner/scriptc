@@ -39,7 +39,7 @@ function errorShape(error: unknown): RuntimeResolveError {
 }
 
 export function runtimePathForTarget(path: string, targetPlatform: string): string {
-  if (targetPlatform !== "wasi") return path;
+  if (targetPlatform !== "wasi" && targetPlatform !== "wasm32") return path;
   return wasiGuestPath(path) ?? path.replaceAll("\\", "/");
 }
 

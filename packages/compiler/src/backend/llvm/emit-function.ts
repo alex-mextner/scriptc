@@ -1230,6 +1230,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     // `scalar` names the parameters a wrapper passes as machine integers.
     const lend = (scalar: (index: number) => boolean): { lines: string[]; block: string } => {
       const lines: string[] = [];
+      if (emitter.wasmFreestanding) {
+        lines.push(`  call void @__scriptc_wasm_ensure_init()`);
+      }
       let block = "entry";
       fn.params.forEach((p, index) => {
         if (!isRefCounted(p.type) || borrowed?.has(index) === true || scalar(index)) return;
@@ -1246,6 +1249,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       });
       return { lines, block };
     };
+    const wasmExportAttr = (exportName: string): string =>
+      emitter.wasmFreestanding ? ` "wasm-export-name"="${exportName.replaceAll('"', '\\"')}"` : "";
     if (int32Abi?.recordUnion !== undefined) {
       // Exported boundaries keep the boxed `ptr` ABI by forwarding through the
       // boxed wrapper rather than exposing the internal register struct.
@@ -1258,7 +1263,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         `  ret ${extRet} %r`,
       );
       entry = (sym) =>
-        `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
+        `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
     } else {
       const extParams = fn.params.map((p, index) =>
         int32Abi?.params[index]
@@ -1302,7 +1307,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           `  ret ${ret} %r`,
         );
       entry = (sym) =>
-        `\ndefine ${ret} @${sym}(${extParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
+        `\ndefine ${ret} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
     }
     body += entry(extSym);
     // The loan name exists only on an object whose own lowering proved that

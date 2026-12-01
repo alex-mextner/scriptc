@@ -10,6 +10,7 @@ import {
   LINUX_X64_MUSL_TARGET,
   MACOS_ARM64_TARGET,
   MACOS_X64_TARGET,
+  WASM32_TARGET,
   WASM32_WASI_TARGET,
   WINDOWS_X64_MSVC_TARGET,
   executableHardeningLinkerArgs,
@@ -220,8 +221,19 @@ describe("native code-generation targets", () => {
     ]);
   });
 
-  test("describes the WASI relocatable-object ABI", () => {
+  test("describes the WASI and freestanding wasm32 target ABIs", () => {
     expect(WASM32_WASI_TARGET.supports).toMatchObject({ asm: true, obj: true, exe: true });
+    expect(WASM32_TARGET.llvmTriple).toBe("wasm32-unknown-unknown");
+    expect(WASM32_TARGET.platform).toBe("wasm32");
+    expect(WASM32_TARGET.supports).toMatchObject({ asm: true, obj: true, exe: true });
+    for (const alias of ["wasm32", "wasm32-unknown-unknown", "wasm32-freestanding"]) {
+      expect(nativeCodegenTarget({ SCRIPTC_TARGET: alias }, "darwin", "arm64", "24.0.0")).toEqual(
+        WASM32_TARGET,
+      );
+    }
+    expect(ffiExtendsNarrowIntegers(WASM32_TARGET.llvmTriple, "win32", "x64")).toBe(true);
+    expect(executableOptimizationLinkerArgs("wasm32", "release")).toEqual(["-Wl,--strip-debug"]);
+    expect(executableOptimizationLinkerArgs("wasm32", "dev")).toEqual([]);
   });
 
   test("strips WASI debug payload only from release executables", () => {

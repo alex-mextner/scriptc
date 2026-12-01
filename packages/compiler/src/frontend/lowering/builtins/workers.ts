@@ -99,7 +99,7 @@ function refuseWorkerShape(
       if (isIslandProgramModule(lowerer.nodeIslands, workerSourcePath(path)))
         lowerer.refuseIslandWorkerUse(expression);
   }
-  if (lowerer.targetPlatform === "wasi") {
+  if (lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32") {
     lowerer.noLowering(
       "Worker execution in this target",
       expression,
@@ -426,7 +426,7 @@ export function lowerMessageChannelNew(
       "use new MessageChannel()",
     );
   }
-  if (lowerer.targetPlatform === "wasi") {
+  if (lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32") {
     lowerer.noLowering(
       "MessageChannel in this target",
       expression,
@@ -457,7 +457,7 @@ export function lowerMessageChannelNew(
  * arguments evaluate. */
 export function lowerMessagePortNew(lowerer: Lowerer, expression: ts.NewExpression): IrExpr | null {
   if (!isWorkerThreadsClass(lowerer, expression, "MessagePort")) return null;
-  if (lowerer.targetPlatform === "wasi") {
+  if (lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32") {
     lowerer.noLowering("MessagePort in this target", expression, "use a native static executable");
   }
   /* The refusal lives in the worker events unit, which the call links. */
@@ -520,7 +520,7 @@ export function lowerBroadcastChannelNew(
       "use new BroadcastChannel(name)",
     );
   }
-  if (lowerer.targetPlatform === "wasi") {
+  if (lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32") {
     lowerer.noLowering(
       "BroadcastChannel in this target",
       expression,
@@ -569,7 +569,7 @@ export function lowerEnvironmentData(
   if (args.length > arity || args.some(ts.isSpreadElement)) {
     lowerer.noLowering(`${member} with ${args.length} arguments`, call);
   }
-  if (lowerer.targetPlatform === "wasi") {
+  if (lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32") {
     lowerer.noLowering(`${member} in this target`, call, "use a native static executable");
   }
   lowerer.usesWorkers = true;
@@ -626,7 +626,7 @@ export function lowerUntransferable(
   if (args.length > 1 || args.some(ts.isSpreadElement)) {
     lowerer.noLowering(`${member} with ${args.length} arguments`, call);
   }
-  if (lowerer.targetPlatform === "wasi") {
+  if (lowerer.targetPlatform === "wasi" || lowerer.targetPlatform === "wasm32") {
     lowerer.noLowering(`${member} in this target`, call, "use a native static executable");
   }
   lowerer.usesWorkers = true;

@@ -1413,7 +1413,13 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
         rec.name === "experimental.popcnt32" ||
         rec.name === "experimental.ctz32" ||
         rec.name === "experimental.popcnt64" ||
-        rec.name === "experimental.ctz64"
+        rec.name === "experimental.ctz64" ||
+        rec.name === "experimental.pointerSize" ||
+        rec.name === "experimental.wasmMemorySize" ||
+        rec.name === "experimental.wasmMemoryGrow" ||
+        rec.name === "experimental.wasmLinearMemoryView" ||
+        rec.name === "experimental.externalBytesView" ||
+        rec.name === "experimental.updateExternalBytesView"
       );
     case "bytesIntrinsic":
       // The scalar access can throw on bounds, but cannot invoke script. Its operands are visited separately.

@@ -707,14 +707,27 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
 
   if (output === null || !output.ok) throw new Error("internal output-option state");
-  if (windowsSubsystem !== undefined && host.sourceTargetPlatform() !== "win32") {
+  const selectedPlatform =
+    values.target !== undefined
+      ? (() => {
+          const prev = process.env["SCRIPTC_TARGET"];
+          process.env["SCRIPTC_TARGET"] = values.target;
+          try {
+            return host.sourceTargetPlatform();
+          } finally {
+            if (prev === undefined) delete process.env["SCRIPTC_TARGET"];
+            else process.env["SCRIPTC_TARGET"] = prev;
+          }
+        })()
+      : host.sourceTargetPlatform();
+  if (windowsSubsystem !== undefined && selectedPlatform !== "win32") {
     fail(`--windows-subsystem requires a Windows executable target\n\n${USAGE}`);
   }
   const { outDir, outPath } = selectOutputPaths(
     input,
     output.cliOutputKind,
     values.out,
-    output.cliOutputKind === "exe" ? host.sourceTargetPlatform() : undefined,
+    output.cliOutputKind === "exe" ? selectedPlatform : undefined,
   );
 
   let nativeLinkInfo: object | undefined;
@@ -770,6 +783,10 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values["artifact-origins"] ? { artifactOrigins: true } : {}),
       ...(values["support-closure"] ? { supportClosure: true } : {}),
       ...(values["thread-instances"] ? { threadInstances: true } : {}),
+      ...(values.target !== undefined ? { target: values.target } : {}),
+      ...(values["wasm-import-memory"] || values["import-memory"]
+        ? { wasmImportMemory: true }
+        : {}),
       ...(await factsOption(host, values.facts, values["facts-input"])),
       ...(values["require-proofs"] || values.facts !== undefined ? { requireProofs: true } : {}),
       ...(tier !== undefined ? { tier } : {}),

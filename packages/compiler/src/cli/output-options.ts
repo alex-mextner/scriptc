@@ -50,11 +50,12 @@ export function resolveOutputOptions(
     rawEmit !== "llvm" &&
     rawEmit !== "asm" &&
     rawEmit !== "obj" &&
+    rawEmit !== "wasm" &&
     rawEmit !== "exe"
   ) {
     return {
       ok: false,
-      message: `unknown emit kind "${rawEmit}" (supported: ir, llvm, asm, obj, exe)`,
+      message: `unknown emit kind "${rawEmit}" (supported: ir, llvm, asm, obj, wasm, exe)`,
     };
   }
   const emit = (rawEmit ?? "exe") as CliOutputKind;
@@ -73,8 +74,8 @@ export function resolveOutputOptions(
   if (values.windowsSubsystem !== undefined && emit !== "exe") {
     return { ok: false, message: `--windows-subsystem is only supported with --emit=exe` };
   }
-  if (values.strip && emit !== "exe") {
-    return { ok: false, message: `--strip is only supported with --emit=exe` };
+  if (values.strip && emit !== "exe" && emit !== "wasm") {
+    return { ok: false, message: `--strip is only supported with --emit=exe or --emit=wasm` };
   }
   if (values.staticLink && emit !== "exe") {
     return { ok: false, message: `--static is only supported with --emit=exe` };

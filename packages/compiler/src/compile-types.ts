@@ -12,7 +12,7 @@ import type { NodeIslandOptions } from "./node-islands/policy.js";
 import type { Defines } from "./frontend/defines.js";
 import type { ProvenFacts } from "./contracts/facts.js";
 
-export type CompileOutputKind = "ir" | "llvm" | "asm" | "obj" | "exe";
+export type CompileOutputKind = "ir" | "llvm" | "asm" | "obj" | "wasm" | "exe";
 
 export interface CompileBaseOptions {
   /** The Node island policy's command-line half (`--node-islands`,
@@ -187,6 +187,13 @@ export interface CompileBaseOptions {
   /** `--require-proofs`: refuse any `@checkfree` / `CheckFree<T>` function
    * the facts do not prove CheckFree, with SC7005. */
   requireProofs?: boolean;
+  /** Target triple override (`--target <triple>`, e.g. `wasm32`, `wasm32-wasi`).
+   * Overrides `SCRIPTC_TARGET` for this compilation. */
+  target?: string;
+  /** Import WebAssembly linear memory from `env.memory` (`--wasm-import-memory` /
+   * `--import-memory`) instead of exporting module-owned memory. Valid only for
+   * WebAssembly builds. */
+  wasmImportMemory?: boolean;
   /** Explicit opt-out allowing unverified `@checkfree` annotations when no
    * facts are given. */
   allowUnverifiedCheckFree?: boolean;
@@ -219,6 +226,7 @@ export type CompileArtifact =
   | { kind: "llvm"; path: string; llvmTriple?: string }
   | { kind: "asm"; path: string }
   | { kind: "obj"; path: string; nativeLinkInfo?: NativeLinkInfo }
+  | { kind: "wasm"; path: string }
   | {
       kind: "exe";
       path: string;
@@ -260,7 +268,7 @@ export interface CompileWarnings {
 export type CompileSourceResult =
   | ({
       ok: true;
-      artifact: Extract<CompileArtifact, { kind: "ir" | "llvm" | "asm" | "obj" }>;
+      artifact: Extract<CompileArtifact, { kind: "ir" | "llvm" | "asm" | "obj" | "wasm" }>;
     } & CompileWarnings)
   | CompileFailure;
 

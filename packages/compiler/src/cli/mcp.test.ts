@@ -89,6 +89,7 @@ const SAMPLES: Record<string, Json> = {
   windows_subsystem: "console",
   libnode: "beside",
   exceptions: "rare",
+  target: "wasm32",
   target_cpu: "baseline",
   cpu: "baseline",
   profile_generate: join(scratch, "run-%p.profraw"),

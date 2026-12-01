@@ -530,6 +530,11 @@ export class ReferenceWrites {
           e.name !== "experimental.ctz64" &&
           e.name !== "experimental.probeEnabled" &&
           e.name !== "experimental.probeFire" &&
+          e.name !== "experimental.pointerSize" &&
+          e.name !== "experimental.wasmMemorySize" &&
+          e.name !== "experimental.wasmMemoryGrow" &&
+          e.name !== "experimental.wasmLinearMemoryView" &&
+          e.name !== "experimental.externalBytesView" &&
           e.name !== "bytes.firstEqual"
         )
           sink.all();

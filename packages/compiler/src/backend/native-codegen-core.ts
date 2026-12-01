@@ -333,7 +333,11 @@ export function validateNativeCodegenVersion(
   }
   if (
     !Array.isArray(value["supported_targets"]) ||
-    !value["supported_targets"].includes(target.llvmTriple)
+    (!value["supported_targets"].includes(target.llvmTriple) &&
+      !(
+        target.llvmTriple === "wasm32-unknown-unknown" &&
+        value["supported_targets"].includes("wasm32-unknown-wasi")
+      ))
   ) {
     mismatch("supported_targets", `an array containing ${target.llvmTriple}`);
   }
