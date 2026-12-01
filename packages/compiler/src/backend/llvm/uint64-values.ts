@@ -158,47 +158,113 @@ export function u64Const(value: bigint): string {
   return BigInt.asIntN(64, value).toString();
 }
 
+const BIGINT_FOLD_LIMIT = 1n << 128n;
+
+function withinBigIntFoldLimit(v: bigint): boolean {
+  return v >= -BIGINT_FOLD_LIMIT && v <= BIGINT_FOLD_LIMIT;
+}
+
+/** Evaluate a pure compile-time BigInt arithmetic/bitwise expression (literals,
+ * unary `-`/`~`, binary `+`/`-`/`*`/`&`/`|`/`^`/`<<`/`>>`, and references to
+ * earlier single-write constant BigInt globals). Returns `null` for non-constant
+ * expressions, narrowing calls, or huge shifts/magnitudes. */
+function evalConstantBigIntExpr(
+  expr: IrExpr,
+  resolveGlobal: (id: string) => bigint | null,
+): bigint | null {
+  const lit = bigintLiteralValue(expr);
+  if (lit !== null) return withinBigIntFoldLimit(lit) ? lit : null;
+  if (expr.kind === "varRef") {
+    return expr.type.kind === "bigint" ? resolveGlobal(expr.localId) : null;
+  }
+  if (expr.kind !== "libCall") return null;
+  if (expr.args.length === 1) {
+    const a = evalConstantBigIntExpr(expr.args[0]!, resolveGlobal);
+    if (a === null) return null;
+    if (expr.fn === "bigint.neg") {
+      const r = -a;
+      return withinBigIntFoldLimit(r) ? r : null;
+    }
+    if (expr.fn === "bigint.not") {
+      const r = ~a;
+      return withinBigIntFoldLimit(r) ? r : null;
+    }
+    return null;
+  }
+  if (expr.args.length === 2) {
+    const a = evalConstantBigIntExpr(expr.args[0]!, resolveGlobal);
+    if (a === null) return null;
+    const b = evalConstantBigIntExpr(expr.args[1]!, resolveGlobal);
+    if (b === null) return null;
+    let r: bigint;
+    switch (expr.fn) {
+      case "bigint.add":
+        r = a + b;
+        break;
+      case "bigint.sub":
+        r = a - b;
+        break;
+      case "bigint.mul":
+        r = a * b;
+        break;
+      case "bigint.and":
+        r = a & b;
+        break;
+      case "bigint.or":
+        r = a | b;
+        break;
+      case "bigint.xor":
+        r = a ^ b;
+        break;
+      case "bigint.shl":
+        if (b < 0n || b > 64n) return null;
+        r = a << b;
+        break;
+      case "bigint.shr":
+        if (b < 0n || b > 128n) return null;
+        r = a >> b;
+        break;
+      default:
+        return null;
+    }
+    return withinBigIntFoldLimit(r) ? r : null;
+  }
+  return null;
+}
+
 /** Module bindings declared UInt64 that hold a UInt64 whenever they hold a
  * value. Such a binding is stored as a BigInt and no store into it narrows,
  * so the declaration alone proves nothing: it must be immutable, and its one
- * write in the program must store a UInt64 (a literal in range, or a
- * narrowing). Reads that can run before that write carry the frontend's
- * initialization flag or TDZ sentinel, and those bindings are left out.
+ * write in the program must store a UInt64 (a literal or pure constant
+ * expression in range, or a narrowing). Reads that can run before that write
+ * carry the frontend's initialization flag or TDZ sentinel, and those bindings
+ * are left out.
  *
- * Each binding maps to its word when that one write stores a literal: every
- * read sees that literal, so emitUInt64 uses the word where a word is wanted
- * instead of loading and unboxing the BigInt. The initializer still stores
- * the BigInt, and every other read loads it. A narrowing maps to null. */
+ * Each binding maps to its word when that one write stores a literal or pure
+ * constant expression in `[0, 2^64 - 1]`: every read sees that word, so
+ * emitUInt64 uses the word where a word is wanted instead of loading and
+ * unboxing the BigInt. The initializer still stores the BigInt, and every
+ * other read loads it. A narrowing maps to null. */
 export function findUInt64Globals(mod: IrModule, nodes: IrNodeIndex): Map<string, bigint | null> {
   const declared = new Set<string>();
   // The contract records a module binding as `\0<global id>`.
   for (const key of mod.contracts?.uint64Locals ?? [])
     if (key.startsWith("\0")) declared.add(key.slice(1));
-  const candidates = new Set<string>();
-  for (const g of mod.globals ?? [])
-    if (
-      declared.has(g.id) &&
-      !g.mutable &&
-      g.tdz !== true &&
-      g.initFlag === undefined &&
-      g.type.kind === "bigint"
-    )
-      candidates.add(g.id);
-  if (candidates.size === 0) return new Map();
+  const immutableBigInts = new Set<string>();
+  let hasDeclaredCandidate = false;
+  for (const g of mod.globals ?? []) {
+    if (!g.mutable && g.tdz !== true && g.initFlag === undefined && g.type.kind === "bigint") {
+      immutableBigInts.add(g.id);
+      if (declared.has(g.id)) hasDeclaredCandidate = true;
+    }
+  }
+  if (!hasDeclaredCandidate) return new Map();
   const writes = new Map<string, number>();
-  const held = new Map<string, bigint | null>();
+  const inits = new Map<string, IrExpr | null>();
   const write = (id: string, value: IrExpr | null): void => {
-    if (!candidates.has(id)) return;
+    if (!immutableBigInts.has(id)) return;
     writes.set(id, (writes.get(id) ?? 0) + 1);
-    // A literal is a UInt64 exactly when it is in range (ir/uint64-trees.ts).
-    const word = value === null ? null : bigintLiteralValue(value);
-    if (
-      word !== null
-        ? word >= 0n && word <= U64_MAX
-        : value !== null && isUInt64Value(value, () => null)
-    )
-      held.set(id, word);
-    else held.delete(id);
+    inits.set(id, value);
   };
   const scan = nodes.scan(LOCAL_BINDING_KINDS);
   for (const fn of mod.functions) {
@@ -210,7 +276,29 @@ export function findUInt64Globals(mod: IrModule, nodes: IrNodeIndex): Map<string
         write(node.localId, null);
     });
   }
-  for (const id of held.keys()) if (writes.get(id) !== 1) held.delete(id);
+  const evalCache = new Map<string, bigint | null>();
+  const resolving = new Set<string>();
+  const resolveGlobal = (id: string): bigint | null => {
+    const cached = evalCache.get(id);
+    if (cached !== undefined) return cached;
+    if (resolving.has(id) || writes.get(id) !== 1) return null;
+    const init = inits.get(id);
+    if (init === undefined || init === null) return null;
+    resolving.add(id);
+    const value = evalConstantBigIntExpr(init, resolveGlobal);
+    resolving.delete(id);
+    evalCache.set(id, value);
+    return value;
+  };
+  const held = new Map<string, bigint | null>();
+  for (const id of immutableBigInts) {
+    if (!declared.has(id) || writes.get(id) !== 1) continue;
+    const value = inits.get(id);
+    if (value === undefined || value === null) continue;
+    const word = resolveGlobal(id);
+    if (word !== null ? word >= 0n && word <= U64_MAX : isUInt64Value(value, () => null))
+      held.set(id, word);
+  }
   return held;
 }
 
@@ -629,7 +717,12 @@ function uint64ExternalLeaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | n
 /** The mode of a leaf of the trees ir/uint64-trees.ts classifies: a
  * variable read, a member read, a call, or a conversion `BigInt(number)`. */
 function uint64Leaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | null {
-  if (e.kind === "varRef" || e.kind === "assignExpr") {
+  if (e.kind === "varRef") {
+    if (host.uint64Locals.has(e.localId)) return "exact";
+    if (typeof host.uint64Globals.get(e.localId) === "bigint") return "exact";
+    return null;
+  }
+  if (e.kind === "assignExpr") {
     return host.uint64Locals.has(e.localId) ? "exact" : null;
   }
   return uint64ExternalLeaf(host, e);
