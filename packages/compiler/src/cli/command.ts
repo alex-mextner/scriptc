@@ -730,6 +730,28 @@ async function main(args: string[], host: CliHost): Promise<number> {
     output.cliOutputKind === "exe" ? selectedPlatform : undefined,
   );
 
+  let wasmMaxMemory: number | undefined;
+  if (values["wasm-max-memory"] !== undefined) {
+    const raw = values["wasm-max-memory"];
+    if (!/^\d+$/.test(raw)) {
+      fail(
+        `--wasm-max-memory must be a positive multiple of 65536 and <= 4294967296, got "${raw}"\n\n${USAGE}`,
+      );
+    }
+    const parsed = Number(raw);
+    if (
+      !Number.isSafeInteger(parsed) ||
+      parsed <= 0 ||
+      parsed > 4294967296 ||
+      parsed % 65536 !== 0
+    ) {
+      fail(
+        `--wasm-max-memory must be a positive multiple of 65536 and <= 4294967296, got "${raw}"\n\n${USAGE}`,
+      );
+    }
+    wasmMaxMemory = parsed;
+  }
+
   let nativeLinkInfo: object | undefined;
   let llvmTriple: string | undefined;
   let diagnosticsEnvelope: object | undefined;
@@ -787,6 +809,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values["wasm-import-memory"] || values["import-memory"]
         ? { wasmImportMemory: true }
         : {}),
+      ...(wasmMaxMemory !== undefined ? { wasmMaxMemory } : {}),
       ...(await factsOption(host, values.facts, values["facts-input"])),
       ...(values["require-proofs"] || values.facts !== undefined ? { requireProofs: true } : {}),
       ...(tier !== undefined ? { tier } : {}),

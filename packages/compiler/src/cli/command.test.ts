@@ -85,6 +85,7 @@ const VALUES: Partial<Record<CliOptionName, string>> = {
   "node-islands": "explicit",
   "from-lowered-accept": "compiler",
   define: 'process.env.NODE_ENV="production"',
+  "wasm-max-memory": "67108864",
 };
 
 function spelling(option: CliOptionName): string {

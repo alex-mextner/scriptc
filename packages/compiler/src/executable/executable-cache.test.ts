@@ -1005,6 +1005,10 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
     unkeyed:
       "alias for --wasm-import-memory; freestanding wasm32 builds bypass the native executable cache",
   },
+  "wasm-max-memory": {
+    unkeyed:
+      "--wasm-max-memory applies to freestanding wasm32 builds, which bypass the native executable cache (cacheRoot is null)",
+  },
 };
 
 test("every build and run option is in the cache keys or says why it need not be", async () => {

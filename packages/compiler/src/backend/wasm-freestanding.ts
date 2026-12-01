@@ -222,6 +222,7 @@ export interface LinkFreestandingWasmOptions {
   exports: readonly string[];
   exportInit?: string;
   importMemory?: boolean;
+  maxMemory?: number;
   optimization: NativeOptimization;
   strip?: boolean;
   extraLibraries?: readonly string[];
@@ -255,6 +256,7 @@ export async function linkFreestandingWasm(options: LinkFreestandingWasmOptions)
     ...(options.optimization !== "dev" ? ["--strip-debug"] : []),
     ...(options.strip === true ? ["--strip-all"] : []),
     ...(options.importMemory === true ? ["--import-memory"] : []),
+    ...(options.maxMemory !== undefined ? [`--max-memory=${options.maxMemory}`] : []),
     ...[...exportNames].sort().map((name) => `--export=${name}`),
     options.programObject,
     archivePath,

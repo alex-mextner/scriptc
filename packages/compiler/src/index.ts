@@ -1577,6 +1577,7 @@ async function prepareExecutableInput(
           exports: mod.exportedFunctions ?? [],
           ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
           ...(opts.wasmImportMemory === true ? { importMemory: true } : {}),
+          ...(opts.wasmMaxMemory !== undefined ? { maxMemory: opts.wasmMaxMemory } : {}),
           optimization: opts.optimization ?? "release",
           ...(opts.strip === true ? { strip: true } : {}),
           ...(ffi !== null && ffi.libraries.length > 0 ? { extraLibraries: ffi.libraries } : {}),
@@ -2527,6 +2528,40 @@ async function compileTracked(
       ],
       sourceTexts: new Map(),
     };
+  }
+  if (opts.wasmMaxMemory !== undefined) {
+    if (!isWasmPlatform(buildPlatform)) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            "--wasm-max-memory requires a wasm32 or wasm32-wasi target",
+            entryPath,
+          ),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+    const maxMem = opts.wasmMaxMemory;
+    if (
+      !Number.isSafeInteger(maxMem) ||
+      maxMem <= 0 ||
+      maxMem > 4294967296 ||
+      maxMem % 65536 !== 0
+    ) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            `--wasm-max-memory must be a positive multiple of 65536 and <= 4294967296, got ${String(maxMem)}`,
+            entryPath,
+          ),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
   }
   // wasm32 without the atomics feature lowers thread-local storage to
   // ordinary globals: its object would hold one process instance under the

@@ -26,6 +26,7 @@ export const CLI_OPTIONS = {
   target: { type: "string" },
   "wasm-import-memory": { type: "boolean", default: false },
   "import-memory": { type: "boolean", default: false },
+  "wasm-max-memory": { type: "string" },
   "target-cpu": { type: "string" },
   cpu: { type: "string" },
   "cpu-dispatch": { type: "boolean" },
@@ -340,6 +341,17 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
   "import-memory": {
     entries: [],
     summary: "alias for --wasm-import-memory",
+  },
+  "wasm-max-memory": {
+    entries: [
+      {
+        term: "--wasm-max-memory <bytes>",
+        help: [
+          "wasm32: maximum linear memory size in bytes (positive multiple",
+          "of 65536, <= 4294967296; forwarded to wasm-ld --max-memory)",
+        ],
+      },
+    ],
   },
   "target-cpu": {
     entries: [
@@ -889,6 +901,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "target",
   "wasm-import-memory",
   "import-memory",
+  "wasm-max-memory",
   "target-cpu",
   "cpu",
   "cpu-dispatch",

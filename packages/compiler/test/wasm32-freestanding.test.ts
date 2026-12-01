@@ -27,9 +27,10 @@ async function linkExperimental(dir: string): Promise<void> {
   await symlink(EXPERIMENTAL_PKG, join(scopeDir, "experimental"), "dir");
 }
 
-/** Parse the minimum linear memory page count declared by a .wasm binary's
- * Memory section (id 5) or imported memory entry in the Import section (id 2). */
-function wasmMemoryMinPages(bytes: Uint8Array): number | null {
+/** Parse the minimum and optional maximum linear memory page counts declared by
+ * a .wasm binary's Memory section (id 5) or imported memory entry in the Import
+ * section (id 2). */
+function wasmMemoryLimits(bytes: Uint8Array): { min: number; max: number | null } | null {
   let pos = 8; // skip \0asm + version
   const readU32 = (): number => {
     let result = 0;
@@ -64,8 +65,8 @@ function wasmMemoryMinPages(bytes: Uint8Array): number | null {
         } else if (kind === 2) {
           const flags = bytes[pos++]!;
           const min = readU32();
-          if (flags & 1) readU32();
-          return min;
+          const max = flags & 1 ? readU32() : null;
+          return { min, max };
         } else if (kind === 3) {
           pos += 2; // valtype + mut
         }
@@ -76,13 +77,17 @@ function wasmMemoryMinPages(bytes: Uint8Array): number | null {
       if (count > 0) {
         const flags = bytes[pos++]!;
         const min = readU32();
-        if (flags & 1) readU32();
-        return min;
+        const max = flags & 1 ? readU32() : null;
+        return { min, max };
       }
     }
     pos = end;
   }
   return null;
+}
+
+function wasmMemoryMinPages(bytes: Uint8Array): number | null {
+  return wasmMemoryLimits(bytes)?.min ?? null;
 }
 
 describe("freestanding wasm32 compilation (--target=wasm32 --emit=wasm)", () => {
@@ -568,7 +573,16 @@ export function mulAdd(a: number, b: number, c: number): number {
         reinvoke: () => ({ file: process.execPath, args: [] }),
       };
       const code = await runCli(
-        ["build", "--target=wasm32", "--emit=wasm", "--wasm-import-memory", "-o", outWasm, entry],
+        [
+          "build",
+          "--target=wasm32",
+          "--emit=wasm",
+          "--wasm-import-memory",
+          "--wasm-max-memory=2147483648",
+          "-o",
+          outWasm,
+          entry,
+        ],
         cliHost,
       );
       expect(code).toBe(0);
@@ -578,7 +592,12 @@ export function mulAdd(a: number, b: number, c: number): number {
       expect(WebAssembly.Module.imports(mod)).toEqual([
         { module: "env", name: "memory", kind: "memory" },
       ]);
-      const mem = new WebAssembly.Memory({ initial: 4 });
+      // --wasm-max-memory=2147483648 (2 GiB) -> 32768 pages declared on the imported memory.
+      const limits = wasmMemoryLimits(wasmBytes);
+      expect(limits).not.toBeNull();
+      expect(limits!.max).toBe(32768);
+
+      const mem = new WebAssembly.Memory({ initial: 4, maximum: 32768 });
       const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
       const { mulAdd } = inst.exports as { mulAdd: (a: number, b: number, c: number) => number };
       expect(mulAdd(6, 7, 1)).toBe(43);
@@ -592,7 +611,7 @@ export function mulAdd(a: number, b: number, c: number): number {
 const bytes = await Bun.file(process.argv[1]).bytes();
 const mod = new WebAssembly.Module(bytes);
 const imports = WebAssembly.Module.imports(mod);
-const mem = new WebAssembly.Memory({ initial: 4 });
+const mem = new WebAssembly.Memory({ initial: 4, maximum: 32768 });
 const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
 console.log(JSON.stringify({ imports, result: inst.exports.mulAdd(6, 7, 1) }));
 `,
@@ -605,6 +624,70 @@ console.log(JSON.stringify({ imports, result: inst.exports.mulAdd(6, 7, 1) }));
         expect(parsed.imports).toEqual([{ module: "env", name: "memory", kind: "memory" }]);
         expect(parsed.result).toBe(43);
       }
+
+      // Invalid --wasm-max-memory values are refused cleanly.
+      for (const bad of ["0", "1000", "4295032832", "abc"]) {
+        const badCode = await runCli(
+          [
+            "build",
+            "--target=wasm32",
+            "--emit=wasm",
+            `--wasm-max-memory=${bad}`,
+            "-o",
+            outWasm,
+            entry,
+          ],
+          cliHost,
+        );
+        expect(badCode, bad).not.toBe(0);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("freestanding runtime links String.fromCharCode, JSON.stringify/parse, and en-US number formatting", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-str-json-"));
+    try {
+      const entry = join(dir, "str_json.ts");
+      const outWasm = join(dir, "str_json.wasm");
+      await writeFile(
+        entry,
+        `
+export function testFromCharCodeAndJson(): number {
+  const s = String.fromCharCode(65, 66, 67, 0x20ac);
+  if (s !== "ABC€") return -1;
+  const arr = [72, 105];
+  const spread = String.fromCharCode(...arr);
+  if (spread !== "Hi") return -2;
+  const payload = JSON.stringify({ label: s, count: 42, ok: true });
+  if (payload !== '{"label":"ABC€","count":42,"ok":true}') return -3;
+  const parsed = JSON.parse(payload) as { label: string; count: number; ok: boolean };
+  if (parsed.label !== "ABC€" || parsed.count !== 42 || !parsed.ok) return -4;
+  const formatted = (1234567.5).toLocaleString("en-US");
+  if (formatted !== "1,234,567.5") return -5;
+  return 1;
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const wasmBytes = new Uint8Array(await readFile(outWasm));
+      const mod = new WebAssembly.Module(wasmBytes);
+      expect(WebAssembly.Module.imports(mod)).toEqual([]);
+
+      const inst = new WebAssembly.Instance(mod);
+      const { testFromCharCodeAndJson } = inst.exports as {
+        testFromCharCodeAndJson: () => number;
+      };
+      expect(testFromCharCodeAndJson()).toBe(1);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

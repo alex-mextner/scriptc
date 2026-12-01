@@ -90,6 +90,7 @@ const SAMPLES: Record<string, Json> = {
   libnode: "beside",
   exceptions: "rare",
   target: "wasm32",
+  wasm_max_memory: "67108864",
   target_cpu: "baseline",
   cpu: "baseline",
   profile_generate: join(scratch, "run-%p.profraw"),

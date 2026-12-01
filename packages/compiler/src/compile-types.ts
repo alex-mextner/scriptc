@@ -194,6 +194,11 @@ export interface CompileBaseOptions {
    * `--import-memory`) instead of exporting module-owned memory. Valid only for
    * WebAssembly builds. */
   wasmImportMemory?: boolean;
+  /** Maximum WebAssembly linear memory size in bytes (`--wasm-max-memory <bytes>`,
+   * forwarded as `--max-memory=<bytes>` to `wasm-ld`). Must be a positive
+   * multiple of 65536 and at most 4294967296 (4 GiB). Valid only for
+   * WebAssembly builds. */
+  wasmMaxMemory?: number;
   /** Explicit opt-out allowing unverified `@checkfree` annotations when no
    * facts are given. */
   allowUnverifiedCheckFree?: boolean;

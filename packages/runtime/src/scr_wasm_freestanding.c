@@ -2288,6 +2288,187 @@ ScrArr *scr_set_to_arr_ref(const ScrMap *s, const ScrArrOps *ops) {
   return out;
 }
 
+/* ── String.fromCharCode / String.fromCodePoint ───────────────────────── */
+
+static ScrStr *scr_str_from_units(size_t n, uint32_t (*unit)(void *, size_t), void *src) {
+  if (n == 1) return scr_str_from_char_code_one((double)unit(src, 0));
+  char small[64 * 3 + 1];
+  char *out = n <= 64 ? small : malloc(n * 3 + 1);
+  if (!out) scr_trap("scriptc: out of memory\n");
+  size_t o = 0;
+  for (size_t i = 0; i < n; i++) {
+    uint32_t cp = unit(src, i);
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n) {
+      uint32_t lo = unit(src, i + 1);
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+        i++;
+      }
+    }
+    o += scr_wtf8_put(out + o, cp);
+  }
+  ScrStr *s = scr_str_new(out, o);
+  if (out != small) free(out);
+  return s;
+}
+
+static uint32_t scr_fcc_units_unit(void *src, size_t i) {
+  return scr_to_uint32(((const double *)src)[i]) & 0xFFFFu;
+}
+
+ScrStr *scr_str_from_char_codes(const double *codes, size_t n) {
+  return scr_str_from_units(n, scr_fcc_units_unit, (void *)codes);
+}
+
+static uint32_t scr_fcc_arr_unit(void *src, size_t i) {
+  return scr_to_uint32(scr_arr_get_f64((ScrArr *)src, (double)i)) & 0xFFFFu;
+}
+
+ScrStr *scr_str_from_char_code(ScrArr *codes) {
+  return scr_str_from_units(codes->len, scr_fcc_arr_unit, codes);
+}
+
+static uint32_t scr_fcc_bytes_unit(void *src, size_t i) {
+  return scr_to_uint32(scr_bytes_get((const ScrBytes *)src, (double)i)) & 0xFFFFu;
+}
+
+ScrStr *scr_str_from_char_code_bytes(ScrBytes *codes) {
+  return scr_str_from_units(codes->len, scr_fcc_bytes_unit, codes);
+}
+
+static double scr_fcp_array_value(void *source, size_t i) {
+  return scr_arr_get_number((ScrArr *)source, (double)i);
+}
+
+static double scr_fcp_bytes_value(void *source, size_t i) {
+  return scr_bytes_get((const ScrBytes *)source, (double)i);
+}
+
+static ScrStr *scr_str_from_points(size_t n, double (*value)(void *, size_t), void *source) {
+  for (size_t i = 0; i < n; i++) {
+    double point = value(source, i);
+    if (!isfinite(point) || point < 0 || point > 0x10ffff || trunc(point) != point) {
+      char number[64], message[96];
+      size_t len = scr_f64_to_str(point, number);
+      int size = snprintf(message, sizeof message, "Invalid code point %.*s", (int)len, number);
+      scr_throw_error_msg(SCR_ERR_RANGE, message, (size_t)size);
+      return NULL;
+    }
+  }
+  if (n > (SIZE_MAX - 1) / 4) scr_trap("scriptc: out of memory\n");
+  char *out = malloc(n * 4 + 1);
+  if (!out) scr_trap("scriptc: out of memory\n");
+  size_t offset = 0;
+  for (size_t i = 0; i < n; i++) {
+    uint32_t point = (uint32_t)value(source, i);
+    if (point >= 0xd800 && point <= 0xdbff && i + 1 < n) {
+      uint32_t next = (uint32_t)value(source, i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        point = 0x10000 + ((point - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+      }
+    }
+    offset += scr_wtf8_put(out + offset, point);
+  }
+  ScrStr *result = scr_str_new(out, offset);
+  free(out);
+  return result;
+}
+
+ScrStr *scr_str_from_code_point(ScrArr *codes) {
+  return scr_str_from_points(codes->len, scr_fcp_array_value, codes);
+}
+
+ScrStr *scr_str_from_code_point_bytes(ScrBytes *codes) {
+  return scr_str_from_points(codes->len, scr_fcp_bytes_value, codes);
+}
+
+/* ── Intl.NumberFormat("en-US") ───────────────────────────────────────── */
+
+static bool scr_dec_inc(char *d, int len) {
+  for (int i = len - 1; i >= 0; i--) {
+    if (d[i] != '9') {
+      d[i]++;
+      return false;
+    }
+    d[i] = '0';
+  }
+  d[0] = '1';
+  return true;
+}
+
+ScrStr *scr_intl_num_format_en_us(double x) {
+  if (isnan(x)) return scr_str_new("NaN", 3);
+  if (isinf(x)) {
+    return x < 0 ? scr_str_new("-\xE2\x88\x9E", 4) : scr_str_new("\xE2\x88\x9E", 3);
+  }
+  bool neg = signbit(x) != 0;
+  if (x == 0) return neg ? scr_str_new("-0", 2) : scr_str_new("0", 1);
+  double a = neg ? -x : x;
+
+  char d[18];
+  int n;
+  int k = scr_f64_digits(a, d, &n);
+
+  int keep = n + 3;
+  if (keep < k) {
+    bool up = keep >= 0 && d[keep] >= '5';
+    k = keep < 0 ? 0 : keep;
+    if (up && scr_dec_inc(d, k)) {
+      k = 1;
+      n += 1;
+    } else if (k == 0) {
+      return neg ? scr_str_new("-0", 2) : scr_str_new("0", 1);
+    }
+  }
+
+  char frac[3];
+  int flen = 0;
+  for (int p = 1; p <= 3; p++) {
+    int idx = n + p - 1;
+    frac[flen++] = (idx >= 0 && idx < k) ? d[idx] : '0';
+  }
+  while (flen > 0 && frac[flen - 1] == '0') flen--;
+
+  char out[512];
+  int o = 0;
+  if (neg) out[o++] = '-';
+  if (n <= 0) {
+    out[o++] = '0';
+  } else {
+    for (int i = 0; i < n; i++) {
+      if (i > 0 && (n - i) % 3 == 0) out[o++] = ',';
+      out[o++] = (i < k) ? d[i] : '0';
+    }
+  }
+  if (flen > 0) {
+    out[o++] = '.';
+    memcpy(out + o, frac, (size_t)flen);
+    o += flen;
+  }
+  return scr_str_new(out, (size_t)o);
+}
+
+/* ── freestanding internal archive cross-reference closures ───────────── */
+
+bool scr_exit_frees(void) { return false; }
+void scr_stdout_settle(void) {}
+void scr_lib_session_cleanup(void) {}
+bool scr_dyn_date_instance_is(const ScrDyn *value) {
+  (void)value;
+  return false;
+}
+double scr_dyn_native_date_value(const ScrDyn *value) {
+  (void)value;
+  return (double)NAN;
+}
+
+static ScrDyn *scr_wasm_global_obj = NULL;
+ScrDyn *scr_global_object(void) {
+  if (!scr_wasm_global_obj) scr_wasm_global_obj = scr_dyn_new_obj();
+  return scr_wasm_global_obj;
+}
+
 double scr_perf_now(void) { return 0.0; }
 double scr_date_now(void) { return 0.0; }
 uint64_t scr_hrtime_ns(void) { return 0; }
