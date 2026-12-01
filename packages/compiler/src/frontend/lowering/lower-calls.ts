@@ -1734,7 +1734,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     if (expMember === "pointerSize") {
       if (expr.arguments.nodes.length !== 0)
         lowerer.noLowering(`pointerSize takes no arguments`, expr);
-      return { kind: "intrinsic", name: "experimental.pointerSize", args: [], type: F64, loc };
+      return { kind: "numLit", value: lowerer.targetPointerSize, type: F64, loc };
     }
     if (expMember === "wasmMemorySize") {
       if (expr.arguments.nodes.length !== 0)

@@ -1346,6 +1346,10 @@ export interface LowerOptions {
    * path.delimiter / os.EOL lower as the win32 literals; path.posix and
    * path.win32 keep answering THEIR platform everywhere, like Node's. */
   targetPlatform?: string;
+  /** The architecture the build targets (`"arm64"`, `"x64"`, `"wasm32"`).
+   * Defaults to `"wasm32"` for WebAssembly platforms, otherwise the host
+   * architecture. Used to constant-fold `process.arch` and `pointerSize()`. */
+  targetArch?: string;
   /** `--define` values: %main sets each defined `process.env.NAME` first,
    * and writes to one are refused. */
   define?: Defines | undefined;
@@ -1567,6 +1571,9 @@ export interface LowererMode {
   /** The build's target platform (LowerOptions.targetPlatform — lowerToIr
    * passes it to every pass). Defaults to the host. */
   targetPlatform?: string;
+  /** The build's target architecture (LowerOptions.targetArch — lowerToIr
+   * passes it to every pass). */
+  targetArch?: string;
   /** LowerOptions.define, shared by every pass. */
   define?: Defines | undefined;
   /** LowerOptions.tierMode, shared by every pass. */
@@ -1897,6 +1904,9 @@ function lowerToIrWithIslands(
     phaseLast = now;
   };
   const targetPlatform = options.targetPlatform ?? process.platform;
+  const targetArch =
+    options.targetArch ??
+    (targetPlatform === "wasm32" || targetPlatform === "wasi" ? "wasm32" : process.arch);
   const startupCrash = options.startupCrash ?? null;
   // Modules reachable only through literal import() of the program's own
   // files join the compiled graph here, ONCE, before any
@@ -1997,6 +2007,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       targetPlatform,
+      targetArch,
       define: options.define,
       startupCrash,
       admittedOpinions: options.admittedOpinions,
@@ -2035,6 +2046,7 @@ function lowerToIrWithIslands(
             dependencyJs: options.dependencyJs,
             parameterPropertiesFirst: options.parameterPropertiesFirst,
             targetPlatform,
+            targetArch,
             define: options.define,
             startupCrash,
             admittedOpinions: options.admittedOpinions,
@@ -2173,6 +2185,7 @@ function lowerToIrWithIslands(
             }
           : {}),
         targetPlatform,
+        targetArch,
         define: options.define,
         startupCrash,
         admittedOpinions: options.admittedOpinions,
@@ -2256,6 +2269,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       targetPlatform,
+      targetArch,
       define: options.define,
       startupCrash,
       admittedOpinions: options.admittedOpinions,
@@ -2347,6 +2361,7 @@ function lowerToIrWithIslands(
       ...(dynNodeStreams ? { dynNodeStreams: true } : {}),
       reachable,
       targetPlatform,
+      targetArch,
       define: options.define,
       startupCrash,
       admittedOpinions: options.admittedOpinions,
@@ -2618,6 +2633,7 @@ function lowerToIrWithIslands(
       inlineRequireCycleCalls,
       dynamicImportRejections: options.dynamicImportRejections,
       targetPlatform,
+      targetArch,
       define: options.define,
       ffiImports,
       libraryCallbacks,
@@ -6737,6 +6753,7 @@ export class Lowerer {
     "generalNodeStreams",
     "dynNodeStreams",
     "targetPlatform",
+    "targetArch",
     "define",
     "startupCrash",
     "projectCheckJs",
@@ -7264,7 +7281,17 @@ export class Lowerer {
    * selects the platform-keyed builtin surfaces (builtinModuleFnsOf /
    * builtinModuleConstOf in surfaces.ts). */
   readonly targetPlatform: string;
+  /** The build's target architecture (`"arm64"` | `"x64"` | `"wasm32"`). */
+  readonly targetArch: string;
   readonly define: Defines | undefined;
+  /** Pointer width in bytes for the target (4 on wasm32/wasi, 8 on 64-bit native). */
+  get targetPointerSize(): number {
+    return this.targetArch === "wasm32" ||
+      this.targetPlatform === "wasm32" ||
+      this.targetPlatform === "wasi"
+      ? 4
+      : 8;
+  }
   /** LowererMode.startupCrash — buildMain opens %main with the throw. */
   readonly startupCrash: StartupCrash | null;
   /** The project's tsconfig sets `checkJs`. */
@@ -7944,6 +7971,11 @@ export class Lowerer {
     this.coverageReached = mode.coverageReached ?? false;
     this.startupCrash = mode.startupCrash ?? null;
     this.targetPlatform = mode.targetPlatform ?? process.platform;
+    this.targetArch =
+      mode.targetArch ??
+      (this.targetPlatform === "wasm32" || this.targetPlatform === "wasi"
+        ? "wasm32"
+        : process.arch);
     this.define = mode.define;
     this.tierMode = mode.tierMode ?? "auto";
     this.runtimeOptionalReport = mode.runtimeOptionalReport === true;
@@ -15767,6 +15799,36 @@ export class Lowerer {
       if (folded !== null) {
         module.recordSourcesFolded = folded;
         module.functions = withoutUnreachedFunctions(module, lifted).functions;
+      }
+      // Prune unused outbound FFI declarations (e.g. target-specific FFI calls
+      // that sat inside eliminated dead branches) so neither LLVM IR nor WASM
+      // import tables declare uncalled foreign symbols. Library callback
+      // channels keep their full declared table.
+      if (module.ffiImports !== undefined && !this.libraryCallbacks) {
+        const usedFfi = new Set<string>();
+        for (const fn of module.functions) {
+          everyStmtList(fn.body, {
+            stmt: () => true,
+            expr: (e) => {
+              if (e.kind === "ffiCall") usedFfi.add(e.import);
+              return true;
+            },
+          });
+        }
+        for (const entry of module.ffiImports) {
+          if (
+            usedFfi.has(entry.name) &&
+            typeof entry.returns === "object" &&
+            "borrowedBytes" in entry.returns
+          ) {
+            usedFfi.add(entry.returns.borrowedBytes.releasedBy);
+          }
+        }
+        const kept = module.ffiImports.filter(
+          (entry) => entry.library !== undefined || usedFfi.has(entry.name),
+        );
+        if (kept.length === 0) delete module.ffiImports;
+        else if (kept.length !== module.ffiImports.length) module.ffiImports = kept;
       }
       // A hidden local that a later expression of another statement reads
       // again (a branch reading what its condition saved) is owned by the

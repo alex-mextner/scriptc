@@ -516,13 +516,13 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
   define: {
     entries: [
       {
-        term: "--define <process.env.NAME=value>",
+        term: "--define <NAME=value>",
         help: [
-          "run the executable with the environment variable set to",
-          "the value, a JSON string, whatever its environment holds",
-          "(repeatable): --define='process.env.NODE_ENV=\"production\"'.",
-          "JavaScript if statements it decides compile only their",
-          "taken branch",
+          "define a compile-time constant (repeatable): either an",
+          "identifier NAME=<JSON string|boolean|number> (e.g.",
+          "--define=FEATURE=true, --define='MODE=\"fast\"') or",
+          "process.env.NAME=<JSON string> (e.g. --define='process.env.NODE_ENV=\"production\"').",
+          "Conditions they decide prune their untaken branches at build time",
         ],
       },
     ],

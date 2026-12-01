@@ -5448,8 +5448,10 @@ export function buildMain(lowerer: Lowerer): IrFunction {
   // with the `if` statements the values decided at build time. Set on the
   // main thread before any module runs, so no thread reads the environment meanwhile.
   if (lowerer.define !== undefined) {
-    body.unshift(
-      ...Object.entries(lowerer.define).map(([key, value]): IrStmt => ({
+    const envStmts: IrStmt[] = [];
+    for (const [key, value] of Object.entries(lowerer.define)) {
+      if (!key.startsWith("process.env.") || typeof value !== "string") continue;
+      envStmts.push({
         kind: "exprStmt",
         expr: {
           kind: "libCall",
@@ -5462,8 +5464,9 @@ export function buildMain(lowerer: Lowerer): IrFunction {
           loc,
         },
         loc,
-      })),
-    );
+      });
+    }
+    if (envStmts.length > 0) body.unshift(...envStmts);
   }
   if (lowerer.workerTargets.length > 0) {
     const mainBody = body.splice(0);

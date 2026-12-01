@@ -1,9 +1,13 @@
 import type { IrExpr } from "../../ir/ir.js";
 import * as ts from "../ts7/adapter.js";
 import { withoutParentheses } from "../outer-expressions.js";
+import { definedEnvValue, definedIdentifierValue, type DefineValue } from "../defines.js";
 import { definedValue } from "../define-branches.js";
+import { experimentalImportOf } from "../experimental-import.js";
 import { isWriteTarget } from "./binding-analysis.js";
 import { denotesEnvironment } from "./builtins/environment.js";
+import { erasedGlobalBindingOf } from "./global-object-writes.js";
+import { ambientUndefinedVarSymbolOf } from "./lower-namespaces.js";
 import type { Lowerer } from "./lowerer.js";
 import { unitReuseEnabled } from "./unit-reuse.js";
 
@@ -32,7 +36,7 @@ import { unitReuseEnabled } from "./unit-reuse.js";
  * and then runs the taken arm, and the conditional expression keeps both
  * operands.
  *
- * A `--define`d variable holds its value in every run because the
+ * A `--define`d `process.env.NAME` holds its value in every run because the
  * executable sets it when it starts and a change that names it is a build
  * error (refuseDefinedEnvWrite). A change through a name the build cannot
  * read (`process.env[name] = v`) could be a change of that variable, so in
@@ -44,42 +48,241 @@ import { unitReuseEnabled } from "./unit-reuse.js";
  * lowered, and in a build that reuses lowered units, whose stored units
  * are not lowered again when another declaration gains such a write.
  *
- * A condition is constant when it is `true` or `false`, a `const` binding
- * whose initializer is a constant condition (through imports and
- * re-exports), a comparison `--define` decides (define-branches.ts, the
- * rule the JavaScript `if` statements resolve by), or `!`, `&&` and `||`
- * over those, where the left operand of `&&` and `||` decides the result or
- * both operands are constant. */
+ * In addition to boolean literals and `process.env.NAME` defines, pure
+ * compile-time constants include target constants (`process.arch`,
+ * `process.platform`, `@scriptc/experimental`'s `pointerSize()`), identifier
+ * `--define NAME=VALUE` bindings, `const` bindings initialized from them,
+ * and pure scalar unary/binary/conditional expressions over those values. */
+
+/** The compile-time `--define` value of `id`, or undefined when `id` is not
+ * defined or is shadowed by a non-ambient local, module, or imported binding. */
+export function definedIdentifierAt(lowerer: Lowerer, id: ts.Identifier): DefineValue | undefined {
+  const value = definedIdentifierValue(lowerer.define, id.text);
+  if (value === undefined) return undefined;
+  const parent = id.parent;
+  const rawSym =
+    parent !== undefined && ts.isShorthandPropertyAssignment(parent) && parent.name === id
+      ? lowerer.checker.getShorthandAssignmentValueSymbol(parent)
+      : lowerer.checker.getSymbolAtLocation(id);
+  if (rawSym === undefined) return value;
+  if ((rawSym.flags & ts.SymbolFlags.Alias) !== 0) return undefined;
+  if (ambientUndefinedVarSymbolOf(lowerer, id) !== null || erasedGlobalBindingOf(lowerer, id)) {
+    return value;
+  }
+  return undefined;
+}
 
 /** The value of a constant condition, or null when it needs evaluation. */
 export function constantCondition(lowerer: Lowerer, expr: ts.Expression): boolean | null {
-  return constantValue(lowerer, expr, new Set());
+  const value = constantScalarValue(lowerer, expr, new Set());
+  return value === null ? null : Boolean(value);
 }
 
-function constantValue(lowerer: Lowerer, expr: ts.Expression, seen: Set<ts.Node>): boolean | null {
+/** The compile-time scalar value of `expr` (string, boolean, or finite number),
+ * or null when evaluation must happen at run time. Pure AST evaluation only. */
+export function constantScalarValue(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen: Set<ts.Node> = new Set(),
+): DefineValue | null {
   const e = withoutParentheses(expr);
   if (e.kind === ts.SyntaxKind.TrueKeyword) return true;
   if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
-  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
-    const operand = constantValue(lowerer, e.operand, seen);
-    return operand === null ? null : !operand;
+  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+  if (ts.isNumericLiteral(e)) {
+    const n = Number(e.text);
+    return Number.isFinite(n) ? n : null;
   }
+  const targetConst = targetConstantValue(lowerer, e);
+  if (targetConst !== null) return targetConst;
+  const envConst = definedEnvReadValue(lowerer, e);
+  if (envConst !== null) return envConst;
   if (ts.isIdentifier(e)) {
+    const defined = definedIdentifierAt(lowerer, e);
+    if (defined !== undefined) return defined;
     const initializer = constInitializer(lowerer, e);
     if (initializer === null || seen.has(initializer)) return null;
     seen.add(initializer);
-    return constantValue(lowerer, initializer, seen);
+    const val = constantScalarValue(lowerer, initializer, seen);
+    seen.delete(initializer);
+    return val;
+  }
+  if (ts.isTypeOfExpression(e)) {
+    const operand = constantScalarValue(lowerer, e.expression, seen);
+    return operand === null ? null : typeof operand;
+  }
+  if (ts.isPrefixUnaryExpression(e)) {
+    const operand = constantScalarValue(lowerer, e.operand, seen);
+    if (operand === null) return null;
+    switch (e.operator) {
+      case ts.SyntaxKind.ExclamationToken:
+        return !operand;
+      case ts.SyntaxKind.PlusToken:
+        return typeof operand === "number" ? +operand : null;
+      case ts.SyntaxKind.MinusToken:
+        return typeof operand === "number" && Number.isFinite(-operand) ? -operand : null;
+      case ts.SyntaxKind.TildeToken:
+        return typeof operand === "number" ? ~operand : null;
+      default:
+        return null;
+    }
+  }
+  if (ts.isConditionalExpression(e)) {
+    const cond = constantScalarValue(lowerer, e.condition, seen);
+    if (cond === null) return null;
+    return constantScalarValue(lowerer, cond ? e.whenTrue : e.whenFalse, seen);
   }
   if (!ts.isBinaryExpression(e)) return null;
   const op = e.operatorToken.kind;
   if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
     const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
-    const left = constantValue(lowerer, e.left, seen);
+    const left = constantScalarValue(lowerer, e.left, seen);
     if (left === null) return null;
-    if (left !== isAnd) return left;
-    return constantValue(lowerer, e.right, seen);
+    if (Boolean(left) !== isAnd) return left;
+    return constantScalarValue(lowerer, e.right, seen);
   }
-  return definedCondition(lowerer, e);
+  const left = constantScalarValue(lowerer, e.left, seen);
+  if (left === null) return null;
+  const right = constantScalarValue(lowerer, e.right, seen);
+  if (right === null) return null;
+  switch (op) {
+    case ts.SyntaxKind.EqualsEqualsEqualsToken:
+      return left === right;
+    case ts.SyntaxKind.ExclamationEqualsEqualsToken:
+      return left !== right;
+    case ts.SyntaxKind.EqualsEqualsToken:
+      return typeof left === typeof right ? left === right : null;
+    case ts.SyntaxKind.ExclamationEqualsToken:
+      return typeof left === typeof right ? left !== right : null;
+    case ts.SyntaxKind.LessThanToken:
+      return typeof left === typeof right && (typeof left === "number" || typeof left === "string")
+        ? left < right
+        : null;
+    case ts.SyntaxKind.LessThanEqualsToken:
+      return typeof left === typeof right && (typeof left === "number" || typeof left === "string")
+        ? left <= right
+        : null;
+    case ts.SyntaxKind.GreaterThanToken:
+      return typeof left === typeof right && (typeof left === "number" || typeof left === "string")
+        ? left > right
+        : null;
+    case ts.SyntaxKind.GreaterThanEqualsToken:
+      return typeof left === typeof right && (typeof left === "number" || typeof left === "string")
+        ? left >= right
+        : null;
+    case ts.SyntaxKind.PlusToken:
+      if (typeof left === "number" && typeof right === "number") {
+        const sum = left + right;
+        return Number.isFinite(sum) ? sum : null;
+      }
+      if (typeof left === "string" && typeof right === "string") return left + right;
+      return null;
+    case ts.SyntaxKind.MinusToken:
+      if (typeof left === "number" && typeof right === "number") {
+        const diff = left - right;
+        return Number.isFinite(diff) ? diff : null;
+      }
+      return null;
+    case ts.SyntaxKind.AsteriskToken:
+      if (typeof left === "number" && typeof right === "number") {
+        const prod = left * right;
+        return Number.isFinite(prod) ? prod : null;
+      }
+      return null;
+    case ts.SyntaxKind.SlashToken:
+      if (typeof left === "number" && typeof right === "number" && right !== 0) {
+        const quot = left / right;
+        return Number.isFinite(quot) ? quot : null;
+      }
+      return null;
+    case ts.SyntaxKind.PercentToken:
+      if (typeof left === "number" && typeof right === "number" && right !== 0) {
+        const rem = left % right;
+        return Number.isFinite(rem) ? rem : null;
+      }
+      return null;
+    case ts.SyntaxKind.LessThanLessThanToken:
+      return typeof left === "number" && typeof right === "number" ? left << right : null;
+    case ts.SyntaxKind.GreaterThanGreaterThanToken:
+      return typeof left === "number" && typeof right === "number" ? left >> right : null;
+    case ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken:
+      return typeof left === "number" && typeof right === "number" ? left >>> right : null;
+    case ts.SyntaxKind.BarToken:
+      return typeof left === "number" && typeof right === "number" ? left | right : null;
+    case ts.SyntaxKind.AmpersandToken:
+      return typeof left === "number" && typeof right === "number" ? left & right : null;
+    case ts.SyntaxKind.CaretToken:
+      return typeof left === "number" && typeof right === "number" ? left ^ right : null;
+    default:
+      return null;
+  }
+}
+
+/** Compile-time target constants: `process.arch`, `process.platform`, and
+ * `@scriptc/experimental`'s `pointerSize()`. */
+function targetConstantValue(lowerer: Lowerer, e: ts.Expression): string | number | null {
+  if (ts.isPropertyAccessExpression(e) && e.questionDotToken === undefined) {
+    if (lowerer.isStdlibGlobal(e.expression, "process")) {
+      if (e.name.text === "arch") return lowerer.targetArch;
+      if (e.name.text === "platform") return lowerer.targetPlatform;
+    }
+    return null;
+  }
+  if (ts.isElementAccessExpression(e) && e.questionDotToken === undefined) {
+    const key = withoutParentheses(e.argumentExpression);
+    if (
+      (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) &&
+      lowerer.isStdlibGlobal(e.expression, "process")
+    ) {
+      if (key.text === "arch") return lowerer.targetArch;
+      if (key.text === "platform") return lowerer.targetPlatform;
+    }
+    return null;
+  }
+  if (
+    ts.isCallExpression(e) &&
+    e.questionDotToken === undefined &&
+    e.arguments.nodes.length === 0 &&
+    ts.isIdentifier(e.expression) &&
+    experimentalImportOf(lowerer.program, e.expression) === "pointerSize"
+  ) {
+    return lowerer.targetPointerSize;
+  }
+  return null;
+}
+
+/** The string value of a `--define`d `process.env.NAME` / `process.env["NAME"]`
+ * read, subject to the environment-write and island guards. */
+function definedEnvReadValue(lowerer: Lowerer, e: ts.Expression): string | null {
+  if (lowerer.define === undefined) return null;
+  let name: string | null = null;
+  let envExpr: ts.Expression | null = null;
+  if (ts.isPropertyAccessExpression(e) && e.questionDotToken === undefined) {
+    envExpr = e.expression;
+    name = e.name.text;
+  } else if (ts.isElementAccessExpression(e) && e.questionDotToken === undefined) {
+    const key = withoutParentheses(e.argumentExpression);
+    if (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) {
+      envExpr = e.expression;
+      name = key.text;
+    }
+  }
+  if (name === null || envExpr === null) return null;
+  const env = withoutParentheses(envExpr);
+  if (
+    !ts.isPropertyAccessExpression(env) ||
+    env.questionDotToken !== undefined ||
+    env.name.text !== "env" ||
+    !lowerer.isStdlibGlobal(env.expression, "process")
+  ) {
+    return null;
+  }
+  const value = definedEnvValue(lowerer.define, name);
+  if (value === undefined) return null;
+  if (definedConditionsFollowTheRun(lowerer) || changesEnvironmentByComputedName(lowerer)) {
+    return null;
+  }
+  return value;
 }
 
 /** The initializer of the `const` declaration `ident` reads, or null: a
@@ -221,14 +424,43 @@ function isWritten(access: ts.Expression): boolean {
  *   references the backend checks.
  * A module binding's own `tdz` guard needs pointer storage, which a
  * reference of type bool does not have. */
-export function conditionRunsNothing(lowerer: Lowerer, expr: ts.Expression, cond: IrExpr): boolean {
-  let read = cond;
-  while (read.kind === "unary" && read.op === "!") read = read.operand;
-  if (read.kind === "boolLit") return true;
-  if (read.kind === "varRef") {
-    const id = read.localId;
-    if (read.type.kind !== "bool" || lowerer.cycleInitFlags.has(id)) return false;
-    return lowerer.ctx.locals.find((local) => local.id === id)?.tdz !== true;
+function irRunsNothing(lowerer: Lowerer, e: IrExpr): boolean {
+  switch (e.kind) {
+    case "boolLit":
+    case "numLit":
+    case "strLit":
+    case "unitLit":
+      return true;
+    case "varRef": {
+      const id = e.localId;
+      if (lowerer.cycleInitFlags.has(id)) return false;
+      if (lowerer.ctx.locals.find((local) => local.id === id)?.tdz === true) return false;
+      if (id.startsWith("%g.")) {
+        const global = lowerer.globalsList.find((g) => g.id === id);
+        if (global?.tdz === true || global?.initFlag !== undefined) return false;
+      }
+      return true;
+    }
+    case "unary":
+    case "toBool":
+      return irRunsNothing(lowerer, e.operand);
+    case "bin":
+    case "strEq":
+    case "strCmp":
+    case "logical":
+      return irRunsNothing(lowerer, e.left) && irRunsNothing(lowerer, e.right);
+    case "ternary":
+      return (
+        irRunsNothing(lowerer, e.cond) &&
+        irRunsNothing(lowerer, e.then) &&
+        irRunsNothing(lowerer, e.else_)
+      );
+    default:
+      return false;
   }
+}
+
+export function conditionRunsNothing(lowerer: Lowerer, expr: ts.Expression, cond: IrExpr): boolean {
+  if (irRunsNothing(lowerer, cond)) return true;
   return definedCondition(lowerer, expr) !== null;
 }

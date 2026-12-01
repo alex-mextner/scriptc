@@ -106,8 +106,16 @@ test("--define values must name process.env variables and be JSON strings", asyn
     );
     await refused("--define=process.env.NODE_ENV", "expected <name>=<value>");
     await refused(
-      `--define=__DEV__=false`,
-      "defining '__DEV__' is not supported yet (only process.env.NAME)",
+      `--define=foo.bar=true`,
+      "defining 'foo.bar' is not supported (expected an identifier NAME or process.env.NAME)",
+    );
+    await refused(
+      `--define=__DEV__=not_json`,
+      `__DEV__ value must be a JSON string, boolean, or finite number`,
+    );
+    await refused(
+      `--define=__DEV__={}`,
+      `__DEV__ value must be a JSON string, boolean, or finite number`,
     );
     await expect(
       scriptc([
@@ -119,6 +127,16 @@ test("--define values must name process.env variables and be JSON strings", asyn
         `--define=process.env.NODE_ENV="development"`,
       ]),
     ).rejects.toThrow("--define: process.env.NODE_ENV is defined twice with different values");
+    await expect(
+      scriptc([
+        "build",
+        "main.cjs",
+        "-o",
+        "program",
+        `--define=__DEV__=false`,
+        `--define=__DEV__=true`,
+      ]),
+    ).rejects.toThrow("--define: __DEV__ is defined twice with different values");
     await expect(
       scriptc([
         "build",

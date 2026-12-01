@@ -26,6 +26,7 @@ import {
   usesLoweredProgram,
 } from "../executable/lowered.js";
 import { prepareExecutableModule } from "../executable/prepare.js";
+import { mergeDefines } from "../frontend/defines.js";
 import type { FfiProfile } from "../ffi/ffi-manifest.js";
 import type { BorrowedFrontend, FrontendFactory } from "../frontend/pipeline.js";
 import {
@@ -507,6 +508,24 @@ export function prepareNativeExecutable(
    * cache entry is published): the unchanged-build record stores them. */
   onInputs?: (probes: FrontendInputSnapshot) => void,
 ): NativeExecutableInput | CompileFailure {
+  if (options.defines !== undefined || options.define !== undefined) {
+    try {
+      const merged = mergeDefines(options.define, options.defines);
+      const { defines: _unusedDefines, ...rest } = options;
+      options = {
+        ...rest,
+        ...(merged !== undefined ? { define: merged } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag("SC3002", err instanceof Error ? err.message : String(err), entry),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+  }
   const borrowed = typeof frontend !== "function";
   const factory = typeof frontend === "function" ? frontend : frontend.create;
   if (borrowed) {
@@ -626,6 +645,8 @@ export function prepareNativeExecutable(
           new Map(),
           true,
           cache !== null && unitKey !== null ? nativeUnitStore(cache, unitKey) : null,
+          new Map(),
+          { buildArch: toolchain.target.architecture },
         ),
     );
     if (!prepared.ok) return { prepared, islandModuleData: undefined };
@@ -691,7 +712,9 @@ export function prepareNativeExecutable(
             : {}),
           positionSources: prepared.sourceTexts,
           ...(outputKind === "llvm" ? { sourceOrigins: true } : {}),
-          ...(options.artifactOrigins ? { artifactOrigins: outputKind === "exe" ? "linked" : true } : {}),
+          ...(options.artifactOrigins
+            ? { artifactOrigins: outputKind === "exe" ? "linked" : true }
+            : {}),
           ...(options.fromLowered === undefined
             ? {}
             : { positionSourceLoader: sourceTextLoader() }),

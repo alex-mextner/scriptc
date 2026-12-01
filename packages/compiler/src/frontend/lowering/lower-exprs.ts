@@ -42,6 +42,7 @@ import {
   namedConstructorBox,
 } from "./held-constructors.js";
 import { recordMayKeepSource } from "./record-sources.js";
+import { conditionRunsNothing, constantCondition } from "./constant-conditions.js";
 import { recordStringCall } from "./record-links.js";
 import { nullProtoRecordShape } from "./null-prototype.js";
 import {
@@ -2237,6 +2238,12 @@ export function lowerCondition(lowerer: Lowerer, expr: ts.Expression): IrExpr {
       const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
       const left = lowerer.lowerCondition(e.left);
       if (left.kind === "boolLit" && left.value !== isAnd) return left;
+      const leftConst = constantCondition(lowerer, e.left);
+      if (leftConst !== null && leftConst !== isAnd) {
+        return conditionRunsNothing(lowerer, e.left, left)
+          ? { kind: "boolLit", value: leftConst, type: BOOL, loc: locOf(e) }
+          : left;
+      }
       // The right operand evaluates only when the left already answered
       // (true for &&, false for ||) — aliased-typeof narrows, a tested local (`p && …`) and the
       // locals the right operand reads through a member, element or call (`p !== undefined`,
@@ -2459,6 +2466,12 @@ export function unitEffectStatements(e: IrExpr): IrStmt[] {
 
 export function ensureBool(lowerer: Lowerer, e: IrExpr, node: ts.Expression): IrExpr {
   if (e.type.kind === "bool") return e;
+  if (e.kind === "numLit") {
+    return { kind: "boolLit", value: Boolean(e.value), type: BOOL, loc: e.loc };
+  }
+  if (e.kind === "strLit") {
+    return { kind: "boolLit", value: e.value.length > 0, type: BOOL, loc: e.loc };
+  }
   if (e.type.kind === "f64" || e.type.kind === "string") {
     return { kind: "toBool", operand: e, type: BOOL, loc: e.loc };
   }

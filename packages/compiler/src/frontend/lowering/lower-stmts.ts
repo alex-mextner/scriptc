@@ -999,6 +999,7 @@ export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): Ir
         }
       }
       if (inFunction && isAbruptStatement(stmt)) unreachable = true;
+      else if (inFunction && isConstantConditionAbrupt(lowerer, stmt)) unreachable = true;
       // A guard that always leaves in front of a polyfill of a built-in
       // member (`if (Array.prototype.flat) return;`).
       else if (inFunction && isBuiltinPolyfillEarlyExit(lowerer, stmts, i)) unreachable = true;
@@ -1310,6 +1311,27 @@ function isAbruptStatement(stmt: ts.Statement): boolean {
     ts.isBreakStatement(stmt) ||
     ts.isContinueStatement(stmt)
   );
+}
+
+/** True when `stmt` is a constant-condition `if` whose taken branch ends
+ * abruptly (return/throw/break/continue) and whose untaken branch declares no
+ * hoisted binding, making subsequent statements in the same function
+ * unreachable at compile time. */
+function isConstantConditionAbrupt(lowerer: Lowerer, stmt: ts.Statement): boolean {
+  if (!ts.isIfStatement(stmt)) return false;
+  const decided = constantCondition(lowerer, stmt.expression);
+  if (decided === null) return false;
+  const taken = decided ? stmt.thenStatement : stmt.elseStatement;
+  const untaken = decided ? stmt.elseStatement : stmt.thenStatement;
+  if (untaken !== undefined && declaresHoistedBinding(untaken)) return false;
+  if (taken === undefined) return false;
+  if (isAbruptStatement(taken)) return true;
+  if (ts.isBlock(taken)) {
+    return taken.statements.nodes.some(
+      (s) => isAbruptStatement(s) || isConstantConditionAbrupt(lowerer, s),
+    );
+  }
+  return false;
 }
 
 /** Statements after an abrupt statement in a function body that lowering

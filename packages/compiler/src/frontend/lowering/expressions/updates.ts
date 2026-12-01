@@ -308,6 +308,8 @@ export function lowerPrefixUnary(lowerer: Lowerer, expr: ts.PrefixUnaryExpressio
         ),
         expr.operand,
       );
+      if (operand.kind === "boolLit")
+        return { kind: "boolLit", value: !operand.value, type: BOOL, loc };
       return { kind: "unary", op: "!", operand, type: BOOL, loc };
     }
     case ts.SyntaxKind.TildeToken: {

@@ -1206,6 +1206,8 @@ ScrStr *scr_process_platform(void) {
     scr_platform_str = scr_str_new("linux", 5);
 #elif defined(__wasi__)
     scr_platform_str = scr_str_new("wasi", 4);
+#elif defined(__wasm32__)
+    scr_platform_str = scr_str_new("wasm32", 6);
 #elif defined(_WIN32)
     scr_platform_str = scr_str_new("win32", 5);
 #else

@@ -56,6 +56,7 @@ import { COMMONJS_MODULE_BINDINGS } from "../../builtin-modules.js";
 import { hostGlobalNameOfTypeofOperand } from "../host-globals.js";
 import { undeclaredGlobalTypeof } from "../global-object-names.js";
 import { erasedGlobalBindingOf, programMayWriteGlobalName } from "../global-object-writes.js";
+import { definedIdentifierAt } from "../constant-conditions.js";
 import { staticTypeofAnswer } from "../static-typeof.js";
 import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { builtinNamespaceBoxServes } from "../module-namespace-elements.js";
@@ -416,6 +417,14 @@ function lowerTypeofAnswer(
         type: STRING,
         loc,
       };
+    }
+    // A compile-time `--define NAME=VALUE` binding: `typeof` answers the
+    // defined literal's type directly at build time.
+    {
+      const defined = definedIdentifierAt(lowerer, tested);
+      if (defined !== undefined) {
+        return { kind: "strLit", value: typeof defined, type: STRING, loc };
+      }
     }
     // A global binding the program declares and TypeScript erases: when
     // the program may have written the name on the global object, the

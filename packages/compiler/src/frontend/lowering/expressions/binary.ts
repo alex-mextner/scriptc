@@ -3334,7 +3334,14 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
             : op === ts.SyntaxKind.GreaterThanToken
               ? ">"
               : ">=";
-      if (bothNum)
+      if (bothNum) {
+        if (arithmeticLeft.kind === "numLit" && arithmeticRight.kind === "numLit") {
+          const l = arithmeticLeft.value;
+          const r = arithmeticRight.value;
+          const value =
+            cmpOp === "<" ? l < r : cmpOp === "<=" ? l <= r : cmpOp === ">" ? l > r : l >= r;
+          return { kind: "boolLit", value, type: BOOL, loc };
+        }
         return {
           kind: "bin",
           op: cmpOp,
@@ -3343,7 +3350,17 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
           type: BOOL,
           loc,
         };
-      if (bothStr) return { kind: "strCmp", op: cmpOp, left, right, type: BOOL, loc };
+      }
+      if (bothStr) {
+        if (left.kind === "strLit" && right.kind === "strLit") {
+          const l = left.value;
+          const r = right.value;
+          const value =
+            cmpOp === "<" ? l < r : cmpOp === "<=" ? l <= r : cmpOp === ">" ? l > r : l >= r;
+          return { kind: "boolLit", value, type: BOOL, loc };
+        }
+        return { kind: "strCmp", op: cmpOp, left, right, type: BOOL, loc };
+      }
       // Dates compare by time value, the number hint of ToPrimitive. Both
       // operands evaluate before either converts, so a right operand that
       // mutates the left Date (`a < (a.setTime(t), b)`) is seen: with such
@@ -3451,8 +3468,17 @@ export function lowerStrictEquality(
   const bothStr = left.type.kind === "string" && right.type.kind === "string";
   const indexed = tryLowerIndexedComparison(lowerer, left, right, negated, loc);
   if (indexed) return indexed;
-  if (plainBothNum)
+  if (plainBothNum) {
+    if (left.kind === "numLit" && right.kind === "numLit") {
+      return {
+        kind: "boolLit",
+        value: (left.value === right.value) !== negated,
+        type: BOOL,
+        loc,
+      };
+    }
     return { kind: "bin", op: negated ? "!==" : "===", left, right, type: BOOL, loc };
+  }
   if (bothStr) {
     if (left.kind === "strLit" && right.kind === "strLit")
       return {
@@ -3466,6 +3492,14 @@ export function lowerStrictEquality(
   // bool === bool: a plain value compare (the config-drift checks'
   // `desired.lanMode !== actual.lanMode` shape).
   if (left.type.kind === "bool" && right.type.kind === "bool") {
+    if (left.kind === "boolLit" && right.kind === "boolLit") {
+      return {
+        kind: "boolLit",
+        value: (left.value === right.value) !== negated,
+        type: BOOL,
+        loc,
+      };
+    }
     return { kind: "bin", op: negated ? "!==" : "===", left, right, type: BOOL, loc };
   }
   const unitTest = lowerer.lowerUnitComparison(left, right, negated, loc);

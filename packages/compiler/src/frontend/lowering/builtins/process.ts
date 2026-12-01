@@ -1279,9 +1279,9 @@ export function processDataMemberValue(
     case "argv":
       return { kind: "libCall", fn: "process.argv", args: [], type: arrayOf(STRING), loc };
     case "platform":
-      return { kind: "libCall", fn: "process.platform", args: [], type: STRING, loc };
+      return { kind: "strLit", value: lowerer.targetPlatform, type: STRING, loc };
     case "arch":
-      return { kind: "libCall", fn: "process.arch", args: [], type: STRING, loc };
+      return { kind: "strLit", value: lowerer.targetArch, type: STRING, loc };
     case "pid":
       return { kind: "libCall", fn: "process.pid", args: [], type: F64, loc };
     case "execPath":
@@ -1678,13 +1678,12 @@ export function lowerProcessProperty(
     return { kind: "libCall", fn: "process.exiting", args: [], type: BOOL, loc };
   }
   if (member === "platform") {
-    return { kind: "libCall", fn: "process.platform", args: [], type: STRING, loc };
+    return { kind: "strLit", value: lowerer.targetPlatform, type: STRING, loc };
   }
   // process.arch: the compiled binary's OWN architecture ("arm64",
-  // "x64") — the same answer Node gives for its own build on the same
-  // machine.
+  // "x64", "wasm32") — constant-folded at build time.
   if (member === "arch") {
-    return { kind: "libCall", fn: "process.arch", args: [], type: STRING, loc };
+    return { kind: "strLit", value: lowerer.targetArch, type: STRING, loc };
   }
   if (member === "pid") {
     return { kind: "libCall", fn: "process.pid", args: [], type: F64, loc };

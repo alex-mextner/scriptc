@@ -97,6 +97,7 @@ import {
 } from "../lower-namespaces.js";
 import { lowerFunduleMemberRead } from "../lower-fundule.js";
 import { erasedGlobalBindingOf, programMayWriteGlobalName } from "../global-object-writes.js";
+import { definedIdentifierAt } from "../constant-conditions.js";
 import {
   blockedBindingUseDiag,
   unsupportedDiag,
@@ -1258,6 +1259,43 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
           : expr.text === "eval"
             ? "code-from-string"
             : undefined,
+      );
+    }
+  }
+  // A compile-time `--define NAME=VALUE` binding: folds directly to a literal
+  // wherever `NAME` is an ambient declaration or an undeclared global (never
+  // shadowing local, module, or imported implementation bindings).
+  {
+    const defined = definedIdentifierAt(lowerer, expr);
+    if (defined !== undefined) {
+      const lit: IrExpr =
+        typeof defined === "boolean"
+          ? { kind: "boolLit", value: defined, type: BOOL, loc }
+          : typeof defined === "number"
+            ? { kind: "numLit", value: defined, type: F64, loc }
+            : { kind: "strLit", value: defined, type: STRING, loc };
+      const declared = lowerer.mapTypeOf(lowerer.typeOf(expr));
+      if (declared === null || typeEquals(declared, lit.type)) return lit;
+      if (declared.kind === "dyn") {
+        return { kind: "dynFrom", value: lit, type: DYN, loc };
+      }
+      if (declared.kind === "union") {
+        const tag = lowerer.armTag(declared.unionId, lit.type);
+        if (tag >= 0) {
+          return {
+            kind: "unionWrap",
+            unionId: declared.unionId,
+            tag,
+            value: lit,
+            type: declared,
+            loc,
+          };
+        }
+      }
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        `--define ${expr.text}=${JSON.stringify(defined)} does not match declared type '${lowerer.fmt(declared)}'`,
       );
     }
   }

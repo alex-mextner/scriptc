@@ -11,6 +11,7 @@ import {
   ambientUndefinedFnSymbolOf,
   ambientUndefinedVarSymbolOf,
 } from "./lower-namespaces.js";
+import { definedIdentifierAt } from "./constant-conditions.js";
 
 /** The answer `typeof <operand>` gives without evaluating anything, for
  * the global-detection idioms (`typeof window < "u"`, `typeof global !==
@@ -25,6 +26,8 @@ export function staticTypeofAnswer(lowerer: Lowerer, operand: ts.Expression): st
   let e = operand;
   while (ts.isParenthesizedExpression(e)) e = e.expression;
   if (!ts.isIdentifier(e)) return null;
+  const defined = definedIdentifierAt(lowerer, e);
+  if (defined !== undefined) return typeof defined;
   if (hostGlobalNameOfIdentifier(lowerer, e) !== null) return "function";
   // The exports object of a CommonJS module is a value, read where it is
   // tested (cjs-exports-object.ts), not an undeclared name.

@@ -227,6 +227,7 @@ interface RoundRetry {
 export interface PrepareRoundOptions {
   reuseFirstLoad?: boolean;
   foldFenceGrowth?: boolean;
+  buildArch?: string;
 }
 
 /** What every island round of one compile shares. */
@@ -235,6 +236,7 @@ interface PrepareInputs {
   opts: CompileRequestOptions;
   ffi: FfiProfile | null;
   buildPlatform: string;
+  buildArch: string | undefined;
   createFrontend: FrontendFactory;
   timing: CompilationTiming;
   /** Whether the island decision reads the detector's scan. */
@@ -313,6 +315,7 @@ function prepareRounds(
     opts,
     ffi,
     buildPlatform,
+    buildArch: roundOptions.buildArch,
     createFrontend,
     timing,
     islandScan: loadPolicy.mode !== "off" || packageMarks.length > 0,
@@ -412,8 +415,17 @@ function prepareRound(
   inputs: PrepareInputs,
   request: RoundRequest,
 ): RoundOutcome {
-  const { entryPath, opts, createFrontend, timing, islandScan, packageMarks, buildPlatform, ffi } =
-    inputs;
+  const {
+    entryPath,
+    opts,
+    createFrontend,
+    timing,
+    islandScan,
+    packageMarks,
+    buildPlatform,
+    buildArch,
+    ffi,
+  } = inputs;
   const { islands: lowerIslands, modules: lowerModules, retryFences, unitStore } = request;
   const round = state.round++;
   traceIslandRound(
@@ -678,6 +690,7 @@ function prepareRound(
             );
           },
           targetPlatform: buildPlatform,
+          ...(buildArch !== undefined ? { targetArch: buildArch } : {}),
           ...(ffi !== null ? { ffiImports: ffi.functions } : {}),
           ...(opts.tier !== undefined ? { tierMode: opts.tier } : {}),
           ...(unitStore !== null ? { unitStore } : {}),

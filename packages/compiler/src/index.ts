@@ -108,6 +108,8 @@ import {
   configuredTargetPlatform,
   type NativeArtifactDependency,
 } from "./backend/native-toolchain.js";
+import { configuredTargetArch } from "./backend/target-platform.js";
+import { mergeDefines } from "./frontend/defines.js";
 import { buildCacheRoot, prepareBuildCacheRoot, pruneBuildCache } from "./backend/build-cache.js";
 import {
   CcCompileError,
@@ -502,12 +504,24 @@ export function sourceTargetPlatform(env: NodeJS.ProcessEnv = process.env): stri
 }
 
 export function analyze(entryPath: string, opts: AnalyzeOptions = {}): AnalyzeResult {
+  const mergedDefine = mergeDefines(opts.define, opts.defines);
+  const { defines: _unusedDefines, ...optsWithoutDefines } = opts;
+  const effectiveOpts: AnalyzeOptions =
+    opts.defines !== undefined
+      ? { ...optsWithoutDefines, ...(mergedDefine !== undefined ? { define: mergedDefine } : {}) }
+      : opts;
   // One scope for the whole analysis: its island reload and retry lowerings
   // load the program again, and they reuse the checker that answered the
   // first load instead of starting a cold one.
   const services = beginCompileServices();
   try {
-    return analyzeWithFrontend(entryPath, opts, buildTargetPlatform(), nodeFrontend);
+    return analyzeWithFrontend(
+      entryPath,
+      effectiveOpts,
+      buildTargetPlatform(),
+      nodeFrontend,
+      configuredTargetArch(),
+    );
   } finally {
     endCompileServices(services);
   }
@@ -521,21 +535,27 @@ export async function analyzeCached(
   opts: AnalyzeOptions = {},
 ): Promise<AnalyzeResult> {
   entryPath = resolve(entryPath);
+  const mergedDefine = mergeDefines(opts.define, opts.defines);
+  const { defines: _unusedDefines, ...optsWithoutDefines } = opts;
+  const effectiveOpts: AnalyzeOptions =
+    opts.defines !== undefined
+      ? { ...optsWithoutDefines, ...(mergedDefine !== undefined ? { define: mergedDefine } : {}) }
+      : opts;
   const root = await prepareBuildCacheRoot(buildCacheRoot());
-  if (root === null || provenanceSources() !== null) return analyze(entryPath, opts);
+  if (root === null || provenanceSources() !== null) return analyze(entryPath, effectiveOpts);
   const directory = join(root, "coverage-v1");
   const implementation = await coverageCompilerIdentity(directory);
-  if (implementation === null) return analyze(entryPath, opts);
+  if (implementation === null) return analyze(entryPath, effectiveOpts);
   const { result, outcome } = analyzeWithVerdictCache(
     entryPath,
-    opts,
+    effectiveOpts,
     {
       store: fileVerdictStore(directory),
       identity: implementation.digest,
       platform: buildTargetPlatform(),
       semanticReplay: commentOnlyReplay,
     },
-    () => analyze(entryPath, opts),
+    () => analyze(entryPath, effectiveOpts),
   );
   if (process.env["SCRIPTC_TIMING"] === "1") {
     process.stderr.write(`scriptc coverage cache ${JSON.stringify({ outcome })}\n`);
@@ -614,6 +634,24 @@ export async function compile(
   entryPath: string,
   opts: CompileRequestOptions,
 ): Promise<CompileRequestResult> {
+  if (opts.defines !== undefined || opts.define !== undefined) {
+    try {
+      const merged = mergeDefines(opts.define, opts.defines);
+      const { defines: _unusedDefines, ...rest } = opts;
+      opts = {
+        ...rest,
+        ...(merged !== undefined ? { define: merged } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag("SC3002", err instanceof Error ? err.message : String(err), entryPath),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+  }
   clearCompileSessionCaches();
   // `shapeOverlay` reaches the frontend (and its child process) through
   // the environment the overlay reads.
@@ -1304,6 +1342,7 @@ async function prepareExecutableInput(
     outputKind === "wasm" || (outputKind === "exe" && buildPlatform === "wasm32");
   const prepareOpts =
     freestandingWasm && opts.keepExports !== true ? { ...opts, keepExports: true } : opts;
+  const buildArch = objectTarget?.architecture ?? configuredTargetArch();
   const frontend = (): PreparedExecutableModule | CompileFailure => {
     const services = beginCompileServices();
     try {
@@ -1317,6 +1356,8 @@ async function prepareExecutableInput(
         new Map(),
         true,
         unitStore,
+        new Map(),
+        { buildArch },
       );
     } finally {
       endCompileServices(services);
@@ -3574,6 +3615,7 @@ async function compileLibraryTracked(
     timing,
     proofs,
     ffi.imports,
+    configuredTargetArch(),
   );
   if (!prepared.ok) return prepared;
   const { mod, sourceTexts, sidecarJson } = prepared;

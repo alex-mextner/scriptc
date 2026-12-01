@@ -156,6 +156,7 @@ import {
 } from "../../ir/int32-slots.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
+import { pruneUnreadPureGlobals } from "../../ir/dead-globals.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
 import { freezeInitOnlyGlobals } from "../../ir/init-only-globals.js";
 import { hoistFinalFieldReads } from "../../ir/field-values.js";
@@ -912,9 +913,14 @@ interface PreparedModule {
 function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedModule {
   // Facts are keyed by node identity: emit the same module whether it was
   // lowered in memory or read back from its serialized form.
+  // Prune unread pure module globals before rolling literal tables so large
+  // dead tables (for example, tables only referenced from eliminated branches)
+  // neither build init loops nor emit static data.
+  const unshared = unshareNodes(input);
+  const pruned = options.debugSources !== undefined ? unshared : pruneUnreadPureGlobals(unshared);
   // Large literals build their rows in loops first: every later pass and
   // the emitter then see the loop, not thousands of row expressions.
-  const rolled = rollLiteralTables(unshareNodes(input));
+  const rolled = rollLiteralTables(pruned);
   // Each proof selectInt32Arrays asks for analyzes a marked module; the
   // emitter of the module it returns reuses the last one. A proof that
   // revised functions analyzed the module of the functions it ended with.

@@ -26,16 +26,33 @@ import * as ts from "./ts7/syntax.js";
 import { tokenStartOfNode } from "./ts7/node-functions.js";
 import { countDeclarations } from "./npm-static-bundled-chunks.js";
 import { withoutParentheses } from "./outer-expressions.js";
-import { definedEnvValue, type Defines } from "./defines.js";
+import {
+  definedEnvValue,
+  definedIdentifierValue,
+  isProcessEnvDefineKey,
+  type Defines,
+  type DefineValue,
+} from "./defines.js";
 
 /** True when the text may read a defined variable (a cheap probe). */
 export function mayReadDefine(source: string, defines: Defines): boolean {
-  return Object.keys(defines).some((key) => source.includes(key.slice("process.env.".length)));
+  return Object.keys(defines).some((key) =>
+    source.includes(isProcessEnvDefineKey(key) ? key.slice("process.env.".length) : key),
+  );
 }
 
 /** The module text with each decided `if` resolved, or null when none is. */
 export function resolveDefinedBranches(sf: ts.SourceFile, defines: Defines): string | null {
-  if (countDeclarations(sf, "process") > 0 || importsBinding(sf, "process")) return null;
+  const processShadowed = countDeclarations(sf, "process") > 0 || importsBinding(sf, "process");
+  const active: Record<string, DefineValue> = {};
+  for (const [key, value] of Object.entries(defines)) {
+    if (isProcessEnvDefineKey(key)) {
+      if (!processShadowed) active[key] = value;
+    } else if (countDeclarations(sf, key) === 0 && !importsBinding(sf, key)) {
+      active[key] = value;
+    }
+  }
+  if (Object.keys(active).length === 0) return null;
   const edits: { start: number; end: number; text: string }[] = [];
   const replace = (start: number, end: number, text: string): void => {
     edits.push({ start, end, text });
@@ -46,10 +63,11 @@ export function resolveDefinedBranches(sf: ts.SourceFile, defines: Defines): str
   const visit = (n: ts.Node): "skip" | undefined => {
     if (!ts.isIfStatement(n) || !(isStatementList(n.parent) || inStatementList.has(n)))
       return undefined;
-    const taken = staticValue(n.expression, defines);
+    const taken = staticValue(n.expression, active);
     if (taken === null) return undefined;
-    const live = taken ? n.thenStatement : n.elseStatement;
-    const dead = taken ? n.elseStatement : n.thenStatement;
+    const truthy = Boolean(taken);
+    const live = truthy ? n.thenStatement : n.elseStatement;
+    const dead = truthy ? n.elseStatement : n.thenStatement;
     if (dead !== undefined && declaresFunction(dead)) return undefined;
     const hoisted = dead === undefined ? [] : varNames(dead);
     const ending = hoisted.length === 0 ? ";" : `;var ${hoisted.join(", ")};`;
@@ -62,7 +80,7 @@ export function resolveDefinedBranches(sf: ts.SourceFile, defines: Defines): str
     const liveStart = tokenStartOfNode(live);
     const bodyStart = unwrap ? liveStart + 1 : liveStart;
     const bodyEnd = unwrap ? live.end - 1 : live.end;
-    if (taken) {
+    if (truthy) {
       replace(start, bodyStart, ";");
       if (bodyEnd < n.end) replace(bodyEnd, n.end, ending);
     } else {
@@ -114,19 +132,36 @@ function importsBinding(sf: ts.SourceFile, name: string): boolean {
 /** The value of a condition `--define` decides, or null: the rule the
  * resolved `if` statements above and the conditions of TypeScript sources
  * (lowering/constant-conditions.ts) share. */
-export function definedValue(expr: ts.Expression, defines: Defines): string | boolean | null {
+export function definedValue(expr: ts.Expression, defines: Defines): DefineValue | null {
   return staticValue(expr, defines);
 }
 
 /** The value of a condition operand `--define` decides, or null. */
-function staticValue(expr: ts.Expression, defines: Defines): string | boolean | null {
+function staticValue(expr: ts.Expression, defines: Defines): DefineValue | null {
   const e = withoutParentheses(expr);
+  if (e.kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
   if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+  if (ts.isNumericLiteral(e)) {
+    const n = Number(e.text);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (ts.isIdentifier(e)) {
+    const defined = definedIdentifierValue(defines, e.text);
+    return defined !== undefined ? defined : null;
+  }
   const name = envReadName(e);
   if (name !== null) return definedEnvValue(defines, name) ?? null;
-  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
-    const operand = staticValue(e.operand, defines);
-    return operand === null ? null : !operand;
+  if (ts.isPrefixUnaryExpression(e)) {
+    if (e.operator === ts.SyntaxKind.ExclamationToken) {
+      const operand = staticValue(e.operand, defines);
+      return operand === null ? null : !operand;
+    }
+    if (e.operator === ts.SyntaxKind.MinusToken) {
+      const operand = staticValue(e.operand, defines);
+      return typeof operand === "number" && Number.isFinite(-operand) ? -operand : null;
+    }
+    return null;
   }
   if (!ts.isBinaryExpression(e)) return null;
   const left = staticValue(e.left, defines);
@@ -147,6 +182,14 @@ function staticValue(expr: ts.Expression, defines: Defines): string | boolean | 
     case ts.SyntaxKind.ExclamationEqualsEqualsToken:
     case ts.SyntaxKind.ExclamationEqualsToken:
       return left !== right;
+    case ts.SyntaxKind.LessThanToken:
+      return typeof left === "number" || typeof left === "string" ? left < right : null;
+    case ts.SyntaxKind.LessThanEqualsToken:
+      return typeof left === "number" || typeof left === "string" ? left <= right : null;
+    case ts.SyntaxKind.GreaterThanToken:
+      return typeof left === "number" || typeof left === "string" ? left > right : null;
+    case ts.SyntaxKind.GreaterThanEqualsToken:
+      return typeof left === "number" || typeof left === "string" ? left >= right : null;
     default:
       return null;
   }

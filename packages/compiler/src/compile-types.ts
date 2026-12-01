@@ -118,11 +118,14 @@ export interface CompileBaseOptions {
 
   /** Eligible packages compile automatically. Explicit names override automatic selection heuristics. */
   npmStatic?: readonly string[] | "auto";
-  /** `--define`: the executable sets each defined `process.env.NAME` when
-   * it starts, whatever its environment holds, and JavaScript `if`
-   * statements the values decide compile only their taken branches (the
-   * untaken branches' modules never load). */
+  /** `--define`: compile-time constant definitions. `process.env.NAME` (string)
+   * sets the environment variable when the executable starts and resolves
+   * conditions that read it at build time; plain identifier keys `NAME`
+   * (string, boolean, or finite number) fold directly into constant literals
+   * and prune untaken branches before lowering. */
   define?: Defines;
+  /** Alias for `define`: compile-time constant definitions (`KEY -> string | boolean | number`). */
+  defines?: Defines;
   /** Shape inference's typed overlay for opted-in packages' JavaScript.
    * True enables it, false disables it (`--no-shape-overlay`); unset
    * follows SCRIPTC_SHAPE_OVERLAY. A package opts out with
@@ -343,6 +346,8 @@ export interface AnalyzeOptions {
   npmStatic?: readonly string[] | "auto";
   /** `--define` (see CompileBaseOptions.define). */
   define?: Defines;
+  /** Alias for `define` (see CompileBaseOptions.defines). */
+  defines?: Defines;
   /** Analyze with the outbound native bindings from this FFI manifest. */
   ffiProfilePath?: string;
   /** Coverage-only external host type surfaces: exact bare module

@@ -39,7 +39,12 @@ import { resolveOutputOptions } from "./output-options.js";
 import { selectOutputPaths } from "./paths.js";
 import { serveMcp } from "./mcp.js";
 import { CLI_OPTIONS, firstUnacceptedOption, USAGE } from "./usage.js";
-import type { Defines } from "../frontend/defines.js";
+import {
+  isIdentifierDefineKey,
+  isProcessEnvDefineKey,
+  type Defines,
+  type DefineValue,
+} from "../frontend/defines.js";
 
 /* The exit discipline: NEVER process.exit() after writing output. stdout/
  * stderr to a PIPE are async streams — process.exit() drops whatever libuv
@@ -91,30 +96,48 @@ async function factsOption(
   return { facts };
 }
 
-/** `--define` arguments: `process.env.NAME=<JSON string>`. */
+/** `--define` arguments: `process.env.NAME=<JSON string>` or
+ * `NAME=<JSON string | boolean | finite number>`. */
 function parseDefines(args: readonly string[]): Defines | undefined {
   if (args.length === 0) return undefined;
-  const define: Record<string, string> = {};
+  const define: Record<string, DefineValue> = {};
   for (const arg of args) {
     const at = arg.indexOf("=");
     if (at < 0) fail(`--define=${arg}: expected <name>=<value>`);
     const key = arg.slice(0, at);
     const text = arg.slice(at + 1);
-    if (!/^process\.env\.[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-      fail(`--define=${arg}: defining '${key}' is not supported yet (only process.env.NAME)`);
-    }
-    let value: unknown;
-    try {
-      value = JSON.parse(text);
-    } catch {
-      value = undefined;
-    }
-    if (typeof value !== "string") {
+    const isEnv = isProcessEnvDefineKey(key);
+    if (!isEnv && !isIdentifierDefineKey(key)) {
       fail(
-        `--define=${arg}: ${key} is a string, so its value must be a JSON string: --define='${key}=${JSON.stringify(text)}'`,
+        `--define=${arg}: defining '${key}' is not supported (expected an identifier NAME or process.env.NAME)`,
       );
     }
-    if (define[key] !== undefined && define[key] !== value) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = undefined;
+    }
+    let value: DefineValue;
+    if (isEnv) {
+      if (typeof parsed !== "string") {
+        fail(
+          `--define=${arg}: ${key} is a string, so its value must be a JSON string: --define='${key}=${JSON.stringify(text)}'`,
+        );
+      }
+      value = parsed;
+    } else if (
+      typeof parsed === "string" ||
+      typeof parsed === "boolean" ||
+      (typeof parsed === "number" && Number.isFinite(parsed))
+    ) {
+      value = parsed;
+    } else {
+      fail(
+        `--define=${arg}: ${key} value must be a JSON string, boolean, or finite number (for a string, quote it: --define='${key}=${JSON.stringify(text)}')`,
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(define, key) && define[key] !== value) {
       fail(`--define: ${key} is defined twice with different values`);
     }
     define[key] = value;

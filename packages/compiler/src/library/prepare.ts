@@ -604,6 +604,7 @@ export function prepareLibrary(
   timing: (phase: string, detail?: Record<string, unknown>) => void = () => {},
   proofs?: ProofCheckOptions,
   staticImports?: readonly IrFfiImport[],
+  buildArch?: string,
 ): PreparedLibrary | CompileFailure {
   const entryPath = profile.entry;
   // Library and executable graphs share automatic package eligibility.
@@ -694,6 +695,7 @@ export function prepareLibrary(
     try {
       lowered = fe.lower({
         targetPlatform: buildPlatform,
+        ...(buildArch !== undefined ? { targetArch: buildArch } : {}),
         // Library artifacts are static-tier only (two-tier design I2).
         tierMode: "static-only",
         ...(ffiImports.length > 0 ? { ffiImports } : {}),

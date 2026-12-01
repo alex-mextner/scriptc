@@ -55,6 +55,29 @@ export function isWasmPlatform(platform: string): boolean {
   return platform === "wasi" || platform === "wasm32";
 }
 
+/** The canonical architecture name (`"arm64"`, `"x64"`, `"wasm32"`) selected by
+ * `SCRIPTC_TARGET`, or `hostArch` when targeting the host. Pure string
+ * inspection matching `NativeTargetSpec.architecture` and `process.arch`. */
+export function configuredTargetArch(
+  env: NodeJS.ProcessEnv = process.env,
+  hostArch: string = process.arch,
+): string {
+  const target = env["SCRIPTC_TARGET"] ?? "";
+  if (target === "") return hostArch;
+  if (
+    target === "wasm32" ||
+    target === "wasm32-unknown-unknown" ||
+    target === "wasm32-freestanding" ||
+    target === "wasm32-wasi" ||
+    target === "wasm32-unknown-wasi"
+  ) {
+    return "wasm32";
+  }
+  if (target.startsWith("aarch64-") || target.startsWith("arm64-")) return "arm64";
+  if (target.startsWith("x86_64-") || target.startsWith("x64-")) return "x64";
+  return hostArch;
+}
+
 export function configuredTargetPlatform(
   env: NodeJS.ProcessEnv = process.env,
   hostPlatform: NodeJS.Platform = process.platform,
