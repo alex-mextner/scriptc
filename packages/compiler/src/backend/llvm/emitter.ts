@@ -9017,6 +9017,22 @@ export class LlEmitter {
       });
       return;
     }
+    if (
+      e.kind === "seqExpr" &&
+      e.result.kind === "bytesIntrinsic" &&
+      (e.result.method === "fillElem" || e.result.method === "fillNum")
+    ) {
+      const fill = e.result;
+      this.emitSequence(() => {
+        for (const s of e.stmts) this.emitStmt(s);
+        emitBytesIntrinsic(this, fill, true);
+      });
+      return;
+    }
+    if (e.kind === "bytesIntrinsic" && (e.method === "fillElem" || e.method === "fillNum")) {
+      emitBytesIntrinsic(this, e, true);
+      return;
+    }
     if (e.kind === "dynInvoke" && e.calleeNameValue === undefined) {
       emitDynamicExpr(this, e, true);
       return;

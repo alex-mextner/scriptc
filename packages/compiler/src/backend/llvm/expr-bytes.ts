@@ -860,9 +860,273 @@ function emitScopedBytesSet(
   B.startBlock(done);
 }
 
+/** Clamp a TypedArray relative index (ToIntegerOrInfinity, negatives from end,
+ * clamped to `[0, len]`) to `host.sizeType`, matching `scr_bytes_rel_index`. */
+function emitBytesRelIndex(
+  host: LlvmEmitterContext,
+  idxExpr: IrExpr | undefined,
+  idxVal: LlValue | undefined,
+  lenSize: string,
+  defaultToLen: boolean,
+): string {
+  const B = host.B;
+  const sizeTy = host.sizeType;
+  if (idxVal === undefined) return defaultToLen ? lenSize : "0";
+  const narrow = (v64: string): string => {
+    if (sizeTy === "i64") return v64;
+    const t = B.tmp();
+    B.line(`${t} = trunc i64 ${v64} to ${sizeTy}`);
+    return t;
+  };
+  const len64 =
+    sizeTy === "i64"
+      ? lenSize
+      : (() => {
+          const t = B.tmp();
+          B.line(`${t} = zext ${sizeTy} ${lenSize} to i64`);
+          return t;
+        })();
+
+  if (idxExpr?.kind === "numLit") {
+    const v = idxExpr.value;
+    if (Number.isNaN(v) || v === 0 || v === -Infinity) return "0";
+    if (v === Infinity) return lenSize;
+    const tr = Math.trunc(v);
+    if (tr === 0) return "0";
+    if (Number.isSafeInteger(tr)) {
+      if (tr > 0) {
+        if (sizeTy === "i32" && tr > 0xffffffff) return lenSize;
+        const gt = B.tmp();
+        const out = B.tmp();
+        B.line(`${gt} = icmp ugt ${sizeTy} ${lenSize}, ${tr}`);
+        B.line(`${out} = select i1 ${gt}, ${sizeTy} ${tr}, ${sizeTy} ${lenSize}`);
+        return out;
+      }
+      const abs = -tr;
+      if (sizeTy === "i32" && abs > 0xffffffff) return "0";
+      const under = B.tmp();
+      const diff = B.tmp();
+      const out = B.tmp();
+      B.line(`${under} = icmp ule ${sizeTy} ${lenSize}, ${abs}`);
+      B.line(`${diff} = sub ${sizeTy} ${lenSize}, ${abs}`);
+      B.line(`${out} = select i1 ${under}, ${sizeTy} 0, ${sizeTy} ${diff}`);
+      return out;
+    }
+  }
+
+  const intVal = exactInteger(host, idxVal, idxExpr);
+  if (intVal !== null) {
+    let wide: string;
+    if (intVal.type === "i64") {
+      wide = intVal.name;
+    } else {
+      wide = B.tmp();
+      B.line(`${wide} = ${intVal.signed ? "sext" : "zext"} i32 ${intVal.name} to i64`);
+    }
+    const range = idxExpr ? host.integerRanges.get(idxExpr) : null;
+    if (!intVal.signed || (range != null && range.min >= 0)) {
+      const gt = B.tmp();
+      const clamped = B.tmp();
+      B.line(`${gt} = icmp ugt i64 ${wide}, ${len64}`);
+      B.line(`${clamped} = select i1 ${gt}, i64 ${len64}, i64 ${wide}`);
+      return narrow(clamped);
+    }
+    const isNeg = B.tmp();
+    const fromEnd = B.tmp();
+    const fromEndNeg = B.tmp();
+    const fromEndClamped = B.tmp();
+    const rel = B.tmp();
+    const gt = B.tmp();
+    const clamped = B.tmp();
+    B.line(`${isNeg} = icmp slt i64 ${wide}, 0`);
+    B.line(`${fromEnd} = add i64 ${wide}, ${len64}`);
+    B.line(`${fromEndNeg} = icmp slt i64 ${fromEnd}, 0`);
+    B.line(`${fromEndClamped} = select i1 ${fromEndNeg}, i64 0, i64 ${fromEnd}`);
+    B.line(`${rel} = select i1 ${isNeg}, i64 ${fromEndClamped}, i64 ${wide}`);
+    B.line(`${gt} = icmp ugt i64 ${rel}, ${len64}`);
+    B.line(`${clamped} = select i1 ${gt}, i64 ${len64}, i64 ${rel}`);
+    return narrow(clamped);
+  }
+
+  // General double: handles NaN, ±Infinity, -0, huge doubles, and fractions
+  // branchlessly without ever passing an out-of-range double to fptoui.
+  host.declare(`declare double @llvm.trunc.f64(double)`);
+  const lenF = B.tmp();
+  const tr = B.tmp();
+  const isNeg = B.tmp();
+  const adj = B.tmp();
+  const rel = B.tmp();
+  const gt0 = B.tmp();
+  const pos = B.tmp();
+  const ltLen = B.tmp();
+  const safeD = B.tmp();
+  const conv = B.tmp();
+  const clamped = B.tmp();
+  B.line(`${lenF} = uitofp i64 ${len64} to double`);
+  B.line(`${tr} = call double @llvm.trunc.f64(double ${idxVal.name})`);
+  B.line(`${isNeg} = fcmp olt double ${tr}, 0.0`);
+  B.line(`${adj} = fadd double ${tr}, ${lenF}`);
+  B.line(`${rel} = select i1 ${isNeg}, double ${adj}, double ${tr}`);
+  B.line(`${gt0} = fcmp ogt double ${rel}, 0.0`);
+  B.line(`${pos} = select i1 ${gt0}, double ${rel}, double 0.0`);
+  B.line(`${ltLen} = fcmp olt double ${pos}, ${lenF}`);
+  B.line(`${safeD} = select i1 ${ltLen}, double ${pos}, double 0.0`);
+  B.line(`${conv} = fptoui double ${safeD} to i64`);
+  B.line(`${clamped} = select i1 ${ltLen}, i64 ${conv}, i64 ${len64}`);
+  return narrow(clamped);
+}
+
+/** Emit the body of an inline typed-array fill over `[start, end)` elements
+ * (`0 <= start, end <= len`). Uses `@llvm.memset` for 1-byte views and any
+ * all-zero fill, and a tight element store loop for multi-byte non-zero fills. */
+function emitInlineBytesFillRange(
+  host: LlvmEmitterContext,
+  elem: IrBytesElem,
+  receiver: string,
+  valExpr: IrExpr,
+  valVal: LlValue,
+  startSize: string,
+  endSize: string,
+): void {
+  const B = host.B;
+  const sizeTy = host.sizeType;
+  const elemSize = BYTES_ELEMENT_SIZE[elem];
+  const isFloat = elem === "f16" || elem === "f32" || elem === "f64";
+
+  let memsetByte: string | null = null;
+  let loopTy: string | null = null;
+  let loopVal: string | null = null;
+
+  if (
+    valExpr.kind === "numLit" &&
+    valExpr.value === 0 &&
+    (!isFloat || !Object.is(valExpr.value, -0))
+  ) {
+    memsetByte = "0";
+  } else if (elem === "u8" || elem === "i8") {
+    if (valExpr.kind === "numLit") {
+      memsetByte = String(new Uint8Array([valExpr.value])[0]!);
+    } else {
+      const u32 = host.emitToUint32(valVal.name, valExpr, valVal.uint32);
+      const b = B.tmp();
+      B.line(`${b} = trunc i32 ${u32} to i8`);
+      memsetByte = b;
+    }
+  } else if (elem === "u8c") {
+    if (valExpr.kind === "numLit") {
+      memsetByte = String(new Uint8ClampedArray([valExpr.value])[0]!);
+    } else {
+      const positive = B.tmp();
+      const high = B.tmp();
+      const shifted = B.tmp();
+      const rounded = B.tmp();
+      const upper = B.tmp();
+      const clamped = B.tmp();
+      const asI32 = B.tmp();
+      const b = B.tmp();
+      B.line(`${positive} = fcmp ogt double ${valVal.name}, 0.0`);
+      B.line(`${high} = fcmp oge double ${valVal.name}, 255.0`);
+      B.line(`${shifted} = fadd double ${valVal.name}, 0x4330000000000000`);
+      B.line(`${rounded} = fsub double ${shifted}, 0x4330000000000000`);
+      B.line(`${upper} = select i1 ${high}, double 255.0, double ${rounded}`);
+      B.line(`${clamped} = select i1 ${positive}, double ${upper}, double 0.0`);
+      B.line(`${asI32} = fptoui double ${clamped} to i32`);
+      B.line(`${b} = trunc i32 ${asI32} to i8`);
+      memsetByte = b;
+    }
+  } else if (elem === "u16" || elem === "i16") {
+    const u32 = host.emitToUint32(valVal.name, valExpr, valVal.uint32);
+    const v16 = B.tmp();
+    B.line(`${v16} = trunc i32 ${u32} to i16`);
+    loopTy = "i16";
+    loopVal = v16;
+  } else if (elem === "u32" || elem === "i32") {
+    loopTy = "i32";
+    loopVal = host.emitToUint32(valVal.name, valExpr, valVal.uint32);
+  } else if (elem === "f32") {
+    const f = B.tmp();
+    B.line(`${f} = fptrunc double ${valVal.name} to float`);
+    loopTy = "float";
+    loopVal = f;
+  } else if (elem === "f64") {
+    loopTy = "double";
+    loopVal = valVal.name;
+  } else {
+    host.declare(`declare zeroext i16 @scr_f16_from_f64(double)`);
+    const narrowed = B.tmp();
+    B.line(`${narrowed} = call zeroext i16 @scr_f16_from_f64(double ${valVal.name})`);
+    loopTy = "i16";
+    loopVal = narrowed;
+  }
+
+  const hasWork = B.tmp();
+  const body = B.newLabel("bytes.fill.body");
+  const done = B.newLabel("bytes.fill.done");
+  if (startSize === "0") {
+    B.line(`${hasWork} = icmp ne ${sizeTy} ${endSize}, 0`);
+  } else {
+    B.line(`${hasWork} = icmp ugt ${sizeTy} ${endSize}, ${startSize}`);
+  }
+  B.condBr(hasWork, body, done);
+  B.startBlock(body);
+  const data = host.emitBytesData(receiver);
+  if (memsetByte !== null) {
+    let byteStart = startSize;
+    if (startSize !== "0" && elemSize !== 1) {
+      byteStart = B.tmp();
+      B.line(`${byteStart} = shl ${sizeTy} ${startSize}, ${Math.log2(elemSize)}`);
+    }
+    const dstPtr =
+      byteStart === "0"
+        ? data
+        : (() => {
+            const t = B.tmp();
+            B.line(`${t} = getelementptr inbounds i8, ptr ${data}, ${sizeTy} ${byteStart}`);
+            return t;
+          })();
+    const count =
+      startSize === "0"
+        ? endSize
+        : (() => {
+            const t = B.tmp();
+            B.line(`${t} = sub ${sizeTy} ${endSize}, ${startSize}`);
+            return t;
+          })();
+    let byteCount = count;
+    if (elemSize !== 1) {
+      byteCount = B.tmp();
+      B.line(`${byteCount} = shl ${sizeTy} ${count}, ${Math.log2(elemSize)}`);
+    }
+    host.declare(`declare void @llvm.memset.p0.${sizeTy}(ptr, i8, ${sizeTy}, i1)`);
+    B.line(
+      `call void @llvm.memset.p0.${sizeTy}(ptr align 1 ${dstPtr}, i8 ${memsetByte}, ${sizeTy} ${byteCount}, i1 false)`,
+    );
+    B.br(done);
+    B.startBlock(done);
+    return;
+  }
+
+  const entryLabel = B.currentLabel();
+  const loopLbl = B.newLabel("bytes.fill.loop");
+  B.br(loopLbl);
+  B.startBlock(loopLbl);
+  const idx = B.tmp();
+  const p = B.tmp();
+  const next = B.tmp();
+  const cont = B.tmp();
+  B.line(`${idx} = phi ${sizeTy} [ ${startSize}, %${entryLabel} ], [ ${next}, %${loopLbl} ]`);
+  B.line(`${p} = getelementptr inbounds ${loopTy!}, ptr ${data}, ${sizeTy} ${idx}`);
+  B.line(`store ${loopTy!} ${loopVal!}, ptr ${p}, align 1`);
+  B.line(`${next} = add nuw ${sizeTy} ${idx}, 1`);
+  B.line(`${cont} = icmp ult ${sizeTy} ${next}, ${endSize}`);
+  B.condBr(cont, loopLbl, done);
+  B.startBlock(done);
+}
+
 export function emitBytesIntrinsic(
   host: LlvmEmitterContext,
   e: IrExpr & { kind: "bytesIntrinsic" },
+  discarded = false,
 ): LlValue {
   const B = host.B;
   const call = (
@@ -974,6 +1238,8 @@ export function emitBytesIntrinsic(
     method === "length" ||
     method === "byteLength" ||
     method === "get" ||
+    method === "fillElem" ||
+    method === "fillNum" ||
     byteNumberAccess(e) !== null;
   const r = directElementAccess
     ? host.emitStableReceiver(e.receiver, e.args)
@@ -1342,9 +1608,32 @@ export function emitBytesIntrinsic(
         false,
         false,
       );
-    case "fillElem":
-      // Per-element TypedArray fill (non-u8): slice-style index
-      // defaults, never throws; the receiver comes back +1.
+    case "fillElem": {
+      // Per-element TypedArray fill: slice-style relative indices, never
+      // throws on fixed-header non-worker non-registry views. Lower inline
+      // to @llvm.memset (1-byte or zero-fill) or a tight element store loop
+      // so statement-position fills emit zero RC retain/release calls.
+      if (
+        !host.mod.workers &&
+        host.mod.bytesHeadersMutable !== true &&
+        host.mod.bytesViewsRegistry !== true &&
+        e.receiver.type.kind === "bytes"
+      ) {
+        const lenSize = emitBytesHeaderLength(host, r.name);
+        const startSize = emitBytesRelIndex(host, e.args[1], args[1], lenSize, false);
+        const endSize = emitBytesRelIndex(host, e.args[2], args[2], lenSize, true);
+        emitInlineBytesFillRange(
+          host,
+          e.receiver.type.elem,
+          r.name,
+          e.args[0]!,
+          args[0]!,
+          startSize,
+          endSize,
+        );
+        if (discarded) return { name: "", type: e.type };
+        return host.own({ name: host.retainFrame(r.name, e.type), type: e.type });
+      }
       return call(
         "scr_bytes_fill_elem",
         "ptr (ptr, double, double, double)",
@@ -1352,8 +1641,101 @@ export function emitBytesIntrinsic(
         true,
         false,
       );
+    }
     case "fill":
     case "fillNum": {
+      if (
+        method === "fillNum" &&
+        !host.mod.workers &&
+        host.mod.bytesHeadersMutable !== true &&
+        host.mod.bytesViewsRegistry !== true &&
+        e.receiver.type.kind === "bytes" &&
+        e.receiver.type.elem === "u8"
+      ) {
+        const n = e.args.length - 1;
+        const sizeTy = host.sizeType;
+        const lenSize = emitBytesHeaderLength(host, r.name);
+        if (n === 0) {
+          emitInlineBytesFillRange(host, "u8", r.name, e.args[0]!, args[0]!, "0", lenSize);
+          if (discarded) return { name: "", type: e.type };
+          return host.own({ name: host.retainFrame(r.name, e.type), type: e.type });
+        }
+        const offInt = args[1] !== undefined ? exactInteger(host, args[1], e.args[1]) : null;
+        const endInt = args[2] !== undefined ? exactInteger(host, args[2], e.args[2]) : null;
+        if (offInt !== null && (n === 1 || endInt !== null)) {
+          const toI64 = (v: { name: string; type: "i32" | "i64"; signed: boolean }): string => {
+            if (v.type === "i64") return v.name;
+            const t = B.tmp();
+            B.line(`${t} = ${v.signed ? "sext" : "zext"} i32 ${v.name} to i64`);
+            return t;
+          };
+          const narrow = (v64: string): string => {
+            if (sizeTy === "i64") return v64;
+            const t = B.tmp();
+            B.line(`${t} = trunc i64 ${v64} to ${sizeTy}`);
+            return t;
+          };
+          const len64 =
+            sizeTy === "i64"
+              ? lenSize
+              : (() => {
+                  const t = B.tmp();
+                  B.line(`${t} = zext ${sizeTy} ${lenSize} to i64`);
+                  return t;
+                })();
+          const wideOff = toI64(offInt);
+          const offOk = B.tmp();
+          B.line(`${offOk} = icmp ule i64 ${wideOff}, 9007199254740991`);
+          let ok = offOk;
+          let wideEnd = len64;
+          if (n === 2 && endInt !== null) {
+            wideEnd = toI64(endInt);
+            const endOk = B.tmp();
+            ok = B.tmp();
+            B.line(`${endOk} = icmp ule i64 ${wideEnd}, ${len64}`);
+            B.line(`${ok} = and i1 ${offOk}, ${endOk}`);
+          }
+          const fast = B.newLabel("bytes.fillnum.fast");
+          const slow = B.newLabel("bytes.fillnum.slow");
+          const done = B.newLabel("bytes.fillnum.done");
+          B.condBr(ok, fast, slow);
+          B.startBlock(fast);
+          const offGtLen = B.tmp();
+          const clampedOff = B.tmp();
+          B.line(`${offGtLen} = icmp ugt i64 ${wideOff}, ${len64}`);
+          B.line(`${clampedOff} = select i1 ${offGtLen}, i64 ${len64}, i64 ${wideOff}`);
+          emitInlineBytesFillRange(
+            host,
+            "u8",
+            r.name,
+            e.args[0]!,
+            args[0]!,
+            narrow(clampedOff),
+            n === 2 ? narrow(wideEnd) : lenSize,
+          );
+          const fastRet = discarded ? "" : host.retainFrame(r.name, e.type);
+          const fastEnd = B.currentLabel();
+          B.br(done);
+          B.startBlock(slow);
+          host.declare(`declare ptr @scr_bytes_fill_num(ptr, double, double, double, double)`);
+          const slowRet = B.tmp();
+          B.line(
+            `${slowRet} = call ptr @scr_bytes_fill_num(ptr ${r.name}, double ${args[0]!.name}, double ${f64Lit(n)}, double ${args[1]?.name ?? f64Lit(0)}, double ${args[2]?.name ?? f64Lit(0)})`,
+          );
+          host.emitPendingCheck();
+          if (discarded) {
+            host.declare(`declare void @scr_bytes_release(ptr)`);
+            B.line(`call void @scr_bytes_release(ptr ${slowRet})`);
+          }
+          const slowEnd = B.currentLabel();
+          B.br(done);
+          B.startBlock(done);
+          if (discarded) return { name: "", type: e.type };
+          const out = B.tmp();
+          B.line(`${out} = phi ptr [ ${fastRet}, %${fastEnd} ], [ ${slowRet}, %${slowEnd} ]`);
+          return host.own({ name: out, type: e.type });
+        }
+      }
       const sym = method === "fill" ? "scr_bytes_fill" : "scr_bytes_fill_num";
       const vTy = method === "fill" ? "ptr" : "double";
       const n = e.args.length - 1;
