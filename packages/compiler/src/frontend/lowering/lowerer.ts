@@ -5969,7 +5969,6 @@ export class Lowerer {
   /** Whether the program freezes, seals or prevents extensions of untyped
    * values other than fresh literals (noteUntypedIntegrity). */
   untypedIntegrity = false;
-  externalViewsMutated = false;
   /** A JavaScript source constructs an ArrayBuffer with a maxByteLength,
    * or reads a member that resizes, grows or detaches a buffer
    * (buffers.ts, t262-dc §2.4). Sets IrModule.bytesHeadersMutable and arms
@@ -7152,11 +7151,6 @@ export class Lowerer {
         "buffersMutable",
         () => this.buffersMutable,
         () => (this.buffersMutable = true),
-      ),
-      flag(
-        "externalViewsMutated",
-        () => this.externalViewsMutated,
-        () => (this.externalViewsMutated = true),
       ),
       flag(
         "partialDegradedTypesMapped",
@@ -15769,9 +15763,7 @@ export class Lowerer {
               ? { freezableArrays: [...this.freezableArrays].sort() }
               : {}),
             ...(this.untypedIntegrity ? { untypedIntegrity: true as const } : {}),
-            ...(buffersMutable || borrowsReleased || this.externalViewsMutated
-              ? { bytesHeadersMutable: true as const }
-              : {}),
+            ...(buffersMutable || borrowsReleased ? { bytesHeadersMutable: true as const } : {}),
             ...(buffersMutable ? { bytesViewsRegistry: true as const } : {}),
             ...(sloppyDynWrites.length > 0 ? { sloppyDynWrites } : {}),
             ...(isNodeEsmFile(this.entry, this.program) ? {} : { commonJsEntry: true }),

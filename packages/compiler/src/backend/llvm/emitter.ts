@@ -202,6 +202,7 @@ import {
   hasRetainedFfiCallback,
   type FfiCallbackAdapter,
 } from "../ffi-callbacks.js";
+import { findBytesHeaderMutators } from "../../ir/bytes-header-mutators.js";
 import { VirtualTargets } from "../../ir/virtual-targets.js";
 import { computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
@@ -1857,6 +1858,8 @@ export class LlEmitter {
    * divisor the facts prove non-zero. */
   attestedNonZeroDivisors: ReadonlySet<IrExpr> = new Set();
   readonly elfProbeSemaphores = new Set<string>();
+  readonly bytesHeaderMutators: ReadonlySet<string>;
+  currentBytesHeadersMutable = false;
   currentCheckFree = false;
   readonly detachedExit: boolean;
   readonly stdoutBuffering: boolean;
@@ -2925,6 +2928,8 @@ export class LlEmitter {
     this.freshFieldStores = construction.freshStores;
     this.publishedTypes = computePublishedTypes(mod, this.nodeIndex, construction);
     this.virtualTargets = new VirtualTargets(mod.classes ?? []);
+    this.bytesHeaderMutators = findBytesHeaderMutators(mod);
+    this.currentBytesHeadersMutable = mod.bytesHeadersMutable === true;
     const mt = computeMayThrow(mod, {
       stackChecks: !this.wasi && mod.lib === undefined && !windows,
       published: this.publishedTypes,
@@ -5738,6 +5743,15 @@ export class LlEmitter {
     // called only from a loop's entry-range version
     // (loop-entry-versions.ts). Debug builds keep the call.
     if (
+      this.currentBytesHeadersMutable &&
+      this.mod.bytesHeadersMutable !== true &&
+      !this.bytesHeaderMutators.has(callee)
+    ) {
+      // A bytes-header mutator calling a non-mutator must not inline the
+      // callee's `!invariant.load` header loads across an external-view
+      // update in this caller.
+      line = withCallAttribute(line, "noinline");
+    } else if (
       this.debug === null &&
       (this.loopInlining.callees.has(callee) ||
         this.loopInlining.bodyCalls.get(this.currentFunctionName)?.has(callee) === true ||

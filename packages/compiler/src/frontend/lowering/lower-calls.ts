@@ -1805,7 +1805,6 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       const len = lowerer.lowerExprExpecting(nodes[2]!, F64);
       if (len.type.kind !== "f64")
         lowerer.noLowering(`updateExternalBytesView byteLength argument must be a number`, expr);
-      lowerer.externalViewsMutated = true;
       return {
         kind: "intrinsic",
         name: "experimental.updateExternalBytesView",

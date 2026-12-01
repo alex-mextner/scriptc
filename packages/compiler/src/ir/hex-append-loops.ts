@@ -1,3 +1,4 @@
+import { findBytesHeaderMutators } from "./bytes-header-mutators.js";
 import { optionalCharRead } from "./char-unit-locals.js";
 import { singleLiteralGlobals } from "./constant-globals.js";
 import { walkStmtFields } from "./fields.generated.js";
@@ -56,6 +57,7 @@ const CONCAT_KINDS: readonly IrNodeKind[] = ["strConcat"];
 export function encodeHexAppendLoops(mod: IrModule, nodes?: IrNodeIndex): IrModule {
   if (mod.workers === true || mod.threadInstances === true || mod.bytesHeadersMutable === true)
     return mod;
+  const headerMutators = findBytesHeaderMutators(mod);
   const concats = nodes?.scan(CONCAT_KINDS);
   let tables: ReadonlyMap<string, true> | undefined;
   const digitTables = (): ReadonlyMap<string, true> =>
@@ -67,7 +69,7 @@ export function encodeHexAppendLoops(mod: IrModule, nodes?: IrNodeIndex): IrModu
     ));
   let changed = false;
   const functions = mod.functions.map((fn) => {
-    if (lacksKinds(fn, concats)) return fn;
+    if (headerMutators.has(fn.name) || lacksKinds(fn, concats)) return fn;
     const body = hexEncodingBody(fn, digitTables);
     if (body === null) return fn;
     changed = true;

@@ -244,6 +244,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.integerLoopBindings.clear();
   emitter.integerTemps.clear();
   emitter.integerTempsEnabled = emitter.debug === null && !fn.async && !fn.generator;
+  emitter.currentBytesHeadersMutable =
+    emitter.mod.bytesHeadersMutable === true || emitter.bytesHeaderMutators.has(fn.name);
   beginFunctionLoops(emitter, fn, numericFn);
   beginFunctionLanes(emitter, numericFn);
   emitter.speculativeLoopsEnabled = LOOPS.of(emitter).countedLoopsEnabled;
@@ -390,13 +392,13 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.bytesBounds = verifiedBytesBounds(
       numericFn,
       emitter.integerRanges,
-      emitter.mod.bytesHeadersMutable === true,
+      emitter.currentBytesHeadersMutable,
       attested ?? undefined,
     );
   } else {
     emitter.bytesBounds = emitter.currentCheckFree
       ? findAllBytesAccesses(numericFn)
-      : emitter.mod.bytesHeadersMutable === true
+      : emitter.currentBytesHeadersMutable
         ? new Set()
         : findBytesBounds(numericFn, emitter.integerRanges);
   }
@@ -881,7 +883,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.debug === null &&
     fnFacts !== null &&
     emitter.factsIndex !== null &&
-    emitter.mod.bytesHeadersMutable !== true
+    !emitter.currentBytesHeadersMutable
   ) {
     const reqs = emitter.factsIndex.verifiedRequires(numericFn, fnFacts);
     if (reqs.length > 0) {

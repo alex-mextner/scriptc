@@ -145,7 +145,7 @@ type LoweredLanePlan = LaneSumPlan | LaneCountPlan | LaneStorePlan;
 function lanesUsable(emitter: LlEmitter): boolean {
   const state = LANES.of(emitter);
   if (state.width < 2 || emitter.debug !== null) return false;
-  if (emitter.mod.workers === true || emitter.mod.bytesHeadersMutable === true) return false;
+  if (emitter.mod.workers === true || emitter.currentBytesHeadersMutable) return false;
   if (emitter.speculation !== null || emitter.speculationResume !== null) return false;
   if (emitter.int32Kinds !== null) return false;
   return true;

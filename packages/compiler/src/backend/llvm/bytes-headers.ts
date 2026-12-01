@@ -84,12 +84,14 @@ export function emitLoopBytesHeaders(
   emitter: LlEmitter,
   loop: IrStmt,
   parameters: ReadonlySet<string>,
+  outer: BytesHeaderScope | null = null,
 ): BytesHeaderScope | null {
-  // A program whose JavaScript resizes, grows or detaches a buffer
-  // (IrModule.bytesHeadersMutable): the entry's header reads would outlive
-  // a call inside the loop that changed them, so every element access
-  // reloads its own header.
-  if (emitter.mod.bytesHeadersMutable === true) return null;
+  // A program whose JavaScript resizes, grows or detaches a buffer, or a
+  // function that can reach `experimental.updateExternalBytesView`: the
+  // entry's header reads would outlive a call inside the loop that changed
+  // them, so every element access reloads its own header.
+  if (emitter.currentBytesHeadersMutable) return null;
+  const activeOuter = outer !== null && outer.fn === emitter.currentFunctionName ? outer : null;
   const receivers = new Set<string>();
   const fieldReceivers = new Map<string, FieldReceiverRef>();
   const rebound = new Set<string>();
@@ -98,7 +100,7 @@ export function emitLoopBytesHeaders(
       receivers.add(e.localId);
     } else if (e.kind === "fieldGet" && e.type.kind === "bytes" && e.obj.kind === "varRef") {
       const key = `${e.obj.localId}\0${e.className}\0${e.field}`;
-      fieldReceivers.set(key, e);
+      if (!activeOuter?.fields.has(key)) fieldReceivers.set(key, e);
     }
   };
   everyStmt(loop, {
@@ -125,12 +127,30 @@ export function emitLoopBytesHeaders(
     },
   });
   const locals = new Map<string, BytesHeader>();
+  const rw = emitter.referenceWrites;
+  let loopWrites: ReturnType<NonNullable<typeof rw>["stmt"]> | undefined;
   for (const id of receivers) {
-    if (rebound.has(id)) continue;
+    if (rebound.has(id) || activeOuter?.locals.has(id)) continue;
     const local = emitter.currentLocals.get(id);
-    if (local === undefined || local.boxed === true || local.type.kind !== "bytes") continue;
-    if (local.mutable && !parameters.has(id)) continue;
-    if (emitter.integerLoopBindings.has(id) || emitter.int32Locals.has(id)) continue;
+    if (local !== undefined) {
+      if (local.boxed === true || local.tdz === true || local.type.kind !== "bytes") continue;
+      if (local.mutable && !parameters.has(id)) continue;
+      if (emitter.integerLoopBindings.has(id) || emitter.int32Locals.has(id)) continue;
+    } else {
+      const global = emitter.mod.globals?.find((g) => g.id === id);
+      if (
+        global === undefined ||
+        global.tdz === true ||
+        global.initFlag !== undefined ||
+        global.type.kind !== "bytes" ||
+        emitter.currentFunctionName === emitter.mod.entry ||
+        emitter.currentFunctionName.startsWith("%init.") ||
+        rw === null
+      )
+        continue;
+      loopWrites ??= rw.stmt(loop);
+      if (rw.conflicts([`g:${id}`], loopWrites)) continue;
+    }
     const B = emitter.B;
     const view = B.tmp();
     B.line(`${view} = load ptr, ptr ${emitter.binding(id).slot}${emitter.slotAlias(id)}`);
@@ -141,8 +161,16 @@ export function emitLoopBytesHeaders(
     });
   }
   const fields = hoistFieldHeaders(emitter, fieldReceivers, rebound, loop, parameters);
-  if (locals.size === 0 && fields.size === 0) return null;
-  return { fn: emitter.currentFunctionName, locals, fields, values: new Map() };
+  if (locals.size === 0 && fields.size === 0) return activeOuter;
+  if (activeOuter === null) {
+    return { fn: emitter.currentFunctionName, locals, fields, values: new Map() };
+  }
+  return {
+    fn: emitter.currentFunctionName,
+    locals: new Map([...activeOuter.locals, ...locals]),
+    fields: new Map([...activeOuter.fields, ...fields]),
+    values: new Map(activeOuter.values),
+  };
 }
 
 /** Hoists `%ScrBytes` header loads (length + data pointer) at function entry
@@ -153,9 +181,10 @@ export function emitFunctionBytesHeaders(
   emitter: LlEmitter,
   fn: IrFunction,
 ): BytesHeaderScope | null {
-  // An in-bounds proof proves no header stability: when any buffer in the
-  // module can resize, grow or detach, never hoist header loads across calls.
-  if (emitter.mod.bytesHeadersMutable === true) return null;
+  // An in-bounds proof proves no header stability: when buffers in this
+  // function can resize, grow, detach, or update externally, never hoist
+  // header loads across calls.
+  if (emitter.currentBytesHeadersMutable) return null;
   const paramIds = new Set(fn.params.map((p) => p.localId));
   const bytesParamSet = new Set(
     fn.params.filter((p) => p.type.kind === "bytes").map((p) => p.localId),

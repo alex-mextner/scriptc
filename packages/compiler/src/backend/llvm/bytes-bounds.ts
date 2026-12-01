@@ -518,6 +518,23 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
             break;
           }
         }
+      if (!safe && integer != null) {
+        // Path-sensitive linear-inequality proof: prove 0 <= index and
+        // index + width <= len(array) from dominating branch / loop facts.
+        const idxLin = linFromExpr(index);
+        if (idxLin !== null) {
+          const writtenInIdx = collectWrittenLocals([], index);
+          if (!writtenInIdx.has(array.localId) && !linTouchesAny(idxLin, writtenInIdx)) {
+            const facts = collectActiveLinFacts(active);
+            const lenAtom = linAtom(`${LEN_PREFIX}${array.localId}`);
+            const end = linShiftConst(idxLin, width);
+            const fits = end ? linAdd(end, lenAtom, -1) : null;
+            if (fits && proveNonNegative(index, idxLin, facts) && proveNonPositive(fits, facts)) {
+              safe = true;
+            }
+          }
+        }
+      }
     }
     proved.set(node, (proved.get(node) ?? true) && safe);
   }

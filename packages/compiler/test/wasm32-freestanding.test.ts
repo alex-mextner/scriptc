@@ -693,6 +693,241 @@ export function testFromCharCodeAndJson(): number {
     }
   }, 60_000);
 
+  test("freestanding wasm32 init grows 0 pages on rich runtime state with --wasm-import-memory", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-init-rss-"));
+    try {
+      const entry = join(dir, "init_rss.ts");
+      const outWasm = join(dir, "init_rss.wasm");
+      await writeFile(
+        entry,
+        `
+class Node {
+  next: Node | null = null;
+  val: number = 0;
+}
+const gMap = new Map<string, number>([["a", 1], ["b", 2], ["c", 3]]);
+const gSet = new Set<number>([10, 20, 30]);
+const gU8 = new Uint8Array(64);
+const gDv = new DataView(gU8.buffer);
+const gArr = [1, 2, 3, 4];
+const gNode = new Node();
+const gFn = (x: number) => x + gArr.length;
+const gBuf = Buffer.from("hello");
+const gJson = JSON.stringify({ k: 42, s: "ok" });
+
+export function version(): number {
+  return (gMap.size + gSet.size + gDv.byteLength + gNode.val + gFn(1) + gBuf.length + gJson.length) | 0;
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+        wasmImportMemory: true,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const wasmBytes = new Uint8Array(await readFile(outWasm));
+      const minPages = wasmMemoryMinPages(wasmBytes);
+      expect(minPages).not.toBeNull();
+      expect(minPages!).toBeLessThanOrEqual(4);
+
+      const mod = new WebAssembly.Module(wasmBytes);
+      const memory = new WebAssembly.Memory({ initial: 20, maximum: 1024 });
+      const inst = new WebAssembly.Instance(mod, { env: { memory } });
+      const { version } = inst.exports as { version: () => number };
+
+      const beforePages = memory.buffer.byteLength / 65536;
+      expect(version()).toBe(97);
+      const afterPages = memory.buffer.byteLength / 65536;
+
+      // All initial runtime structures fit inside the __heap_base page tail with 0 page growth.
+      expect(afterPages - beforePages).toBe(0);
+
+      // Host-owned pages at >= minPages * 65536 remain completely untouched (all zero).
+      const hostBytes = new Uint8Array(memory.buffer, minPages! * 65536);
+      let hostNonZero = 0;
+      for (let i = 0; i < hostBytes.length; i++) {
+        if (hostBytes[i] !== 0) hostNonZero++;
+      }
+      expect(hostNonZero).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("updateExternalBytesView scopes !invariant.load per function, hoists DataView headers, and stays sound in mutators", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-inv-scope-"));
+    try {
+      const entry = join(dir, "inv_scope.ts");
+      const outLl = join(dir, "inv_scope.ll");
+      const outWasm = join(dir, "inv_scope.wasm");
+      await linkExperimental(dir);
+
+      await writeFile(
+        entry,
+        `
+import {
+  wasmLinearMemoryView,
+  wasmMemorySize,
+  wasmMemoryGrow,
+  externalBytesView,
+  updateExternalBytesView,
+} from "@scriptc/experimental";
+
+const mem = wasmLinearMemoryView();
+let memDv = new DataView(mem.buffer);
+
+function readLen(v: Uint8Array): number {
+  return v.length;
+}
+
+function readByte(v: Uint8Array, off: number): number {
+  return v[off | 0]!;
+}
+
+export function mutateAndVerify(): number {
+  const len1 = readLen(mem);
+  const direct1 = mem.length;
+  const prev = wasmMemoryGrow(2);
+  if (prev < 0) return -1;
+  const newPages = wasmMemorySize();
+  updateExternalBytesView(mem, 0, newPages * 65536);
+  memDv = new DataView(mem.buffer);
+  const len2 = readLen(mem);
+  const direct2 = mem.length;
+  const off = prev * 65536 + 128;
+  mem[off] = 0x5a;
+  const b1 = readByte(mem, off);
+  // Retarget a second external view between two reads of the same view.
+  const win = externalBytesView(off, 4);
+  win[0] = 0x11;
+  win[1] = 0x22;
+  const before = readByte(win, 0);
+  updateExternalBytesView(win, off + 1, 3);
+  const after = readByte(win, 0);
+  const directAfter = win[0]!;
+  if (len1 !== direct1 || len2 !== direct2) return -2;
+  if (b1 !== 0x5a || before !== 0x11 || after !== 0x22 || directAfter !== 0x22) return -3;
+  return (len2 - len1) | 0;
+}
+
+export function hashProbe(tableBase: number, mask: number, key: number): number {
+  let slot = (key & mask) | 0;
+  const base = tableBase | 0;
+  const m = mask | 0;
+  let steps = 0;
+  while (steps <= m) {
+    const off = (base + (slot << 2)) | 0;
+    const v = memDv.getUint32(off, true);
+    if (v === key) return slot;
+    if (v === 0) return -1;
+    slot = ((slot + 1) & m) | 0;
+    steps = (steps + 1) | 0;
+  }
+  return -1;
+}
+
+export function provenPairSum(rawOff: number): number {
+  const dv = memDv;
+  const off = rawOff | 0;
+  if (off >= 0 && off + 8 <= dv.byteLength) {
+    return (dv.getUint32(off, true) + dv.getUint32(off + 4, true)) | 0;
+  }
+  return -1;
+}
+`,
+      );
+
+      // 1. Inspect emitted wasm32 LLVM IR for per-function !invariant.load,
+      //    loop-hoisted DataView headers, and linear bounds elimination.
+      const llRes = await compile(entry, {
+        target: "wasm32",
+        outputKind: "llvm",
+        outDir: dir,
+        outPath: outLl,
+        wasmImportMemory: true,
+        keepExports: true,
+      });
+      expect(llRes.ok, llRes.ok ? "" : llRes.diagnostics.map((d) => d.message).join("\n")).toBe(
+        true,
+      );
+      const ir = await readFile(outLl, "utf8");
+
+      const bodyOf = (pattern: RegExp): string => {
+        const m = pattern.exec(ir);
+        expect(m, `missing LLVM function matching ${pattern}`).not.toBeNull();
+        return m![0];
+      };
+      const mutatorIr = bodyOf(
+        /^define internal [^\n]*@sc_f_mutateAndVerify\.i32[^\n]*\n[\s\S]*?^\}/m,
+      );
+      const probeIr = bodyOf(/^define internal [^\n]*@sc_f_hashProbe\.i32[^\n]*\n[\s\S]*?^\}/m);
+      const pairIr = bodyOf(/^define internal [^\n]*@sc_f_provenPairSum\.i32[^\n]*\n[\s\S]*?^\}/m);
+
+      // Mutator suppresses !invariant.load and keeps calls to pure helpers noinline.
+      expect(mutatorIr).not.toContain("!invariant.load");
+      expect(mutatorIr).toMatch(/call [^\n]*@sc_bf_readLen\([^)]*\) noinline/);
+      expect(mutatorIr).toMatch(/call [^\n]*@sc_bf_readByte(?:\.i32)?\([^)]*\) noinline/);
+
+      // Pure hashProbe loop keeps !invariant.load and hoists DataView header loads before loop.c.
+      expect(probeIr).toContain("!invariant.load");
+      const loopHeaderIdx = probeIr.indexOf("loop.c");
+      expect(loopHeaderIdx).toBeGreaterThan(0);
+      const beforeLoop = probeIr.slice(0, loopHeaderIdx);
+      const insideLoop = probeIr.slice(loopHeaderIdx);
+      expect(beforeLoop).toContain("getelementptr inbounds %ScrBytes");
+      expect(beforeLoop).toContain("!invariant.load");
+      expect(insideLoop).not.toContain("getelementptr inbounds %ScrBytes");
+
+      // Guarded provenPairSum eliminates DataView bounds checks completely.
+      expect(pairIr).toContain("!invariant.load");
+      expect(pairIr).not.toContain("bytes.number.slow");
+
+      // 2. Compile to freestanding .wasm and verify exact runtime behavior.
+      const wasmRes = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+        wasmImportMemory: true,
+      });
+      expect(
+        wasmRes.ok,
+        wasmRes.ok ? "" : wasmRes.diagnostics.map((d) => d.message).join("\n"),
+      ).toBe(true);
+
+      const mod = new WebAssembly.Module(new Uint8Array(await readFile(outWasm)));
+      const memory = new WebAssembly.Memory({ initial: 20, maximum: 1024 });
+      const inst = new WebAssembly.Instance(mod, { env: { memory } });
+      const { mutateAndVerify, hashProbe, provenPairSum } = inst.exports as {
+        mutateAndVerify: () => number;
+        hashProbe: (tableBase: number, mask: number, key: number) => number;
+        provenPairSum: (rawOff: number) => number;
+      };
+
+      expect(mutateAndVerify()).toBe(2 * 65536);
+
+      // Populate an 8-slot hash table in host-owned linear memory at page 10.
+      const tableBase = 10 * 65536;
+      const hostDv = new DataView(memory.buffer);
+      hostDv.setUint32(tableBase + 5 * 4, 333, true); // 333 & 7 === 5
+      hostDv.setUint32(tableBase + 6 * 4, 341, true); // collides at 5, lands at 6
+      expect(hashProbe(tableBase, 7, 333)).toBe(5);
+      expect(hashProbe(tableBase, 7, 341)).toBe(6);
+      expect(hashProbe(tableBase, 7, 999)).toBe(-1);
+
+      expect(provenPairSum(tableBase + 5 * 4)).toBe(333 + 341);
+      expect(provenPairSum(-4)).toBe(-1);
+      expect(provenPairSum(memory.buffer.byteLength - 4)).toBe(-1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("native sanitized build exercises lazy scr_cyc_type_slabs and memory intrinsics cleanly under ASan/UBSan + RC audit", async () => {
     const dir = await mkdtemp(join(tmpdir(), "scriptc-native-mem-san-"));
     try {
@@ -708,6 +943,7 @@ import {
   wasmMemorySize,
   wasmMemoryGrow,
   externalBytesView,
+  updateExternalBytesView,
 } from "@scriptc/experimental";
 
 class Node {
@@ -718,18 +954,39 @@ class Node {
   }
 }
 
+function readLen(v: Uint8Array): number {
+  return v.length;
+}
+
+function sumGuarded(dv: DataView, rawOff: number): number {
+  const off = rawOff | 0;
+  if (off >= 0 && off + 8 <= dv.byteLength) {
+    return (dv.getUint32(off, true) + dv.getUint32(off + 4, true)) | 0;
+  }
+  return -1;
+}
+
 const a = new Node(20);
 const b = new Node(22);
 a.next = b;
 b.next = a;
 const empty = externalBytesView(0, 0);
+const beforeLen = readLen(empty);
+updateExternalBytesView(empty, 0, 0);
+const afterLen = readLen(empty);
+const buf = new Uint8Array(16);
+const dv = new DataView(buf.buffer);
+dv.setUint32(4, 100, true);
+dv.setUint32(8, 234, true);
 console.log(
   JSON.stringify({
     ptrSize: pointerSize(),
     wasmPages: wasmMemorySize(),
     wasmGrow: wasmMemoryGrow(1),
-    emptyLen: empty.byteLength,
+    emptyLen: beforeLen + afterLen + empty.byteLength,
     sum: a.v + a.next.v,
+    pair: sumGuarded(dv, 4),
+    oob: sumGuarded(dv, 12),
   }),
 );
 a.next = null;
@@ -753,6 +1010,8 @@ b.next = null;
         wasmGrow: -1,
         emptyLen: 0,
         sum: 42,
+        pair: 334,
+        oob: -1,
       });
     } finally {
       await rm(dir, { recursive: true, force: true });

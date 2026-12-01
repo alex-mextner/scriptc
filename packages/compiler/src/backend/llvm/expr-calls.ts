@@ -1864,8 +1864,14 @@ export function emitConstruction(
     const argList = [`ptr ${self}`, ...ctorArguments(host, ctorName, ctor, args, e.args)].join(
       ", ",
     );
+    const ctorNoInline =
+      host.currentBytesHeadersMutable &&
+      host.mod.bytesHeadersMutable !== true &&
+      !host.bytesHeaderMutators.has(ctorName)
+        ? " noinline"
+        : "";
     B.line(
-      `call void @${mangleBorrowedFunction(ctorName)}${abi ? INT32_ABI_SUFFIX : ""}(${argList})`,
+      `call void @${mangleBorrowedFunction(ctorName)}${abi ? INT32_ABI_SUFFIX : ""}(${argList})${ctorNoInline}`,
     );
     if (host.mayThrow.has(ctorName)) host.emitPendingCheck();
     host.releaseTemps(host.frames.pop()!);
@@ -1880,7 +1886,15 @@ export function emitConstruction(
   const r = B.tmp();
   B.line(`${r} = call ptr @${mangleClassRetain(e.className)}(ptr ${o})`);
   const argList = [`ptr ${r}`, ...ctorArguments(host, ctorName, ctor, args, e.args)].join(", ");
-  B.line(`call void @${mangleFunction(ctorName)}${abi ? INT32_ABI_SUFFIX : ""}(${argList})`);
+  const ctorNoInline =
+    host.currentBytesHeadersMutable &&
+    host.mod.bytesHeadersMutable !== true &&
+    !host.bytesHeaderMutators.has(ctorName)
+      ? " noinline"
+      : "";
+  B.line(
+    `call void @${mangleFunction(ctorName)}${abi ? INT32_ABI_SUFFIX : ""}(${argList})${ctorNoInline}`,
+  );
   if (host.mayThrow.has(`%${e.className}.constructor`)) host.emitPendingCheck();
 }
 

@@ -2735,8 +2735,13 @@ function emitVersionedLoop(
       ? B.newLabel("bytes.version.fast.shared")
       : undefined;
   const originalHeaders = emitter.bytesHeaders;
-  if (originalHeaders === null && emitter.debug === null) {
-    emitter.bytesHeaders = emitLoopBytesHeaders(emitter, s, emitter.currentParameters);
+  if (emitter.debug === null) {
+    emitter.bytesHeaders = emitLoopBytesHeaders(
+      emitter,
+      s,
+      emitter.currentParameters,
+      originalHeaders,
+    );
   }
   const guard = emitBytesLoopVersionGuard(emitter, version, fast, slow, unitsFast, sharedFast);
   const units = guard?.units ?? null;
@@ -2856,33 +2861,37 @@ export function emitLoopCopies(
           emitter.speculationContext(),
         )
       : null;
-  if (!plan) {
-    const ordinary = (exit: string): void => {
-      const proven = allowed ? planProvenLoop(emitter, loop) : null;
-      if (proven) emitProvenLoop(emitter, proven, exit, emitCopy);
-      else emitCopy(exit);
-    };
-    const kinds =
-      allowed &&
-      emitter.speculativeLoopsEnabled &&
-      emitter.loopCopiesEnabled &&
-      emitter.int32Slots.checkedInt32Arrays.size > 0 &&
-      emitter.int32Kinds === null &&
-      emitter.speculation === null &&
-      emitter.speculationResume === null
-        ? planInt32KindLoop(
-            loop,
-            (id) => emitter.checkedInt32Local(id),
-            (e) => withinInt32(emitter.integerRanges.get(e)),
-          )
-        : null;
-    if (kinds) emitInt32KindLoop(emitter, kinds, exit, kinds.writes.size > 0 ? emitCopy : ordinary);
-    else ordinary(exit);
-    return;
-  }
   const outer = emitter.bytesHeaders;
-  emitter.bytesHeaders = emitLoopBytesHeaders(emitter, loop, emitter.currentParameters) ?? outer;
+  if (emitter.debug === null) {
+    emitter.bytesHeaders =
+      emitLoopBytesHeaders(emitter, loop, emitter.currentParameters, outer) ?? outer;
+  }
   try {
+    if (!plan) {
+      const ordinary = (exit: string): void => {
+        const proven = allowed ? planProvenLoop(emitter, loop) : null;
+        if (proven) emitProvenLoop(emitter, proven, exit, emitCopy);
+        else emitCopy(exit);
+      };
+      const kinds =
+        allowed &&
+        emitter.speculativeLoopsEnabled &&
+        emitter.loopCopiesEnabled &&
+        emitter.int32Slots.checkedInt32Arrays.size > 0 &&
+        emitter.int32Kinds === null &&
+        emitter.speculation === null &&
+        emitter.speculationResume === null
+          ? planInt32KindLoop(
+              loop,
+              (id) => emitter.checkedInt32Local(id),
+              (e) => withinInt32(emitter.integerRanges.get(e)),
+            )
+          : null;
+      if (kinds)
+        emitInt32KindLoop(emitter, kinds, exit, kinds.writes.size > 0 ? emitCopy : ordinary);
+      else ordinary(exit);
+      return;
+    }
     emitSpeculativeLoop(emitter, plan, exit, emitCopy);
   } finally {
     emitter.bytesHeaders = outer;

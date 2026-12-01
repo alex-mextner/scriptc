@@ -1444,7 +1444,7 @@ export function emitBytesIntrinsic(
   if (
     method === "setFrom" &&
     !host.mod.workers &&
-    host.mod.bytesHeadersMutable !== true &&
+    !host.currentBytesHeadersMutable &&
     host.mod.bytesViewsRegistry !== true &&
     e.receiver.type.kind === "bytes" &&
     e.args[0]?.kind === "bytesIntrinsic" &&
@@ -1588,7 +1588,7 @@ export function emitBytesIntrinsic(
       if (
         method === "setFrom" &&
         !host.mod.workers &&
-        host.mod.bytesHeadersMutable !== true &&
+        !host.currentBytesHeadersMutable &&
         e.receiver.type.kind === "bytes" &&
         e.args[0]?.type.kind === "bytes" &&
         e.receiver.type.elem === e.args[0].type.elem
@@ -1835,7 +1835,7 @@ export function emitBytesIntrinsic(
       // so statement-position fills emit zero RC retain/release calls.
       if (
         !host.mod.workers &&
-        host.mod.bytesHeadersMutable !== true &&
+        !host.currentBytesHeadersMutable &&
         host.mod.bytesViewsRegistry !== true &&
         e.receiver.type.kind === "bytes"
       ) {
@@ -1867,7 +1867,7 @@ export function emitBytesIntrinsic(
       if (
         method === "fillNum" &&
         !host.mod.workers &&
-        host.mod.bytesHeadersMutable !== true &&
+        !host.currentBytesHeadersMutable &&
         host.mod.bytesViewsRegistry !== true &&
         e.receiver.type.kind === "bytes" &&
         e.receiver.type.elem === "u8"

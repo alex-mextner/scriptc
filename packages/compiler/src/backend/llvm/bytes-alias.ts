@@ -19,12 +19,13 @@ export function bytesHeaderAlias(host: LlvmEmitterContext): string {
   const tag = host.memoryAliasAttachment("bytes:header");
   if (tag === "") return "";
   // A program whose JavaScript resizes, grows or detaches a buffer
-  // (IrModule.bytesHeadersMutable): a view's length and data pointer can
-  // change under any call, so the header keeps its alias tag and loses the
-  // invariance. Calls alias every category, so a reload is never hoisted
-  // across the call that changed the length. CheckFree proves bounds only,
-  // never header stability.
-  if (host.mod.bytesHeadersMutable === true) return tag;
+  // (IrModule.bytesHeadersMutable) or a function that can reach
+  // `experimental.updateExternalBytesView` (`host.currentBytesHeadersMutable`):
+  // a view's length and data pointer can change under a call, so the header
+  // keeps its alias tag and loses invariance. Calls alias every category, so
+  // a reload is never hoisted across the call that changed the length.
+  // CheckFree proves bounds only, never header stability.
+  if (host.currentBytesHeadersMutable) return tag;
   return `${tag}, !invariant.load !{}`;
 }
 
@@ -32,12 +33,12 @@ export function bytesHeaderAlias(host: LlvmEmitterContext): string {
  * keeps the alias tag only by default, because a local temporary view may
  * be released before the length's last use. When `invariant` is true
  * (borrowed parameters or readonly class fields) and headers are immutable
- * across the module, the view outlives the call and the load carries
+ * in the current function, the view outlives the call and the load carries
  * `!invariant.load !{}`. */
 export function bytesHeaderValueAlias(host: LlvmEmitterContext, invariant = false): string {
   const tag = host.memoryAliasAttachment("bytes:header");
   if (tag === "") return "";
-  if (invariant && host.mod.bytesHeadersMutable !== true) {
+  if (invariant && !host.currentBytesHeadersMutable) {
     return `${tag}, !invariant.load !{}`;
   }
   return tag;

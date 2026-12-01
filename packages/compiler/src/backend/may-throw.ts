@@ -5,6 +5,7 @@ import { isFfiCallbackParam, MAY_THROW_ARR_METHODS, MAY_THROW_BYTES_METHODS } fr
 import { MAY_THROW_LIB_FNS } from "../ir/builtin-effects.js";
 import type { IrLibFn } from "../ir/builtin-signatures.js";
 import { byteNumberAccess, byteNumberRange, isDataViewNumberMethod } from "../ir/byte-numbers.js";
+import { findBytesHeaderMutators } from "../ir/bytes-header-mutators.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
@@ -255,8 +256,10 @@ export function computeMayThrow(
   let constantGlobals: ReadonlyMap<string, IntegerRange> | null = null;
   const constants = (): ReadonlyMap<string, IntegerRange> =>
     (constantGlobals ??= constantGlobalRanges(mod));
+  const bytesHeaderMutators = findBytesHeaderMutators(mod);
   for (const fn of mod.functions) {
     const fnCheckFree = !mod.workers && isCheckFree(fn.name);
+    const fnHeadersMutable = mod.bytesHeadersMutable === true || bytesHeaderMutators.has(fn.name);
     const fnFacts = options.facts?.functionFor(fn) ?? null;
     const attestedDivs =
       fnFacts !== null && options.facts !== undefined
@@ -267,13 +270,13 @@ export function computeMayThrow(
       (strictBounds ??= verifiedBytesBounds(
         fn,
         getFnRanges(),
-        mod.bytesHeadersMutable === true,
+        fnHeadersMutable,
         fnFacts !== null && options.facts !== undefined
           ? options.facts.attestedAccesses(fn, fnFacts)
           : undefined,
       ));
     const localBoundsProven = (node: IrExpr | IrStmt): boolean =>
-      !mod.workers && !mod.bytesHeadersMutable && getStrictBounds().has(node);
+      !mod.workers && !fnHeadersMutable && getStrictBounds().has(node);
     const boundsDischarged = (node: IrExpr | IrStmt): boolean =>
       (fnCheckFree && (!strictProofs || getStrictBounds().has(node))) || localBoundsProven(node);
     const externalUint64Leaf: UInt64Leaf = (e) => {

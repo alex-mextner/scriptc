@@ -30,6 +30,7 @@ import {
   type IrModule,
   type IrStmt,
 } from "./ir.js";
+import { hasExternalBytesViewMutation } from "./bytes-header-mutators.js";
 import { writtenLocals } from "./callback-specialization.js";
 import { type IrNodeIndex, type IrNodeKind, lacksNode } from "./node-index.js";
 import { everyExprChild, everyStmtChild, transformStmtList } from "./traverse.js";
@@ -138,7 +139,7 @@ function usesOf(fn: IrFunction, id: string, written: ReadonlySet<string>): Param
  * and write to hold the array it views. `nodes`, an index of `mod`, lets
  * the pass skip functions that hold no window. */
 export function shareDataViewWindows(mod: IrModule, nodes?: IrNodeIndex): IrModule {
-  if (mod.bytesHeadersMutable === true) return mod;
+  if (mod.bytesHeadersMutable === true || hasExternalBytesViewMutation(mod)) return mod;
   const scan = nodes?.scan(WINDOW_KINDS);
   const isWindow = (node: Node, statement: boolean): boolean =>
     !statement && windowSource(node as IrExpr) !== null;

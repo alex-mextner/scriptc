@@ -114,9 +114,13 @@ function emitByteNumberScoped(
     fits: string,
     room = "true";
   if (provenOffset) {
-    const wide = integer ? widenInteger(host, integer) : provenOffsetIndex(host, offset);
-    index = size === "i64" ? wide : B.tmp();
-    if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
+    if (size === "i32" && integer?.type === "i32") {
+      index = integer.name;
+    } else {
+      const wide = integer ? widenInteger(host, integer) : provenOffsetIndex(host, offset);
+      index = size === "i64" ? wide : B.tmp();
+      if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
+    }
     fits = "true";
   } else {
     const length = emitBytesHeaderLength(host, receiver.name),
@@ -125,20 +129,28 @@ function emitByteNumberScoped(
     B.line(`${room} = icmp uge ${size} ${length}, ${spec.width}`);
     B.line(`${capacity} = sub ${size} ${length}, ${spec.width}`);
     if (integer) {
-      const wide = widenInteger(host, integer);
-      const cap = size === "i64" ? capacity : B.tmp();
-      if (size !== "i64") B.line(`${cap} = zext ${size} ${capacity} to i64`);
-      fits = B.tmp();
-      B.line(`${fits} = icmp ule i64 ${wide}, ${cap}`);
-      if (spec.dataView && integer.range.max > Number.MAX_SAFE_INTEGER) {
-        const safe = B.tmp(),
-          both = B.tmp();
-        B.line(`${safe} = icmp ule i64 ${wide}, ${Number.MAX_SAFE_INTEGER}`);
-        B.line(`${both} = and i1 ${fits}, ${safe}`);
-        fits = both;
+      if (size === "i32" && integer.type === "i32" && (!integer.signed || integer.range.min >= 0)) {
+        // Non-negative i32 offset on a 32-bit target: compare directly in i32
+        // without widening to i64 and truncating back.
+        fits = B.tmp();
+        B.line(`${fits} = icmp ule i32 ${integer.name}, ${capacity}`);
+        index = integer.name;
+      } else {
+        const wide = widenInteger(host, integer);
+        const cap = size === "i64" ? capacity : B.tmp();
+        if (size !== "i64") B.line(`${cap} = zext ${size} ${capacity} to i64`);
+        fits = B.tmp();
+        B.line(`${fits} = icmp ule i64 ${wide}, ${cap}`);
+        if (spec.dataView && integer.range.max > Number.MAX_SAFE_INTEGER) {
+          const safe = B.tmp(),
+            both = B.tmp();
+          B.line(`${safe} = icmp ule i64 ${wide}, ${Number.MAX_SAFE_INTEGER}`);
+          B.line(`${both} = and i1 ${fits}, ${safe}`);
+          fits = both;
+        }
+        index = size === "i64" ? wide : B.tmp();
+        if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
       }
-      index = size === "i64" ? wide : B.tmp();
-      if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
     } else {
       let normalized = offset.name;
       if (spec.dataView) {
