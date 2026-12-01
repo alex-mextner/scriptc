@@ -269,24 +269,42 @@ static inline ScrCycHdr *scr_cyc_hdr(void *obj) { return (ScrCycHdr *)obj - 1; }
 
 /* Registry of descriptors by id (copies, so a header reaches its entry
  * points in one step); ids are assigned on first allocation and shared by
- * every thread. The table is static, so memory-constrained builds can shrink
- * it with -DSCR_CYC_MAX_TYPES=<n>; registration traps once a program needs
- * more. Headers store the id in 16 bits. */
+ * every thread. Headers store the id in 16 bits.
+ *
+ * When a build overrides SCR_CYC_MAX_TYPES explicitly (e.g. -DSCR_CYC_MAX_TYPES=4),
+ * the registry uses a fixed static table of that exact capacity. Otherwise the
+ * registry allocates doubling slabs lazily on first registration (44 bytes of
+ * static BSS on 32-bit targets, 88 bytes on 64-bit, and 0 heap bytes until a
+ * cycle-collected type is actually registered). */
 #ifndef SCR_CYC_MAX_TYPES
 #define SCR_CYC_MAX_TYPES ((uint32_t)1 << 15)
+#define SCR_CYC_LAZY_TYPES 1
 #endif
 _Static_assert(SCR_CYC_MAX_TYPES >= 2 && SCR_CYC_MAX_TYPES <= 65536,
                "SCR_CYC_MAX_TYPES must leave id 0 unused and fit a 16-bit header id");
+#ifdef SCR_CYC_LAZY_TYPES
+/* 11 doubling slabs: 32, 32, 64, 128, ..., 16384 -> 32768 total entries. */
+#define SCR_CYC_SLAB_MIN_SHIFT 5u
+#define SCR_CYC_SLAB_MIN (1u << SCR_CYC_SLAB_MIN_SHIFT)
+#define SCR_CYC_NSLABS 11u
+extern ScrCycType *scr_cyc_type_slabs[SCR_CYC_NSLABS];
+static inline const ScrCycType *scr_cyc_type(const ScrCycHdr *h) {
+  uint32_t id = h->id;
+  if (id < SCR_CYC_SLAB_MIN) return &scr_cyc_type_slabs[0][id];
+  uint32_t bit = 31u - (uint32_t)__builtin_clz(id);
+  return &scr_cyc_type_slabs[bit - (SCR_CYC_SLAB_MIN_SHIFT - 1u)][id - (1u << bit)];
+}
+#else
 extern ScrCycType scr_cyc_types[SCR_CYC_MAX_TYPES];
+static inline const ScrCycType *scr_cyc_type(const ScrCycHdr *h) { return &scr_cyc_types[h->id]; }
+#endif
 uint32_t scr_cyc_register(ScrCycType *type);
 static inline uint32_t scr_cyc_type_id(ScrCycType *type) {
   /* Acquire pairs with scr_cyc_register's publishing compare-exchange, so
-   * a thread that sees the id also sees its scr_cyc_types entry. */
+   * a thread that sees the id also sees its registry entry. */
   uint32_t id = __atomic_load_n(&type->id, __ATOMIC_ACQUIRE);
   return id ? id : scr_cyc_register(type);
 }
-
-static inline const ScrCycType *scr_cyc_type(const ScrCycHdr *h) { return &scr_cyc_types[h->id]; }
 /* scr_cyc_type of an object, as a call (scr_cycle.c): for code in a unit
  * that does not name scr_cyc_types otherwise. A unit's first reference to a
  * symbol every program links moves that symbol in the symbol table of every
