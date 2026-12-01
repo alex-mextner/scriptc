@@ -463,7 +463,9 @@ double scr_worker_root(void);
 int scr_worker_argc(void);
 char **scr_worker_argv(void);
 
-#ifdef SCR_WORKERS
+#if defined(__wasm__) && !defined(__wasi__)
+#define scr_getenv(name) ((const char *)NULL)
+#elif defined(SCR_WORKERS)
 #define scr_getenv(name) scr_context_getenv(name)
 #else
 #define scr_getenv(name) getenv(name)

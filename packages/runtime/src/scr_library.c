@@ -274,7 +274,7 @@ static void scr_library_heap_abandon(void) {
  * entry prologue below), and the remediation is the profile's for that
  * code when the program TU's overlay table declares one. */
 
-#if !defined(__wasi__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(__wasm__) && (defined(__GNUC__) || defined(__clang__))
 #define SCR_TRAP_ADDR() ((uint64_t)(uintptr_t)__builtin_return_address(0))
 #else
 #define SCR_TRAP_ADDR() ((uint64_t)0)

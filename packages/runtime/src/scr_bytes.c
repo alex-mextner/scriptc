@@ -456,6 +456,65 @@ ScrBytes *scr_bytes_from_external(void *data, size_t length) {
   return b;
 }
 
+static uint8_t scr_external_empty_byte;
+
+ScrBytes *scr_bytes_from_ptr(uint64_t addr, size_t length) {
+#if !defined(__wasm__)
+  if (addr == 0 && length > 0) {
+    scr_trap("scriptc: externalBytesView requires a non-null pointer for non-zero length\n");
+  }
+#endif
+  ScrBytes *b = malloc(sizeof(ScrBytes));
+  if (!b) scr_bytes_oom();
+  b->rc = 1;
+  b->len = length;
+  b->elem = SCR_BYTES_U8;
+#if defined(__wasm__)
+  b->data = (uint8_t *)(uintptr_t)addr;
+#else
+  b->data = (addr == 0) ? &scr_external_empty_byte : (uint8_t *)(uintptr_t)addr;
+#endif
+  b->backing = NULL;
+  b->is_buffer = false;
+  b->is_data_view = false;
+  b->external = true;
+  b->untransferable = true;
+  b->shared = NULL;
+  b->properties = NULL;
+  b->properties_traced = false;
+  b->borrowed = false;
+  scr_bytes_set_held(b, 0);
+#ifdef SCR_RC_AUDIT
+  scr_live_bytes++;
+#endif
+  return b;
+}
+
+void scr_bytes_update_external(ScrBytes *view, uint64_t addr, size_t length) {
+  if (!view || !view->external || view->backing != NULL || view->elem != SCR_BYTES_U8 ||
+      view->borrowed) {
+    scr_trap("scriptc: updateExternalBytesView requires an external Uint8Array root\n");
+  }
+#if !defined(__wasm__)
+  if (addr == 0 && length > 0) {
+    scr_trap("scriptc: updateExternalBytesView requires a non-null pointer for non-zero length\n");
+  }
+  view->data = (addr == 0) ? &scr_external_empty_byte : (uint8_t *)(uintptr_t)addr;
+#else
+  view->data = (uint8_t *)(uintptr_t)addr;
+#endif
+  view->len = length;
+}
+
+ScrBytes *scr_bytes_wasm_linear_memory(void) {
+#if defined(__wasm__)
+  size_t bytes = (size_t)__builtin_wasm_memory_size(0) * 65536u;
+  return scr_bytes_from_ptr(0, bytes);
+#else
+  return scr_bytes_from_ptr(0, 0);
+#endif
+}
+
 /* ── borrowed views (FFI format 8) ─────────────────────────────────────
  * Each live view over memory an FFI binding lent, and each view derived
  * from one, with the release family and owner value it was lent under.
@@ -1332,7 +1391,7 @@ ScrBytes *scr_bytes_subarray(ScrBytes *b, double start, double end) {
   v->rc = 1;
   v->len = count;
   v->elem = b->elem;
-  v->data = b->data + s * scr_bytes_elem_size(b->elem);
+  v->data = (uint8_t *)((uintptr_t)b->data + s * scr_bytes_elem_size(b->elem));
   v->backing = scr_bytes_retain(owner);
   v->is_buffer = b->is_buffer;
   v->is_data_view = false;
@@ -1751,7 +1810,7 @@ ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double 
   v->rc = 1;
   v->len = (size_t)len; /* elem u8 — len IS the byte length */
   v->elem = SCR_BYTES_U8;
-  v->data = owner->data + (size_t)off;
+  v->data = (uint8_t *)((uintptr_t)owner->data + (size_t)off);
   v->backing = scr_bytes_retain(owner);
   v->is_buffer = false;
   v->is_data_view = true;

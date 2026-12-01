@@ -394,3 +394,46 @@ void scr_bytes_test_borrowed_views(void) {
   scr_ffi_borrow_detach(4, 41);
   assert(scr_bytes_live_count() == before);
 }
+
+/* Zero-copy external pointer views (scr_bytes_from_ptr /
+ * scr_bytes_update_external): reads and writes target the caller's backing
+ * storage directly, DataView/subarray derive from the view, and updating the
+ * view repoints its base and byte length without allocating or freeing the
+ * backing memory. */
+void scr_bytes_test_external_ptr_views(void) {
+  long before = scr_bytes_live_count();
+  uint8_t first[16], second[24];
+  for (size_t i = 0; i < sizeof first; i++) first[i] = (uint8_t)(0x10 + i);
+  for (size_t i = 0; i < sizeof second; i++) second[i] = (uint8_t)(0x80 + i);
+
+  ScrBytes *view = scr_bytes_from_ptr((uint64_t)(uintptr_t)first, sizeof first);
+  assert(view && view->external && view->data == first && view->len == sizeof first);
+  assert(scr_bytes_get(view, 0) == 0x10 && scr_bytes_get(view, 15) == 0x1f);
+
+  scr_bytes_set(view, 3, 0xfe);
+  assert(first[3] == 0xfe);
+
+  ScrBytes *sub = scr_bytes_subarray(view, 2, 6);
+  ScrBytes *dv = scr_dataview_new(view, 4, true, 8);
+  assert(sub->len == 4 && sub->data == first + 2 && sub->data[1] == 0xfe);
+  assert(dv->len == 8 && dv->data == first + 4);
+  scr_bytes_release(dv);
+  scr_bytes_release(sub);
+
+  /* Repoint in place to a second external buffer of different length. */
+  scr_bytes_update_external(view, (uint64_t)(uintptr_t)second, sizeof second);
+  assert(view->external && view->data == second && view->len == sizeof second);
+  assert(scr_bytes_get(view, 0) == 0x80 && scr_bytes_get(view, 23) == 0x97);
+  scr_bytes_set(view, 23, 0x42);
+  assert(second[23] == 0x42);
+
+  /* Zero-length external view (even with addr 0) is valid and never dereferences. */
+  ScrBytes *empty = scr_bytes_from_ptr(0, 0);
+  assert(empty && empty->external && empty->len == 0);
+  scr_bytes_update_external(empty, (uint64_t)(uintptr_t)first, 4);
+  assert(empty->len == 4 && empty->data == first && empty->data[0] == 0x10);
+
+  scr_bytes_release(empty);
+  scr_bytes_release(view);
+  assert(scr_bytes_live_count() == before);
+}

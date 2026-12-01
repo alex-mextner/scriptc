@@ -205,6 +205,16 @@ ScrDyn *scr_worker_new(double root, ScrStr *filename, ScrDyn *options);
 bool scr_shared_array_buffer_is(const ScrDyn *);
 bool scr_buffer_storage_is(const ScrDyn *);
 ScrBytes *scr_bytes_from_external(void *data, size_t length);
+/* Zero-copy external Uint8Array view over [addr, addr + length). On wasm32,
+ * addr == 0 is valid linear memory base 0; on native targets addr == 0 with
+ * length > 0 traps. Releasing the view never frees the underlying memory. +1. */
+ScrBytes *scr_bytes_from_ptr(uint64_t addr, size_t length);
+/* Updates an external Uint8Array view's base address and byte length in place
+ * with zero allocation. Traps if `view` is not an unborrowed external root. */
+void scr_bytes_update_external(ScrBytes *view, uint64_t addr, size_t length);
+/* Zero-copy Uint8Array view over the full WebAssembly linear memory
+ * [0, memory.size * 65536). Returns an empty external view off wasm32. +1. */
+ScrBytes *scr_bytes_wasm_linear_memory(void);
 /* FFI format 8 (ffi-manifest.ts): a Uint8Array over native memory `data`
  * of `len` bytes, lent under `owner` until the call of the binding with
  * runtime id `family` (its release) with the same owner value. NULL data
