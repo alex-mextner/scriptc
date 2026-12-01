@@ -201,6 +201,7 @@ import {
   hasRetainedFfiCallback,
   type FfiCallbackAdapter,
 } from "../ffi-callbacks.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
 import { computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
 import {
@@ -2111,6 +2112,7 @@ export class LlEmitter {
   /** Method names with at least one may-throw implementation — the
    * virtualCall pending check's key. */
   readonly mayThrowMethods = new Set<string>();
+  readonly virtualTargets: VirtualTargets;
   /** Async functions awaited directly at some `await f(...)` site; each
    * gets an await-call entry (emitAsyncAwaitCall). */
   readonly awaitCallees = new Set<string>();
@@ -2909,10 +2911,12 @@ export class LlEmitter {
     const construction = computeConstructionFacts(mod, this.nodeIndex);
     this.freshFieldStores = construction.freshStores;
     this.publishedTypes = computePublishedTypes(mod, this.nodeIndex, construction);
+    this.virtualTargets = new VirtualTargets(mod.classes ?? []);
     const mt = computeMayThrow(mod, {
       stackChecks: !this.wasi && mod.lib === undefined && !windows,
       published: this.publishedTypes,
       nodes: this.nodeIndex,
+      int32Slots: this.int32Slots,
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
       ...(this.requireProofs ? { requireProofs: true } : {}),
     });
@@ -2950,6 +2954,7 @@ export class LlEmitter {
           mod,
           this.positionedFrames ? null : this.stackChecks,
           this.publishedTypes,
+          this.mayThrow,
         )
       : new Set();
     // One field-mutability answer serves immutable fields and traced shapes.
@@ -5847,6 +5852,18 @@ export class LlEmitter {
     B.startBlock(ok);
   }
 
+  /** Whether a virtual call can reach any may-throw implementation in its
+   * static receiver hierarchy (or across all classes when the receiver is not
+   * a closed static class). */
+  virtualCallMayThrow(e: Extract<IrExpr, { kind: "virtualCall" }>): boolean {
+    const resolved = this.virtualTargets.targets(e.className, e.method);
+    if (resolved !== null) {
+      const impls = e.targets !== undefined ? e.targets.map((c) => `%${c}.${e.method}`) : resolved;
+      return impls.some((name) => this.mayThrow.has(name));
+    }
+    return this.mayThrowMethods.has(e.method);
+  }
+
   /** Whether the emitter follows this call with a pending test (the
    * conditions in expr-calls.ts). */
   private callTestsPending(e: IrExpr): boolean {
@@ -5856,7 +5873,7 @@ export class LlEmitter {
       case "new":
         return this.mayThrow.has(`%${e.className}.constructor`);
       case "virtualCall":
-        return this.mayThrowMethods.has(e.method);
+        return this.virtualCallMayThrow(e);
       case "callValue":
         return this.indirectMayThrow;
       default:

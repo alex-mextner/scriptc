@@ -1,5 +1,6 @@
 import { arrayClassDescriptor } from "./classes.js";
 import { mangleRecordNew } from "../mangle.js";
+import { bigintLiteralValue } from "../../ir/uint64-trees.js";
 import { emitBigIntWrap } from "./bigint-wrap.js";
 import { emitUInt64LibCall } from "./uint64-values.js";
 import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
@@ -1409,8 +1410,24 @@ function emitSymbolLibCall(
   // The result joins its frame BEFORE the pending check so an unwind
   // releases the dummy (NULL for refcounted returns) harmlessly.
   const out = host.own({ name: t, type: e.type });
-  if (MAY_THROW_LIB_FNS.has(e.fn)) host.emitPendingCheck();
+  if (MAY_THROW_LIB_FNS.has(e.fn) && !provenNonThrowingLibCall(host, e)) host.emitPendingCheck();
   return out;
+}
+
+function provenNonThrowingLibCall(host: LlvmEmitterContext, e: LibCallExpr): boolean {
+  if ((e.fn === "bigint.asUintN" || e.fn === "bigint.asIntN") && e.args.length === 2) {
+    const bits = e.args[0]!;
+    if (bits.kind === "numLit") {
+      return Number.isInteger(bits.value) && bits.value >= 0 && bits.value <= 64;
+    }
+    const range = host.integerRanges.get(bits);
+    return range != null && range.min >= 0 && range.max <= 64;
+  }
+  if (e.fn === "bigint.shr" && e.args.length === 2) {
+    const shift = bigintLiteralValue(e.args[1]!);
+    return shift !== null && shift >= 0n;
+  }
+  return false;
 }
 
 /** SameValue over doubles, as scr_assert_same_value_f64 computes it: equal

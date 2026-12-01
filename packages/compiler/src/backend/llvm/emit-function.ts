@@ -19,6 +19,7 @@ import {
 } from "../../ir/ir.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
 import { spendable } from "../../contracts/facts-index.js";
+import { stripCloneSuffix } from "../../ir/clone-contracts.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
 import { COLUMN_LOAN_SUFFIX } from "./region-groups.js";
@@ -376,7 +377,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.integerOrNaNLocals = findIntegerOrNaNLocals(emitter, numericFn);
   const checkFreeBase = (name: string): boolean => {
     if (emitter.checkFreeFunctions.has(name)) return true;
-    const stripped = name.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
+    const stripped = stripCloneSuffix(name);
     return stripped !== name && emitter.checkFreeFunctions.has(stripped);
   };
   emitter.currentCheckFree =

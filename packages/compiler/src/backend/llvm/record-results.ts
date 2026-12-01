@@ -1,8 +1,8 @@
 import { constructorEscapePoint } from "../cycle-mutability.js";
+import { extendContractsForClones } from "../../ir/clone-contracts.js";
 import {
   VOID,
   type IrClassDef,
-  type IrContracts,
   type IrExpr,
   type IrFunction,
   type IrModule,
@@ -446,28 +446,10 @@ export function addRecordResultEntries(mod: IrModule, nodes?: IrNodeIndex): IrMo
   if (added.length === 0) return mod;
   let contracts = mod.contracts;
   if (contracts !== undefined) {
-    const mapped = new Map<string, string>();
+    const sourceOf = new Map<string, string>();
     for (const fn of candidates)
-      if (producers.has(fn.name)) mapped.set(fn.name, resultEntryName(fn.name));
-    const keyed = (list: string[]): string[] => {
-      const out = [...list];
-      for (const entry of list) {
-        const split = entry.indexOf("\0");
-        const fnName = split < 0 ? entry : entry.slice(0, split);
-        const copy = mapped.get(fnName);
-        if (copy !== undefined) out.push(split < 0 ? copy : copy + entry.slice(split));
-      }
-      return out;
-    };
-    const next: IrContracts = { ...contracts };
-    if (contracts.int32Params) next.int32Params = keyed(contracts.int32Params);
-    if (contracts.int32Locals) next.int32Locals = keyed(contracts.int32Locals);
-    if (contracts.uint64Params) next.uint64Params = keyed(contracts.uint64Params);
-    if (contracts.uint64Locals) next.uint64Locals = keyed(contracts.uint64Locals);
-    if (contracts.noThrow) next.noThrow = keyed(contracts.noThrow);
-    if (contracts.checkFree) next.checkFree = keyed(contracts.checkFree);
-    if (contracts.immutableParams) next.immutableParams = keyed(contracts.immutableParams);
-    contracts = next;
+      if (producers.has(fn.name)) sourceOf.set(resultEntryName(fn.name), fn.name);
+    contracts = extendContractsForClones(contracts, sourceOf, { skipReturns: true });
   }
   return {
     ...mod,

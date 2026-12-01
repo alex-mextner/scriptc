@@ -14,11 +14,17 @@ import {
   type IrNodeKind,
 } from "../ir/node-index.js";
 import { MAY_THROW_LIB_FNS } from "../ir/builtin-effects.js";
+import { byteNumberAccess } from "../ir/byte-numbers.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "../ir/ir.js";
 import type { IrLibFn } from "../ir/builtin-signatures.js";
-import { MAY_THROW_ARR_METHODS } from "../ir/ir.js";
+import { MAY_THROW_ARR_METHODS, MAY_THROW_BYTES_METHODS } from "../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
-import { unreachableStatements } from "./may-throw.js";
+import { VirtualTargets } from "../ir/virtual-targets.js";
+import {
+  BOUNDED_BIGINT_LIB_CALLS,
+  BOUNDED_BYTES_METHODS,
+  unreachableStatements,
+} from "./may-throw.js";
 import type { PublishedTypes } from "./publication.js";
 import { writesPublished } from "./publication.js";
 
@@ -285,6 +291,8 @@ const CAPTURE_FREE_EXPRS: ReadonlySet<IrExpr["kind"]> = new Set([
   "unionNarrow",
   "libCall",
   "arrIntrinsic",
+  "bytesIntrinsic",
+  "intrinsic",
   "call",
   "new",
   "virtualCall",
@@ -307,6 +315,7 @@ const CAPTURE_FREE_STMTS: ReadonlySet<IrStmt["kind"]> = new Set([
   "fieldSet",
   "recordSet",
   "arraySet",
+  "bytesSet",
 ]);
 
 /** Functions whose frame no stack capture can ever include: a capture runs
@@ -322,10 +331,12 @@ export function captureFreeFunctions(
   mod: IrModule,
   stackChecks: ReadonlySet<string> | null,
   published: PublishedTypes | null,
+  mayThrow?: ReadonlySet<string>,
 ): Set<string> {
   const free = new Set<string>();
   if (mod.workers === true) return free;
   const methodImpls = new Map<string, string[]>();
+  const dispatch = new VirtualTargets(mod.classes ?? []);
   for (const cls of mod.classes ?? []) {
     for (const m of cls.methods ?? []) {
       let list = methodImpls.get(m);
@@ -337,6 +348,9 @@ export function captureFreeFunctions(
   const callees = new Map<string, string[]>();
   for (const fn of mod.functions) {
     if (fn.async === true || fn.generator !== undefined || stackChecks?.has(fn.name)) continue;
+    // Remember CAPTURE_FREE_STMTS excludes tryCatch, so when !mayThrow.has(fn.name),
+    // no operation in this body can throw (not even caught).
+    const fnNoThrow = mayThrow !== undefined && !mayThrow.has(fn.name);
     const tdz = new Set([...tdzGlobals, ...fn.locals.filter((l) => l.tdz).map((l) => l.id)]);
     const calls: string[] = [];
     const bigint = (e: IrExpr): boolean => e.type.kind === "bigint";
@@ -349,16 +363,39 @@ export function captureFreeFunctions(
           if (tdz.has(e.localId)) return false;
           break;
         case "bin":
-          // BigInt division and remainder by zero throw RangeError.
-          if (bigint(e) || bigint(e.left) || bigint(e.right)) return false;
+          // BigInt division and remainder by zero throw RangeError unless proven non-throwing.
+          if (!fnNoThrow && (bigint(e) || bigint(e.left) || bigint(e.right))) return false;
           break;
         case "unary":
-          if (bigint(e) || bigint(e.operand)) return false;
+          if (!fnNoThrow && (bigint(e) || bigint(e.operand))) return false;
           break;
         case "libCall":
-          // Math functions only: they neither throw nor call back.
-          if (!e.fn.startsWith("math.") || MAY_THROW_LIB_FNS.has(e.fn)) return false;
-          break;
+          // Pure math functions and (in proven non-throwing bodies) bounded
+          // BigInt operations neither throw nor construct an Error nor call back.
+          if (e.fn.startsWith("math.") && !MAY_THROW_LIB_FNS.has(e.fn)) break;
+          if (fnNoThrow && BOUNDED_BIGINT_LIB_CALLS.has(e.fn)) break;
+          return false;
+        case "bytesIntrinsic":
+          // Bounded TypedArray/DataView/Buffer reads & writes that cannot throw
+          // never construct an Error or call back into script code.
+          if (
+            BOUNDED_BYTES_METHODS.has(e.method) &&
+            (!MAY_THROW_BYTES_METHODS.has(e.method) || fnNoThrow)
+          )
+            break;
+          if (fnNoThrow && byteNumberAccess(e) !== null) break;
+          return false;
+        case "intrinsic":
+          if (
+            e.name === "experimental.popcnt32" ||
+            e.name === "experimental.ctz32" ||
+            e.name === "experimental.popcnt64" ||
+            e.name === "experimental.ctz64" ||
+            e.name === "experimental.probeEnabled" ||
+            e.name === "experimental.probeFire"
+          )
+            break;
+          return false;
         case "arrIntrinsic": {
           // Methods that cannot throw, over numbers, booleans or strings
           // (no element conversion can run program code) and without a
@@ -379,7 +416,11 @@ export function captureFreeFunctions(
           calls.push(`%${e.className}.constructor`);
           break;
         case "virtualCall": {
-          const impls = methodImpls.get(e.method);
+          const resolved = dispatch.targets(e.className, e.method);
+          const impls =
+            resolved !== null && e.targets !== undefined
+              ? e.targets.map((c) => `%${c}.${e.method}`)
+              : (resolved ?? methodImpls.get(e.method));
           if (impls === undefined) return false;
           calls.push(...impls);
           break;

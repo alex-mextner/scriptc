@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import {
+  BIGINT_T,
   BOOL,
   DYN,
   F64,
@@ -13,6 +14,7 @@ import {
   type IrStmt,
   type IrType,
 } from "../ir/ir.js";
+import { extendContractsForClones, stripCloneSuffix } from "../ir/clone-contracts.js";
 import { completesNormally, computeMayThrow } from "./may-throw.js";
 
 const loc = { file: "tdz.ts", start: 0, end: 1 };
@@ -943,4 +945,93 @@ test("unreachable statements do not seed", () => {
     ),
   );
   expect([...answer.fns].sort()).toEqual(["reachable", "thrower"]);
+});
+
+test("BigInt.asUintN/asIntN with width in [0, 64] does not seed may-throw, while invalid widths still do", () => {
+  const bigParam: IrLocal = { id: "x", name: "x", type: BIGINT_T, mutable: false };
+  const wrap = (fnName: "bigint.asUintN" | "bigint.asIntN", bits: number): IrExpr => ({
+    kind: "libCall",
+    fn: fnName,
+    args: [
+      { kind: "numLit", value: bits, type: F64, loc },
+      { kind: "varRef", localId: "x", type: BIGINT_T, loc },
+    ],
+    type: BIGINT_T,
+    loc,
+  });
+  const makeFn = (name: string, expr: IrExpr): IrFunction => ({
+    name,
+    params: [{ localId: "x", name: "x", type: BIGINT_T }],
+    locals: [bigParam],
+    returnType: BIGINT_T,
+    body: [{ kind: "return", value: expr, loc }],
+    loc,
+  });
+  const answer = computeMayThrow(
+    moduleWith(
+      makeFn("okU64", wrap("bigint.asUintN", 64)),
+      makeFn("okI32", wrap("bigint.asIntN", 32)),
+      makeFn("okZero", wrap("bigint.asUintN", 0)),
+      makeFn("badNeg", wrap("bigint.asUintN", -1)),
+      makeFn("badWide", wrap("bigint.asIntN", 128)),
+    ),
+  );
+  expect([...answer.fns].sort()).toEqual(["badNeg", "badWide"]);
+});
+
+test("virtualCall scopes may-throw edges to the receiver class hierarchy", () => {
+  const cleanBase = fn("%CleanBase.lookup", [{ kind: "return", value: null, loc }], []);
+  const cleanSub = fn("%CleanSub.lookup", [{ kind: "return", value: null, loc }], []);
+  const throwingOther = fn("%Other.lookup", [{ kind: "throw", value, loc }], []);
+  const callVirtual = (className: string): IrStmt =>
+    exprStmt({
+      kind: "virtualCall",
+      className,
+      method: "lookup",
+      args: [{ kind: "unitLit", unit: "undefined", type: { kind: "object", className }, loc }],
+      type: VOID,
+      loc,
+    });
+  const mod: IrModule = {
+    ...moduleWith(
+      cleanBase,
+      cleanSub,
+      throwingOther,
+      fn("cleanCaller", [callVirtual("CleanBase")], []),
+      fn("otherCaller", [callVirtual("Other")], []),
+    ),
+    classes: [
+      { name: "CleanBase", fields: [], methods: ["lookup"], loc },
+      { name: "CleanSub", base: "CleanBase", fields: [], methods: ["lookup"], loc },
+      { name: "Other", fields: [], methods: ["lookup"], loc },
+    ],
+  };
+  const answer = computeMayThrow(mod);
+  expect([...answer.fns].sort()).toEqual(["%Other.lookup", "otherCaller"]);
+});
+
+test("clone contract helpers extend contracts and strip stacked clone suffixes", () => {
+  expect(stripCloneSuffix("scan.int32Params")).toBe("scan");
+  expect(stripCloneSuffix("scan.constLen_.int32Fallback_")).toBe("scan");
+  expect(stripCloneSuffix("scan.typedArg.cb0.nativeNumber_")).toBe("scan");
+  const extended = extendContractsForClones(
+    {
+      checkFree: ["scan"],
+      noThrow: ["scan"],
+      uint64Params: ["scan\0target"],
+      uint64Returns: ["scan"],
+    },
+    new Map([
+      ["scan.int32Params", "scan"],
+      ["scan.int32Fallback", "scan"],
+    ]),
+  );
+  expect(extended.checkFree).toEqual(["scan", "scan.int32Params", "scan.int32Fallback"]);
+  expect(extended.noThrow).toEqual(["scan", "scan.int32Params", "scan.int32Fallback"]);
+  expect(extended.uint64Params).toEqual([
+    "scan\0target",
+    "scan.int32Params\0target",
+    "scan.int32Fallback\0target",
+  ]);
+  expect(extended.uint64Returns).toEqual(["scan", "scan.int32Params", "scan.int32Fallback"]);
 });

@@ -1,3 +1,4 @@
+import { extendContractsForClones } from "./clone-contracts.js";
 import {
   BOOL,
   F64,
@@ -338,23 +339,9 @@ export function specializeNumericCalls(
   );
   let contracts = mod.contracts;
   if (contracts !== undefined) {
-    const propagateFnList = (list: string[] | undefined): string[] | undefined => {
-      if (!list || list.length === 0) return list;
-      const out = [...list];
-      for (const [orig, variant] of variants) {
-        if (list.includes(orig) && !out.includes(variant.name)) out.push(variant.name);
-      }
-      return out;
-    };
-    const nextCheckFree = propagateFnList(contracts.checkFree);
-    const nextNoThrow = propagateFnList(contracts.noThrow);
-    if (nextCheckFree !== contracts.checkFree || nextNoThrow !== contracts.noThrow) {
-      contracts = {
-        ...contracts,
-        ...(nextCheckFree !== undefined ? { checkFree: nextCheckFree } : {}),
-        ...(nextNoThrow !== undefined ? { noThrow: nextNoThrow } : {}),
-      };
-    }
+    const sourceOf = new Map<string, string>();
+    for (const [orig, variant] of variants) sourceOf.set(variant.name, orig);
+    contracts = extendContractsForClones(contracts, sourceOf);
   }
   return {
     ...mod,

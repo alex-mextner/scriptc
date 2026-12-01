@@ -1,3 +1,4 @@
+import { extendContractsForClones } from "./clone-contracts.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import { numLit } from "./build.js";
 import { everyStmtList, mapExprChildren, mapStmtChildren, transformStmtList } from "./traverse.js";
@@ -602,6 +603,7 @@ export function specializeConstantArrayLengths(
     return found;
   }
 
+  const sourceOf = new Map<string, string>();
   function cloneFor(target: IrFunction, paramIndex: number, length: number): IrFunction | null {
     const key = `${target.name}\0${paramIndex}\0${length}`;
     const known = clones.get(key);
@@ -629,6 +631,7 @@ export function specializeConstantArrayLengths(
           clone = { ...candidate, name };
           cloneCounts.set(target.name, count + 1);
           functions.set(name, clone);
+          sourceOf.set(name, sourceOf.get(target.name) ?? target.name);
           pending.push(clone);
         }
       }
@@ -683,5 +686,10 @@ export function specializeConstantArrayLengths(
   for (let position = 0; position < pending.length; position++)
     additions.push(rewriteFunction(pending[position]!));
   if (!additions.length) return mod;
-  return { ...mod, functions: [...rewritten, ...additions] };
+  const contracts = mod.contracts ? extendContractsForClones(mod.contracts, sourceOf) : undefined;
+  return {
+    ...mod,
+    ...(contracts !== undefined ? { contracts } : {}),
+    functions: [...rewritten, ...additions],
+  };
 }

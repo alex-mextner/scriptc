@@ -1,4 +1,5 @@
-import type { IrContracts, IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
+import { extendContractsForClones } from "./clone-contracts.js";
+import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import {
   exprFunctionReference,
   FUNCTION_REFERENCE_KINDS,
@@ -536,36 +537,6 @@ export function specializeCallbackCalls(
       }
   }
   const out: IrModule = { ...mod, functions: functionsOut.filter((fn) => live.has(fn.name)) };
-  if (mod.contracts) out.contracts = copyContracts(mod.contracts, sourceOf);
-  return out;
-}
-
-/** Contract facts keyed by function name hold for each copy of that body. */
-function copyContracts(contracts: IrContracts, sourceOf: ReadonlyMap<string, string>): IrContracts {
-  const sources = new Map<string, string[]>();
-  for (const [copy, source] of sourceOf) {
-    const list = sources.get(source);
-    if (list) list.push(copy);
-    else sources.set(source, [copy]);
-  }
-  const keyed = (list: string[]): string[] => {
-    const out = [...list];
-    for (const entry of list) {
-      const split = entry.indexOf("\0");
-      const fn = split < 0 ? entry : entry.slice(0, split);
-      for (const copy of sources.get(fn) ?? [])
-        out.push(split < 0 ? copy : copy + entry.slice(split));
-    }
-    return out;
-  };
-  const out: IrContracts = { ...contracts };
-  if (contracts.int32Params) out.int32Params = keyed(contracts.int32Params);
-  if (contracts.int32Returns) out.int32Returns = keyed(contracts.int32Returns);
-  if (contracts.int32Locals) out.int32Locals = keyed(contracts.int32Locals);
-  if (contracts.uint64Params) out.uint64Params = keyed(contracts.uint64Params);
-  if (contracts.uint64Returns) out.uint64Returns = keyed(contracts.uint64Returns);
-  if (contracts.uint64Locals) out.uint64Locals = keyed(contracts.uint64Locals);
-  if (contracts.noThrow) out.noThrow = keyed(contracts.noThrow);
-  if (contracts.checkFree) out.checkFree = keyed(contracts.checkFree);
+  if (mod.contracts) out.contracts = extendContractsForClones(mod.contracts, sourceOf);
   return out;
 }

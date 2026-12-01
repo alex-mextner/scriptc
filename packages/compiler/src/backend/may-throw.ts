@@ -17,9 +17,12 @@ import {
   type IntegerRange,
   type IntegerRanges,
 } from "../ir/integer-ranges.js";
+import { stripCloneSuffix } from "../ir/clone-contracts.js";
 import { Int32Slots } from "../ir/int32-slots.js";
+import { VirtualTargets } from "../ir/virtual-targets.js";
 import {
   bigintLiteralValue,
+  inferExactUInt64Locals,
   isUInt64Value,
   provenNonZeroBigInt,
   uint64Mode,
@@ -78,6 +81,10 @@ export function computeMayThrow(
     /** When true (or whenever `facts` is provided), CheckFree drops a bounds
      * throw only for accesses proven locally or attested by `facts`. */
     requireProofs?: boolean;
+    /** Whole-program int32 slot facts (analyzeInt32Slots), when already
+     * computed by the emitter: lets may-throw use the same inferred integer
+     * ranges that function emission uses. */
+    int32Slots?: Int32Slots;
     /** Answer which functions may end a host's step instead (llvm/
      * lent-region.ts): the named functions do, through the same call,
      * construction and indirect edges, and no handler stops it. Nothing
@@ -209,6 +216,7 @@ export function computeMayThrow(
   // Method name → every class's implementation of it (virtualCall callees).
   const methodImpls = new Map<string, string[]>();
   const classes = new Map((mod.classes ?? []).map((cls) => [cls.name, cls]));
+  const dispatch = new VirtualTargets(mod.classes ?? []);
   const constructorClasses = new Map<string, string>();
   const classValueCallers = new Map<string, Set<string>>();
   const tdzGlobals = new Set((mod.globals ?? []).filter((g) => g.tdz).map((g) => g.id));
@@ -236,10 +244,11 @@ export function computeMayThrow(
   const uint64FieldsSet = new Set(mod.contracts?.uint64Fields ?? []);
   const I64_MIN = -(1n << 63n);
   const I64_MAX = (1n << 63n) - 1n;
-  const int32Slots = int32FieldsSet.size > 0 ? new Int32Slots(classes) : null;
+  const int32Slots =
+    options.int32Slots ?? (int32FieldsSet.size > 0 ? new Int32Slots(classes) : null);
   const isCheckFree = (name: string): boolean => {
     if (checkFreeSet.has(name)) return true;
-    const stripped = name.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
+    const stripped = stripCloneSuffix(name);
     return stripped !== name && checkFreeSet.has(stripped);
   };
   // Ranges of the module's constant numeric globals, computed on the first range query.
@@ -263,15 +272,15 @@ export function computeMayThrow(
           ? options.facts.attestedAccesses(fn, fnFacts)
           : undefined,
       ));
-    const uint64Leaf: UInt64Leaf = (e) => {
+    const localBoundsProven = (node: IrExpr | IrStmt): boolean =>
+      !mod.workers && !mod.bytesHeadersMutable && getStrictBounds().has(node);
+    const boundsDischarged = (node: IrExpr | IrStmt): boolean =>
+      (fnCheckFree && (!strictProofs || getStrictBounds().has(node))) || localBoundsProven(node);
+    const externalUint64Leaf: UInt64Leaf = (e) => {
       switch (e.kind) {
         case "varRef":
         case "assignExpr":
-          return uint64LocalsSet.has(`${fn.name}\0${e.localId}`) ||
-            uint64ParamsSet.has(`${fn.name}\0${e.localId}`) ||
-            uint64LocalsSet.has(`\0${e.localId}`)
-            ? "exact"
-            : null;
+          return uint64LocalsSet.has(`\0${e.localId}`) ? "exact" : null;
         case "recordGet":
           return uint64FieldsSet.has(`${e.shapeId}\0${e.field}`) ? "exact" : null;
         case "call":
@@ -292,31 +301,67 @@ export function computeMayThrow(
           return null;
       }
     };
+    let knownUint64Locals: Set<string> | null = null;
+    const getKnownUint64Locals = (): Set<string> => {
+      if (knownUint64Locals !== null) return knownUint64Locals;
+      const declared = new Set<string>();
+      for (const local of fn.locals) {
+        if (
+          uint64LocalsSet.has(`${fn.name}\0${local.id}`) ||
+          uint64ParamsSet.has(`${fn.name}\0${local.id}`)
+        )
+          declared.add(local.id);
+      }
+      const { inferred } = inferExactUInt64Locals(fn, declared, externalUint64Leaf);
+      for (const id of inferred) declared.add(id);
+      knownUint64Locals = declared;
+      return declared;
+    };
+    const uint64Leaf: UInt64Leaf = (e) => {
+      if (e.kind === "varRef" || e.kind === "assignExpr") {
+        if (getKnownUint64Locals().has(e.localId) || uint64LocalsSet.has(`\0${e.localId}`))
+          return "exact";
+        return null;
+      }
+      return externalUint64Leaf(e);
+    };
     let fnRanges: IntegerRanges | null = null;
     const getFnRanges = (): IntegerRanges => {
       if (fnRanges !== null) return fnRanges;
-      const params = new Map<string, IntegerRange>();
+      const slotFacts = options.int32Slots?.facts(fn.name);
+      const params = new Map<string, IntegerRange>(slotFacts?.params ?? []);
       for (const p of fn.params) {
-        if (int32ParamsSet.has(`${fn.name}\0${p.localId}`)) params.set(p.localId, INT32_RANGE);
+        if (!params.has(p.localId) && int32ParamsSet.has(`${fn.name}\0${p.localId}`))
+          params.set(p.localId, INT32_RANGE);
       }
+      const slotLocals = slotFacts?.locals;
+      const slotCall = slotFacts?.call;
+      const slotField = slotFacts?.field;
       fnRanges = analyzeIntegerRanges(fn, {
+        ...slotFacts,
         ...(params.size > 0 ? { params } : {}),
-        ...(int32LocalsSet.size > 0 || constants().size > 0
+        ...(slotLocals !== undefined || int32LocalsSet.size > 0 || constants().size > 0
           ? {
               locals: (id: string) =>
                 constants().get(id) ??
+                slotLocals?.(id) ??
                 (int32LocalsSet.has(`${fn.name}\0${id}`) || int32LocalsSet.has(`\0${id}`)
                   ? INT32_RANGE
                   : null),
             }
           : {}),
-        ...(int32ReturnsSet.size > 0
-          ? { call: (callee: string) => (int32ReturnsSet.has(callee) ? INT32_RANGE : null) }
+        ...(slotCall !== undefined || int32ReturnsSet.size > 0
+          ? {
+              call: (callee: string) =>
+                slotCall?.(callee) ?? (int32ReturnsSet.has(callee) ? INT32_RANGE : null),
+            }
           : {}),
-        ...(int32Slots !== null
+        ...(slotField !== undefined || int32Slots !== null
           ? {
               field: (className: string, field: string) => {
-                const family = int32Slots.family(className, field);
+                const fromSlot = slotField?.(className, field);
+                if (fromSlot !== undefined && fromSlot !== null) return fromSlot;
+                const family = int32Slots?.family(className, field) ?? null;
                 return family !== null && int32FieldsSet.has(family) ? INT32_RANGE : null;
               },
             }
@@ -528,15 +573,30 @@ export function computeMayThrow(
                   rec.args[0].op === "^" ||
                   rec.args[0].op === "<<" ||
                   rec.args[0].op === ">>")) ||
-              (fnCheckFree &&
-                rec.args[0].kind === "bytesIntrinsic" &&
+              (rec.args[0].kind === "bytesIntrinsic" &&
                 rec.args[0].method === "get" &&
                 rec.args[0].receiver.type.kind === "bytes" &&
                 rec.args[0].receiver.type.elem !== "f16" &&
                 rec.args[0].receiver.type.elem !== "f32" &&
                 rec.args[0].receiver.type.elem !== "f64" &&
-                (!strictProofs || getStrictBounds().has(rec.args[0]))) ||
+                boundsDischarged(rec.args[0])) ||
               isProvenIntForBigInt(rec.args[0]))
+          )
+            break;
+          // `BigInt.asUintN(bits, x)` / `BigInt.asIntN(bits, x)` only throw on
+          // an invalid bit count (negative, non-integer, or exceeding the
+          // runtime's BigInt limit). A width proven in [0, 64] never throws.
+          if (
+            (rec.fn === "bigint.asUintN" || rec.fn === "bigint.asIntN") &&
+            rec.args.length === 2 &&
+            (() => {
+              const bits = rec.args[0]!;
+              if (bits.kind === "numLit") {
+                return Number.isInteger(bits.value) && bits.value >= 0 && bits.value <= 64;
+              }
+              const r = getFnRanges().get(bits);
+              return r != null && r.min >= 0 && r.max <= 64;
+            })()
           )
             break;
           // BigInt/UInt64 division is arbitrary-precision (boxed) or unsigned
@@ -562,37 +622,27 @@ export function computeMayThrow(
             rec.args.length === 2 &&
             rec.args[1] !== undefined &&
             (() => {
-              const s = rec.args[1];
-              if (s.kind !== "libCall" || s.fn !== "bigint.parse" || s.args[0]?.kind !== "strLit")
-                return false;
-              try {
-                const v = BigInt(s.args[0].value);
-                return v >= 0n && v < 64n;
-              } catch {
-                return false;
-              }
+              const v = bigintLiteralValue(rec.args[1]);
+              return v !== null && v >= 0n;
             })()
           )
             break;
           if (
-            fnCheckFree &&
             (rec.fn === "bigint.shl" || rec.fn === "bigint.shr") &&
-            (!strictProofs || uint64Mode(rec, uint64Leaf) !== null)
+            ((fnCheckFree && !strictProofs) || uint64Mode(rec, uint64Leaf) !== null)
           )
             break;
           if (
-            fnCheckFree &&
             (rec.fn === "bigint.dataViewGet" ||
               rec.fn === "bigint.dataViewSet" ||
               rec.fn === "bigint.bufferRead") &&
-            (!strictProofs || getStrictBounds().has(rec))
+            boundsDischarged(rec)
           )
             break;
           if (
-            fnCheckFree &&
             rec.fn === "bigint.bufferWrite" &&
             rec.args.length === 5 &&
-            (!strictProofs || getStrictBounds().has(rec)) &&
+            boundsDischarged(rec) &&
             rec.args[3]?.kind === "boolLit" &&
             (rec.args[3].value === false
               ? isUInt64Value(rec.args[1]!, uint64Leaf)
@@ -636,7 +686,7 @@ export function computeMayThrow(
           // never discharged by CheckFree.
           const numAccess = byteNumberAccess(rec);
           if (numAccess !== null) {
-            const boundsOk = fnCheckFree && (!strictProofs || getStrictBounds().has(rec));
+            const boundsOk = boundsDischarged(rec);
             let valueOk = true;
             if (numAccess.write && !numAccess.dataView && !numAccess.floating) {
               const valueRange = byteNumberRange(numAccess);
@@ -687,6 +737,21 @@ export function computeMayThrow(
           // Calling an ASYNC function never unwinds the caller: a body
           // throw becomes a promise rejection (visible only at await).
           const callee = rec.callee;
+          // `BigInt(bytes[i])` lowered through `%bigint.scalar.*(%bytes.idxOr.*)`:
+          // an in-bounds read of an integer TypedArray always yields an exact
+          // integer (never undefined/NaN/fraction), so it cannot throw.
+          if (
+            callee.startsWith("%bigint.scalar.") &&
+            rec.args.length === 1 &&
+            rec.args[0]!.kind === "call" &&
+            rec.args[0]!.callee.startsWith("%bytes.idxOr.") &&
+            rec.args[0]!.args[0]?.type.kind === "bytes" &&
+            rec.args[0]!.args[0]!.type.elem !== "f16" &&
+            rec.args[0]!.args[0]!.type.elem !== "f32" &&
+            rec.args[0]!.args[0]!.type.elem !== "f64" &&
+            boundsDischarged(rec.args[0]!)
+          )
+            break;
           if (!asyncFns.has(callee) && !genFns.has(callee)) f.callees.push(callee);
           break;
         }
@@ -707,10 +772,14 @@ export function computeMayThrow(
           break;
         }
         case "virtualCall": {
-          // The concrete callee is any implementation of this method name
-          // on a class — a sound (slightly wide, cross-hierarchy) cover of
-          // the override set the dispatch can actually reach.
-          const impls = methodImpls.get(rec.method);
+          // Resolve the reachable implementations in the receiver class's
+          // hierarchy (falling back to all classes implementing the method
+          // name only for unknown/interface receivers or runtime classes).
+          const resolved = dispatch.targets(rec.className, rec.method);
+          const impls =
+            resolved !== null && rec.targets !== undefined
+              ? rec.targets.map((c) => `%${c}.${rec.method}`)
+              : (resolved ?? methodImpls.get(rec.method));
           if (impls) f.callees.push(...impls);
           break;
         }
@@ -1205,7 +1274,7 @@ const BOUNDED_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 /** Typed-array reads that run no script code. */
-const BOUNDED_BYTES_METHODS: ReadonlySet<string> = new Set([
+export const BOUNDED_BYTES_METHODS: ReadonlySet<string> = new Set([
   "get",
   "length",
   "subarray",
@@ -1242,7 +1311,7 @@ const BOUNDED_BYTES_METHODS: ReadonlySet<string> = new Set([
 /** These typed BigInt operations take already-converted operands. The native
  * implementation computes on limbs or bytes, or raises a built-in error;
  * it never calls back into the program. Operand evaluation is a separate node. */
-const BOUNDED_BIGINT_LIB_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+export const BOUNDED_BIGINT_LIB_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "bigint.parse",
   "bigint.fromF64",
   "bigint.neg",
@@ -1454,6 +1523,7 @@ export function stackCheckedFunctions(mod: IrModule, nodes?: IrNodeIndex): Set<s
 function stackCheckGraph(mod: IrModule, nodes?: IrNodeIndex): StackCheckGraph {
   const methodImpls = new Map<string, string[]>();
   const memberPrefixes = new Set<string>();
+  const dispatch = new VirtualTargets(mod.classes ?? []);
   for (const cls of mod.classes ?? []) {
     memberPrefixes.add(`%${cls.name}.`);
     for (const m of cls.methods ?? []) {
@@ -1480,9 +1550,15 @@ function stackCheckGraph(mod: IrModule, nodes?: IrNodeIndex): StackCheckGraph {
         case "new":
           out.push(`%${rec.className}.constructor`);
           break;
-        case "virtualCall":
-          out.push(...(methodImpls.get(rec.method) ?? []));
+        case "virtualCall": {
+          const resolved = dispatch.targets(rec.className, rec.method);
+          const impls =
+            resolved !== null && rec.targets !== undefined
+              ? rec.targets.map((c) => `%${c}.${rec.method}`)
+              : (resolved ?? methodImpls.get(rec.method) ?? []);
+          out.push(...impls);
           break;
+        }
         case "closure":
           targets.add(rec.fnName);
           break;

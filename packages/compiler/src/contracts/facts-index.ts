@@ -2,6 +2,7 @@
 
 import type { SourceLocations } from "../backend/source-locations.js";
 import { RESULT_ENTRY_PREFIX } from "../backend/result-slots.js";
+import { stripCloneSuffix } from "../ir/clone-contracts.js";
 import { byteNumberAccess } from "../ir/byte-numbers.js";
 import { BYTES_ELEMENT_SIZE } from "../ir/ir.js";
 import type { IrClassDef, IrExpr, IrFunction, IrLocal, IrStmt, SrcLoc } from "../ir/ir.js";
@@ -155,7 +156,7 @@ export class FactsIndex {
     const rawName = fn.name.startsWith(RESULT_ENTRY_PREFIX)
       ? fn.name.slice(RESULT_ENTRY_PREFIX.length)
       : fn.name;
-    const baseName = rawName.replace(/\.(?:nativeNumber_*|int32Fallback|cb\d+)$/, "");
+    const baseName = stripCloneSuffix(rawName);
     const names = new Set<string>([fn.name, rawName, baseName]);
     if (fn.sourceName) names.add(fn.sourceName);
     return mod.function({ ...at, names: [...names], method: false }) ?? null;

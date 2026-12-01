@@ -108,12 +108,7 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       const offset = left ? left.offset + (e.op === "+" ? e.right.value : -e.right.value) : NaN;
       if (left && Number.isSafeInteger(offset)) return { receiver: left.receiver, offset };
     }
-    if (
-      e.kind === "bin" &&
-      e.op === "|" &&
-      e.right.kind === "numLit" &&
-      e.right.value === 0
-    ) {
+    if (e.kind === "bin" && e.op === "|" && e.right.kind === "numLit" && e.right.value === 0) {
       const left = extent(e.left, cache);
       if (left && left.offset <= 0) return left;
     }
@@ -205,10 +200,14 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
     )
       return null;
     const counter = s.init.localId;
-    let right = s.cond.right,
-      op: string = s.cond.op;
-    if (s.cond.left.kind !== "varRef" || s.cond.left.localId !== counter) {
-      if (right.kind !== "varRef" || right.localId !== counter) return null;
+    let left: IrExpr = s.cond.left;
+    let right: IrExpr = s.cond.right;
+    let op: string = s.cond.op;
+    let delta = affine(left, counter);
+    if (delta === null) {
+      delta = affine(right, counter);
+      if (delta === null) return null;
+      left = s.cond.right;
       right = s.cond.left;
       op = FLIPPED[op] ?? "";
     }
@@ -239,27 +238,43 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
     if (step > 0 && (op === "<" || op === "<=")) {
       const length = extent(right, false),
         start = ranges.get(s.init.init);
-      if (length && start)
-        result = {
-          ...length,
-          counter,
-          offset: length.offset + (op === "<=" ? 1 : 0),
-          minimum: start.min,
-        };
+      const deltaOk =
+        delta === 0 ||
+        ranges.get(left) != null ||
+        (delta > 0 &&
+          delta <= 0x40000000 &&
+          start != null &&
+          start.min >= 0 &&
+          length !== null &&
+          length.offset <= 0);
+      if (length && start && deltaOk) {
+        const offset = length.offset - delta + (op === "<=" ? 1 : 0);
+        if (Number.isSafeInteger(offset))
+          result = {
+            ...length,
+            counter,
+            offset,
+            minimum: start.min,
+          };
+      }
     } else if (
       step < 0 &&
       (op === ">" || op === ">=") &&
       right.kind === "numLit" &&
-      Number.isFinite(right.value)
+      Number.isFinite(right.value) &&
+      (delta === 0 || ranges.get(left) != null)
     ) {
       const start = extent(s.init.init, false);
-      if (start)
-        result = {
-          ...start,
-          counter,
-          offset: start.offset + 1,
-          minimum: op === ">" ? Math.floor(right.value) + 1 : Math.ceil(right.value),
-        };
+      if (start) {
+        const minimum = (op === ">" ? Math.floor(right.value) + 1 : Math.ceil(right.value)) - delta;
+        if (Number.isSafeInteger(minimum))
+          result = {
+            ...start,
+            counter,
+            offset: start.offset + 1,
+            minimum,
+          };
+      }
     }
     return result && stable(s.body, result.receiver, counter) ? result : null;
   }
@@ -417,26 +432,27 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       if (width === 1 && maskedIndexSafe(array.localId, index)) {
         safe = true;
       }
-      if (!safe) for (const bound of active) {
-        if (array.localId !== bound.receiver) continue;
-        if (!integer && !affineRange(index, bound)) continue;
-        const offset = affine(index, bound.counter);
-        if (
-          offset !== null &&
-          bound.minimum + offset >= 0 &&
-          bound.offset + offset + width - 1 <= 0
-        ) {
-          safe = true;
-          break;
+      if (!safe)
+        for (const bound of active) {
+          if (array.localId !== bound.receiver) continue;
+          if (!integer && !affineRange(index, bound)) continue;
+          const offset = affine(index, bound.counter);
+          if (
+            offset !== null &&
+            bound.minimum + offset >= 0 &&
+            bound.offset + offset + width - 1 <= 0
+          ) {
+            safe = true;
+            break;
+          }
+          // counter < L + bound.offset and counter >= bound.minimum put
+          // L + d - counter in [0, L - width].
+          const d = integer ? reversed(index, bound) : null;
+          if (d !== null && bound.offset <= d + 1 && bound.minimum >= d + width) {
+            safe = true;
+            break;
+          }
         }
-        // counter < L + bound.offset and counter >= bound.minimum put
-        // L + d - counter in [0, L - width].
-        const d = integer ? reversed(index, bound) : null;
-        if (d !== null && bound.offset <= d + 1 && bound.minimum >= d + width) {
-          safe = true;
-          break;
-        }
-      }
     }
     proved.set(node, (proved.get(node) ?? true) && safe);
   }

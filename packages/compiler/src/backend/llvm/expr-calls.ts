@@ -1647,14 +1647,14 @@ export function emitCallExpr(
         });
         B.startBlock(done);
         if (e.type.kind === "void") {
-          if (host.mayThrowMethods.has(e.method)) host.emitPendingCheck();
+          if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
           if (borrowed.size > 0) host.releaseTemps(host.frames.pop()!);
           return { name: "", type: e.type };
         }
         const t = B.tmp();
         B.line(`${t} = phi ${ret} ${incoming.join(", ")}`);
         const out = host.own({ name: t, type: e.type });
-        if (host.mayThrowMethods.has(e.method)) host.emitPendingCheck();
+        if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
         if (borrowed.size > 0) {
           host.toFrame(out);
           host.releaseTemps(host.frames.pop()!);
@@ -1664,14 +1664,14 @@ export function emitCallExpr(
       }
       if (e.type.kind === "void") {
         B.line(`call void ${fn}(${argList})`);
-        if (host.mayThrowMethods.has(e.method)) host.emitPendingCheck();
+        if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
         if (borrowed.size > 0) host.releaseTemps(host.frames.pop()!);
         return { name: "", type: e.type };
       }
       const t = B.tmp();
       B.line(`${t} = call ${host.llType(e.type)} ${fn}(${argList})`);
       const out = host.own({ name: t, type: e.type });
-      if (host.mayThrowMethods.has(e.method)) host.emitPendingCheck();
+      if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
       if (borrowed.size > 0) {
         host.toFrame(out);
         host.releaseTemps(host.frames.pop()!);
