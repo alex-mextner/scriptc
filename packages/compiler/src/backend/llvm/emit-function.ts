@@ -833,6 +833,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       B.excCellInvariant &&
       emitter.mod.lib === undefined &&
       emitter.mod.workers !== true &&
+      emitter.mod.threadInstances !== true &&
       emitter.sizeType === "i64" &&
       // Unoptimized code would keep the inline push's values in stack
       // slots of their own; the calls add the frame's 40 bytes and no more.

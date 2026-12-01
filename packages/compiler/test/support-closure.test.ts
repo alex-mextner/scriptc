@@ -521,3 +521,101 @@ export function one(): number {
     }
   });
 });
+
+// Thread-instanced support closures compile scr_exception.c with
+// -DSCR_THREAD_INSTANCES, where scr_exc_active starts NULL per thread and is
+// resolved lazily inside scr_exc_pending(). Callers of throwing helpers must
+// route pending checks and frame links through the runtime rather than loading
+// @scr_exc_active directly, and per-thread initializers must install each
+// thread's stack guard so deep recursion throws a catchable RangeError.
+test("a thread-instanced throwing support closure runs nested throws and stack-overflow catches across threads", async () => {
+  const throwingNested = `function mayFail(n: number): number {
+  if (n < 0) throw new RangeError("neg:" + String(n));
+  return n * 3;
+}
+function dive(n: number): number {
+  if (n <= 0) return 0;
+  const boxed = [n];
+  return boxed[0]! + dive(n - 1);
+}
+export function checkedCall(n: number): number {
+  return mayFail(n) + 1;
+}
+export function caughtCall(n: number): number {
+  try {
+    return mayFail(n);
+  } catch (e) {
+    return e instanceof RangeError ? -e.message.length : -1;
+  }
+}
+export function safeDive(n: number): number {
+  try {
+    return dive(n);
+  } catch (e) {
+    return e instanceof RangeError ? -42 : -1;
+  }
+}
+`;
+  const multiHost = `#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#define STR2(x) #x
+#define STR(x) STR2(x)
+#define SYM(name) STR(__USER_LABEL_PREFIX__) "${INIT}." name
+int32_t init_per_thread(void) __asm__(SYM("per_thread"));
+bool exc_pending(void) __asm__(SYM("exc_pending"));
+void exc_clear(void) __asm__(SYM("exc_clear"));
+double checkedCall(double);
+double caughtCall(double);
+double safeDive(double);
+
+static int inits[3];
+static double ok_vals[3], caught_vals[3], dive_ok[3], dive_ovf[3];
+static int pending_after_throw[3], pending_after_clear[3];
+
+static void *worker(void *arg) {
+  int k = (int)(intptr_t)arg;
+  inits[k] = init_per_thread();
+  ok_vals[k] = checkedCall((double)(k + 1));
+  caught_vals[k] = caughtCall((double)(-k - 1));
+  dive_ok[k] = safeDive(5.0);
+  dive_ovf[k] = safeDive(1000000.0);
+  (void)checkedCall(-1.0);
+  pending_after_throw[k] = exc_pending() ? 1 : 0;
+  exc_clear();
+  pending_after_clear[k] = exc_pending() ? 1 : 0;
+  return NULL;
+}
+
+int main(void) {
+  pthread_t threads[3];
+  for (intptr_t k = 0; k < 3; k++) pthread_create(&threads[k], NULL, worker, (void *)k);
+  for (int k = 0; k < 3; k++) pthread_join(threads[k], NULL);
+  for (int k = 0; k < 3; k++) {
+    printf("t%d:%d,%g,%g,%g,%g,%d,%d\\n", k, inits[k], ok_vals[k], caught_vals[k], dive_ok[k],
+           dive_ovf[k], pending_after_throw[k], pending_after_clear[k]);
+  }
+  return 0;
+}
+`;
+  await inDir("scriptc-support-thread-throws-", async (dir) => {
+    const llRes = await buildClosure(dir, throwingNested, "llvm", { threadInstances: true });
+    if (!llRes.ok) throw new Error(llRes.messages.join("\n"));
+    const ir = await readFile(llRes.path, "utf8");
+    expect(ir).not.toMatch(/load ptr, ptr @scr_exc_active/);
+    expect(ir).toMatch(/@scr_stack_guard = internal thread_local global/);
+
+    const objRes = await buildClosure(dir, throwingNested, "obj", { threadInstances: true });
+    if (!objRes.ok) throw new Error(objRes.messages.join("\n"));
+    await writeFile(join(dir, "host.c"), multiHost);
+    const exe = join(dir, "host");
+    await execFileAsync("cc", [join(dir, "host.c"), objRes.path, "-pthread", "-o", exe]);
+    const { stdout } = await execFileAsync(exe);
+    expect(stdout.trim().split("\n")).toEqual([
+      "t0:0,4,-6,15,-42,1,0",
+      "t1:0,7,-6,15,-42,1,0",
+      "t2:0,10,-6,15,-42,1,0",
+    ]);
+  });
+}, 30000);

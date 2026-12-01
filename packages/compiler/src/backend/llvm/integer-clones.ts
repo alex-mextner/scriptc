@@ -494,6 +494,9 @@ export interface IntegerCloneHost {
   /** An ELF worker executable: the stack guard is per thread, and clones
    * poll the thread's pending word, which a stop request also sets. */
   readonly executableTls: boolean;
+  /** Whether `@scr_stack_guard` has thread-local storage (ELF worker
+   * executables and thread-instanced support closures). */
+  readonly threadLocalStackGuard?: boolean;
 }
 
 interface NumValue {
@@ -910,7 +913,7 @@ class CloneEmitter {
     host.declare(`declare ptr @llvm.stacksave.p0()`);
     host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
     host.declare(`declare void @scr_stack_overflow()`);
-    host.declare(stackGuardDecl(host.executableTls));
+    host.declare(stackGuardDecl(host.threadLocalStackGuard ?? host.executableTls));
     const sp = B.tmp();
     const guard = B.tmp();
     const low = B.tmp();
@@ -940,7 +943,7 @@ class CloneEmitter {
    * continuing at the overflow block past the guard. */
   private consumeFrame(): void {
     const { B } = this;
-    this.host.declare(stackGuardDecl(this.host.executableTls));
+    this.host.declare(stackGuardDecl(this.host.threadLocalStackGuard ?? this.host.executableTls));
     const depth = B.tmp();
     const next = B.tmp();
     const guardPtr = B.tmp();

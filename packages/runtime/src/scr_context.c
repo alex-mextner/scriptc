@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* pthread_getattr_np */
+#endif
 #include "scr_runtime.h"
 /* worker.performance: a worker thread's loop-utilization snapshot, published
  * by scr_perf_loop.c on each loop turn once the worker unit installs it. */
@@ -387,18 +390,20 @@ ScrDyn *scr_worker_thread_name_current(void) {
 #endif
 
 /* ── native stack guard ─────────────────────────────────────────────────
- * Executables call scr_stack_guard_init on every context's thread before
- * compiled code runs; async fibers install their own guard on each switch
- * (scr_async.c). The guard itself is defined in scr_exception.c. Platforms
- * without a known stack extent keep the guard at zero, which leaves the
- * generated entry checks inert. */
-#if defined(__linux__) && !defined(SCR_LIB)
-#include <sys/auxv.h>
-#include <sys/resource.h>
-#elif defined(__APPLE__) && !defined(SCR_LIB)
+ * Executables and library initializers call scr_stack_guard_init on each
+ * thread before compiled code runs; async fibers install their own guard on
+ * each switch (scr_async.c). The guard itself is defined in scr_exception.c.
+ * Platforms without a known stack extent keep the guard at zero, which leaves
+ * the generated entry checks inert. */
+#if defined(__linux__)
+#if defined(SCR_WORKERS) || defined(SCR_THREAD_INSTANCES)
 #include <pthread.h>
 #endif
-#if defined(__linux__) && defined(SCR_WORKERS) && !defined(SCR_LIB)
+#if !defined(SCR_THREAD_INSTANCES)
+#include <sys/auxv.h>
+#include <sys/resource.h>
+#endif
+#elif defined(__APPLE__)
 #include <pthread.h>
 #endif
 
@@ -444,7 +449,7 @@ uintptr_t scr_stack_guard_get(void) { return scr_stack_guard; }
 #endif
 
 void scr_stack_guard_init(void) {
-#if defined(__APPLE__) && !defined(SCR_LIB)
+#if defined(__APPLE__)
 #ifdef SCR_STACK_GUARD_TSD
   (void)pthread_once(&scr_stack_guard_once, scr_stack_guard_key_init);
 #endif
@@ -452,7 +457,18 @@ void scr_stack_guard_init(void) {
   uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(self);
   size_t size = pthread_get_stacksize_np(self);
   if (high > size) SCR_STACK_GUARD_SET(scr_stack_guard_for(high - size, size));
-#elif defined(__linux__) && !defined(SCR_LIB)
+#elif defined(__linux__)
+#ifdef SCR_THREAD_INSTANCES
+  /* Thread-instanced libraries run on arbitrary host threads: the thread
+   * library knows each thread's exact extent. */
+  pthread_attr_t attr;
+  void *low = NULL;
+  size_t size = 0;
+  if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
+  if (pthread_attr_getstack(&attr, &low, &size) == 0 && low && size)
+    scr_stack_guard = scr_stack_guard_for((uintptr_t)low, size);
+  pthread_attr_destroy(&attr);
+#else
 #ifdef SCR_WORKERS
   if (!scr_context_is_main()) {
     /* Worker threads: the thread library knows the exact extent. */
@@ -487,6 +503,7 @@ void scr_stack_guard_init(void) {
   if (page == 0 || (page & (page - 1)) != 0) page = 4096;
   high = (high + page - 1) & ~(page - 1);
   if (high > size) scr_stack_guard = scr_stack_guard_for(high - size, size);
+#endif
 #endif
 }
 

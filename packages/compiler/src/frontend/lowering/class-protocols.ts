@@ -1769,7 +1769,10 @@ export class ClassProtocols {
    * structural type. */
   private originsOf(source: ts.Type, facts: FlowFacts): Set<ts.Symbol> {
     const out = new Set<ts.Symbol>();
+    const seen = new Set<ts.Type>();
     const add = (type: ts.Type): void => {
+      if (seen.has(type)) return;
+      seen.add(type);
       if (type.isUnionType() || type.isIntersectionType()) {
         for (const part of ts.constituentTypes(type)) add(part);
         return;
@@ -2663,13 +2666,19 @@ export class ClassProtocols {
     );
   }
 
-  private carriesIdentity(type: ts.Type, marked: ReadonlySet<ts.Symbol>): boolean {
+  private carriesIdentity(
+    type: ts.Type,
+    marked: ReadonlySet<ts.Symbol>,
+    seen: Set<ts.Type> = new Set(),
+  ): boolean {
+    if (seen.has(type)) return false;
+    seen.add(type);
     if (type.isUnionType() || type.isIntersectionType())
-      return ts.constituentTypes(type).some((part) => this.carriesIdentity(part, marked));
+      return ts.constituentTypes(type).some((part) => this.carriesIdentity(part, marked, seen));
     if ((type.flags & ts.TypeFlags.Object) === 0) return false;
     if (this.checker.isArrayType(type)) {
       const [element] = this.checker.getTypeArguments(type as ts.TypeReference);
-      return element !== undefined && this.carriesIdentity(element, marked);
+      return element !== undefined && this.carriesIdentity(element, marked, seen);
     }
     if (this.isProgramClassInstance(type)) return true;
     // A Map or Set is a live collection: a record built from it answers the
@@ -2724,13 +2733,22 @@ export class ClassProtocols {
     marked: Set<ts.Symbol>,
     site: { node: ts.CallExpression | ts.NewExpression; index: number } | null,
     record: boolean,
+    seen: Map<ts.Type, Set<ts.Type>> = new Map(),
   ): boolean {
+    let seenTargets = seen.get(source);
+    if (seenTargets !== undefined) {
+      if (seenTargets.has(target)) return false;
+      seenTargets.add(target);
+    } else {
+      seenTargets = new Set([target]);
+      seen.set(source, seenTargets);
+    }
     if (source.isUnionType()) {
       let changed = false;
       for (const part of ts.constituentTypes(source))
         if (
           this.carriesIdentity(part, marked) &&
-          this.markTarget(part, target, marked, site, false)
+          this.markTarget(part, target, marked, site, false, seen)
         )
           changed = true;
       return changed;
@@ -2749,14 +2767,16 @@ export class ClassProtocols {
       }
       let changed = false;
       for (const part of accepting)
-        if (this.markTarget(source, part, marked, site, false)) changed = true;
+        if (this.markTarget(source, part, marked, site, false, seen)) changed = true;
       return changed;
     }
     if (this.checker.isArrayType(source) && this.checker.isArrayType(target)) {
       const [from] = this.checker.getTypeArguments(source as ts.TypeReference);
       const [to] = this.checker.getTypeArguments(target as ts.TypeReference);
       return (
-        from !== undefined && to !== undefined && this.markTarget(from, to, marked, site, false)
+        from !== undefined &&
+        to !== undefined &&
+        this.markTarget(from, to, marked, site, false, seen)
       );
     }
     if (!this.isStructuralTarget(target)) return false;

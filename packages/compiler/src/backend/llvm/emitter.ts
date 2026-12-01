@@ -2374,6 +2374,7 @@ export class LlEmitter {
       pendingTestLines: (dest: string) => this.pendingTestLines(dest),
       cloneReferences: this.cloneReferences,
       executableTls: this.executableTls,
+      threadLocalStackGuard: this.executableTls || this.mod.threadInstances === true,
     };
   }
   /** Immutable module constants (contract types) whose graphs become
@@ -5542,7 +5543,11 @@ export class LlEmitter {
    * programs keep the runtime call, which is emitPendingCheck's path there
    * too (workers also observe cross-thread termination in it). */
   pendingTestLines(dest: string): string[] {
-    if (this.mod.lib !== undefined || this.mod.workers === true) {
+    if (
+      this.mod.lib !== undefined ||
+      this.mod.workers === true ||
+      this.mod.threadInstances === true
+    ) {
       this.declare(`declare zeroext i1 @scr_exc_pending()`);
       return [`  ${dest} = call zeroext i1 @scr_exc_pending()`];
     }
@@ -5601,7 +5606,7 @@ export class LlEmitter {
       B.condBr(guard, test, skip);
       B.startBlock(test);
     }
-    if (this.mod.lib !== undefined) {
+    if (this.mod.lib !== undefined || this.mod.threadInstances === true) {
       this.declare(`declare zeroext i1 @scr_exc_pending()`);
       const p = B.tmp();
       B.line(`${p} = call zeroext i1 @scr_exc_pending()`);
@@ -5840,7 +5845,8 @@ export class LlEmitter {
       B.line(`${fallback} = inttoptr i64 ${raw} to ptr`);
       test(fallback);
     } else {
-      const tl = this.mod.workers === true ? "thread_local " : "";
+      const tl =
+        this.mod.workers === true || this.mod.threadInstances === true ? "thread_local " : "";
       this.declare(`@scr_stack_guard = external ${tl}global ptr`);
       const guard = B.tmp();
       B.line(`${guard} = load ptr, ptr @scr_stack_guard`);

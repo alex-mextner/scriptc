@@ -403,3 +403,37 @@ export function at(i: number): number {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("--export-init installs the stack guard whenever the module emits stack checks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-export-init-stack-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    await writeFile(
+      entry,
+      `function recurse(n: number): number {
+  if (n <= 0) return 0;
+  const arr = [n];
+  return arr[0]! + recurse(n - 1);
+}
+export function run(n: number): number {
+  return recurse(n);
+}
+`,
+    );
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      exportInit: "main_init",
+    });
+    if (!res.ok) throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const ll = await readFile(llPath, "utf8");
+    const init = /^define i32 @main_init\(\)[^\n]*\{[\s\S]*?^\}/m.exec(ll);
+    expect(init).not.toBeNull();
+    expect(init![0]).toContain("call void @scr_stack_guard_init()");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

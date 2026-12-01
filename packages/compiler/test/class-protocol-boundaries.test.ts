@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -85,3 +86,54 @@ console.log(makeLive().size);`,
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("cyclic union and array type aliases do not overflow ClassProtocols identity analysis", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-cyclic-identity-"));
+  try {
+    const entry = join(directory, "main.ts");
+    const binPath = join(directory, "main");
+    writeFileSync(
+      entry,
+      `interface LeafView {
+  readonly id: number;
+  label(): string;
+}
+class Leaf implements LeafView {
+  constructor(readonly id: number) {}
+  label(): string {
+    return "leaf:" + String(this.id);
+  }
+}
+type NestedScalar = number | NestedScalar[];
+type NestedLeaf = Leaf | NestedLeaf[];
+type NestedView = LeafView | NestedView[];
+
+function passScalar(x: NestedScalar): number {
+  return typeof x === "number" ? x : x.length;
+}
+function describeLeaf(v: LeafView): string {
+  return v.label();
+}
+function acceptView(v: NestedView): string {
+  return Array.isArray(v) ? "arr:" + String(v.length) : describeLeaf(v);
+}
+
+const a: NestedScalar = [1, [2, 3]];
+const b: NestedLeaf = new Leaf(7);
+const c: NestedLeaf = [b];
+console.log(passScalar(a), acceptView(b), acceptView(c));
+`,
+    );
+    const result = await compile(entry, {
+      outDir: directory,
+      outPath: binPath,
+      sanitize: process.env["SCRIPTC_SAN"] === "1",
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const out = execFileSync(binPath, { encoding: "utf8", timeout: 10000 }).trim();
+    expect(out).toBe("2 leaf:7 arr:1");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 30000);

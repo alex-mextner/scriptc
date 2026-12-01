@@ -1524,13 +1524,16 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       // for it to read. The error-class interval stamps stay main's: every
       // kept-exports object of a host shares the runtime's one table, which
       // no object may renumber for the others, and an object that names no
-      // runtime symbol links without the runtime. An object that carries its
-      // support closure owns its runtime instance instead, so its
-      // initializer installs the stack guard and stamps the intervals first,
+      // runtime symbol links without the runtime. An object that emits stack
+      // checks already links against the runtime and installs the calling
+      // thread's stack guard so scr_stack_guard is never left 0 in a native
+      // library. An object that carries its support closure owns its runtime
+      // instance instead, so its initializer also stamps the intervals first,
       // as main does; both are stores a repeat call makes again unchanged.
-      const owned = emitter.supportClosure
-        ? [...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []), ...stamps]
-        : [];
+      const owned = [
+        ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+        ...(emitter.supportClosure ? stamps : []),
+      ];
       out.push(
         `define i32 @${exportInitSymbol(emitter.mod, emitter.exportInit)}() ${FN_ATTRS} {`,
         `entry:`,
