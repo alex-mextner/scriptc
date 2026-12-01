@@ -2,7 +2,7 @@ import { ts7Diagnostic, type Ts7Diagnostic } from "./diagnostic.js";
 import type { SourceFile } from "./ast-types.js";
 import { AstFile, AstNode } from "./ast-node.js";
 import type { QueryTransport, Ts7BorrowedQuery } from "./query-transport.js";
-import { rpcQueryTransport, Ts7RpcClient } from "./rpc-client.js";
+import { rpcQueryTransport, type Ts7RpcClient } from "./rpc-client.js";
 import { SemanticChecker } from "./semantic-checker.js";
 import { SemanticSnapshot, type SemanticDocument } from "./semantic-model.js";
 import { parseSemanticJson } from "./semantic-json.js";
@@ -172,7 +172,7 @@ export class Ts7Session {
     if (typeof transport === "function") {
       this.transport = { request: transport };
       this.borrowed = true;
-    } else if (transport instanceof Ts7RpcClient) {
+    } else if ("requestBytes" in transport) {
       this.transport = rpcQueryTransport(transport);
       this.borrowed = borrowedOption;
     } else {

@@ -1033,7 +1033,7 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       invalidateLin(loopWrites);
       if (s.cond) expr(s.cond, active);
       if (s.update) stmt(s.update, active);
-      const { thenFacts } = s.cond ? linFactsFromCond(s.cond) : { thenFacts: [] };
+      const thenFacts: LinExpr[] = s.cond ? linFactsFromCond(s.cond).thenFacts : [];
       const bound = loopBound(s);
       const body = bound ? [...active, bound] : active;
       linFactStack.push([...thenFacts]);

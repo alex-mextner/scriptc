@@ -2320,8 +2320,11 @@ function lowerTupleIndexRead(
   // evaluates it before the key.
   const stableObj = settle(obj, "%tupleReceiver", !isSafeToDiscard(index));
   const stableIndex = settle(index, "%tupleIndex");
+  // Record shapes sort fields lexicographically ("10" before "2"), while a
+  // tuple's field names are its numeric positions "0".."n-1".
+  const fields = [...shape.fields].sort((a, b) => Number(a.name) - Number(b.name));
   const readAt = (position: number): IrExpr => {
-    const field = shape.fields[position]!;
+    const field = fields[position]!;
     const get: IrExpr = {
       kind: "recordGet",
       obj: stableObj,

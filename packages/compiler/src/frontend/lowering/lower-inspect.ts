@@ -2719,8 +2719,9 @@ function inspectHelper(lowerer: Lowerer, t: IrType, loc: SrcLoc): string {
           },
           ...begin(),
         ];
+        const fields = [...shape.fields].sort((a, b) => Number(a.name) - Number(b.name));
         for (let i = 0; i < count; i++) {
-          const f = shape.fields[i]!;
+          const f = fields[i]!;
           body.push({
             kind: "if",
             cond: lt(numLit(i, loc), lim()),
