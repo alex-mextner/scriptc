@@ -703,6 +703,20 @@ export function computeMayThrow(
             if (!boundsOk || !valueOk) f.throws = true;
             break;
           }
+          // Same-element-type TypedArray.set() (and fused dst.set(src.subarray(...), off))
+          // only throws RangeError when the target offset/slice bounds overflow dst.length
+          // (or when the views registry can observe a detached buffer). Discharge it when
+          // bounds are proven by CheckFree or local bytes-bounds.
+          if (
+            rec.method === "setFrom" &&
+            !mod.bytesViewsRegistry &&
+            rec.receiver.type.kind === "bytes" &&
+            rec.args[0]?.type.kind === "bytes" &&
+            rec.receiver.type.elem === rec.args[0].type.elem &&
+            boundsDischarged(rec)
+          ) {
+            break;
+          }
           if (MAY_THROW_BYTES_METHODS.has(rec.method)) {
             f.throws = true;
           }

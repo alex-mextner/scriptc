@@ -1,9 +1,74 @@
 import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
 import type { IntegerRanges } from "../../ir/integer-ranges.js";
-import { integerArithmeticRange, type IntegerRange } from "../../ir/integer-ranges.js";
+import { integerArithmeticRange, type IntegerRange, withinInt32 } from "../../ir/integer-ranges.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import { isStableReceiverOperand } from "../../ir/analysis.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
+
+/** A linear integer expression `constant + sum(coeff * atom)` over local IDs
+ * (`id`) and fixed typed-array lengths (`\0len:${receiverId}`), representing
+ * the inequality `expr <= 0` when stored as a path fact. */
+interface LinExpr {
+  readonly constant: number;
+  readonly terms: ReadonlyMap<string, number>;
+}
+
+const LEN_PREFIX = "\0len:";
+
+function linConst(value: number): LinExpr {
+  return { constant: value, terms: new Map() };
+}
+
+function linAtom(key: string): LinExpr {
+  return { constant: 0, terms: new Map([[key, 1]]) };
+}
+
+function linAdd(a: LinExpr, b: LinExpr, sign: 1 | -1): LinExpr | null {
+  const constant = a.constant + sign * b.constant;
+  if (!Number.isSafeInteger(constant)) return null;
+  const terms = new Map<string, number>(a.terms);
+  for (const [key, coeff] of b.terms) {
+    const next = (terms.get(key) ?? 0) + sign * coeff;
+    if (!Number.isSafeInteger(next)) return null;
+    if (next === 0) terms.delete(key);
+    else terms.set(key, next);
+  }
+  return { constant, terms };
+}
+
+function linNeg(a: LinExpr): LinExpr | null {
+  const constant = -a.constant;
+  if (!Number.isSafeInteger(constant)) return null;
+  const terms = new Map<string, number>();
+  for (const [key, coeff] of a.terms) {
+    const neg = -coeff;
+    if (!Number.isSafeInteger(neg)) return null;
+    terms.set(key, neg);
+  }
+  return { constant, terms };
+}
+
+function linSameTerms(a: LinExpr, b: LinExpr): boolean {
+  if (a.terms.size !== b.terms.size) return false;
+  for (const [key, coeff] of a.terms) {
+    if (b.terms.get(key) !== coeff) return false;
+  }
+  return true;
+}
+
+function linTouchesAny(lin: LinExpr, ids: ReadonlySet<string>): boolean {
+  if (ids.size === 0) return false;
+  for (const key of lin.terms.keys()) {
+    const localId = key.startsWith(LEN_PREFIX) ? key.slice(LEN_PREFIX.length) : key;
+    if (ids.has(localId)) return true;
+  }
+  return false;
+}
+
+function linShiftConst(lin: LinExpr, delta: number): LinExpr | null {
+  const constant = lin.constant + delta;
+  return Number.isSafeInteger(constant) ? { constant, terms: lin.terms } : null;
+}
 
 interface Extent {
   receiver: string;
@@ -456,9 +521,308 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
     }
     proved.set(node, (proved.get(node) ?? true) && safe);
   }
+  /** Active linear inequalities `expr <= 0` and local definitions along the
+   * current path, invalidated whenever a statement mutates a referenced local. */
+  const linFactStack: LinExpr[][] = [];
+  const linDefStack: Map<string, LinExpr>[] = [];
+
+  function lookupDef(id: string): LinExpr | undefined {
+    for (let i = linDefStack.length - 1; i >= 0; i--) {
+      const hit = linDefStack[i]!.get(id);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
+  }
+
+  function linFromExpr(e: IrExpr): LinExpr | null {
+    if (e.kind === "numLit") {
+      return Number.isSafeInteger(e.value) && !Object.is(e.value, -0) ? linConst(e.value) : null;
+    }
+    if (
+      e.kind === "bytesIntrinsic" &&
+      (e.method === "length" ||
+        (e.method === "byteLength" &&
+          e.receiver.type.kind === "bytes" &&
+          (e.receiver.type.elem === "u8" || e.receiver.type.elem === "u8c"))) &&
+      e.receiver.kind === "varRef" &&
+      eligible(e.receiver.localId)
+    ) {
+      return linAtom(`${LEN_PREFIX}${e.receiver.localId}`);
+    }
+    if (e.kind === "varRef" && eligible(e.localId) && ranges.get(e) != null) {
+      return lookupDef(e.localId) ?? linAtom(e.localId);
+    }
+    if (e.kind === "unary" && e.op === "-" && ranges.get(e) != null) {
+      const inner = linFromExpr(e.operand);
+      return inner ? linNeg(inner) : null;
+    }
+    if (e.kind === "bin" && (e.op === "+" || e.op === "-") && ranges.get(e) != null) {
+      const left = linFromExpr(e.left);
+      if (!left) return null;
+      const right = linFromExpr(e.right);
+      return right ? linAdd(left, right, e.op === "+" ? 1 : -1) : null;
+    }
+    if (e.kind === "bin" && e.op === "|") {
+      if (e.right.kind === "numLit" && e.right.value === 0 && withinInt32(ranges.get(e.left))) {
+        return linFromExpr(e.left);
+      }
+      if (e.left.kind === "numLit" && e.left.value === 0 && withinInt32(ranges.get(e.right))) {
+        return linFromExpr(e.right);
+      }
+    }
+    return null;
+  }
+
+  function linFactsFromCond(cond: IrExpr): { thenFacts: LinExpr[]; elseFacts: LinExpr[] } {
+    if (cond.kind === "logical" && cond.op === "&&") {
+      const l = linFactsFromCond(cond.left);
+      const r = linFactsFromCond(cond.right);
+      return { thenFacts: [...l.thenFacts, ...r.thenFacts], elseFacts: [] };
+    }
+    if (cond.kind === "logical" && cond.op === "||") {
+      const l = linFactsFromCond(cond.left);
+      const r = linFactsFromCond(cond.right);
+      return { thenFacts: [], elseFacts: [...l.elseFacts, ...r.elseFacts] };
+    }
+    if (cond.kind === "unary" && cond.op === "!") {
+      const inner = linFactsFromCond(cond.operand);
+      return { thenFacts: inner.elseFacts, elseFacts: inner.thenFacts };
+    }
+    if (cond.kind !== "bin") return { thenFacts: [], elseFacts: [] };
+    const ll = linFromExpr(cond.left);
+    const lr = ll ? linFromExpr(cond.right) : null;
+    if (!ll || !lr) return { thenFacts: [], elseFacts: [] };
+    const lMinusR = linAdd(ll, lr, -1);
+    const rMinusL = linAdd(lr, ll, -1);
+    if (!lMinusR || !rMinusL) return { thenFacts: [], elseFacts: [] };
+    const lLtR = linShiftConst(lMinusR, 1);
+    const rLtL = linShiftConst(rMinusL, 1);
+    switch (cond.op) {
+      case "<":
+        return { thenFacts: lLtR ? [lLtR] : [], elseFacts: [rMinusL] };
+      case "<=":
+        return { thenFacts: [lMinusR], elseFacts: rLtL ? [rLtL] : [] };
+      case ">":
+        return { thenFacts: rLtL ? [rLtL] : [], elseFacts: [lMinusR] };
+      case ">=":
+        return { thenFacts: [rMinusL], elseFacts: lLtR ? [lLtR] : [] };
+      case "===":
+        return { thenFacts: [lMinusR, rMinusL], elseFacts: [] };
+      case "!==":
+        return { thenFacts: [], elseFacts: [lMinusR, rMinusL] };
+      default:
+        return { thenFacts: [], elseFacts: [] };
+    }
+  }
+
+  function collectWrittenLocals(stmts: IrStmt[], exprNode?: IrExpr): Set<string> {
+    const written = new Set<string>();
+    const onExpr = (e: IrExpr): boolean => {
+      if (e.kind === "assignExpr" || e.kind === "incDec") written.add(e.localId);
+      return true;
+    };
+    const onStmt = (s: IrStmt): boolean => {
+      if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl") written.add(s.localId);
+      else if (s.kind === "tryCatch" && s.catchLocalId) written.add(s.catchLocalId);
+      return true;
+    };
+    if (exprNode !== undefined) {
+      everyExprChild(
+        exprNode,
+        (child) => {
+          onExpr(child);
+          return everyExprChild(child, onExpr, (st) =>
+            everyStmtList([st], { expr: onExpr, stmt: onStmt }),
+          );
+        },
+        (st) => everyStmtList([st], { expr: onExpr, stmt: onStmt }),
+      );
+      onExpr(exprNode);
+    }
+    if (stmts.length > 0) everyStmtList(stmts, { expr: onExpr, stmt: onStmt });
+    return written;
+  }
+
+  function invalidateLin(written: ReadonlySet<string>): void {
+    if (written.size === 0) return;
+    for (let i = 0; i < linFactStack.length; i++) {
+      const list = linFactStack[i]!;
+      let write = 0;
+      for (let j = 0; j < list.length; j++) {
+        if (!linTouchesAny(list[j]!, written)) list[write++] = list[j]!;
+      }
+      list.length = write;
+    }
+    for (let i = 0; i < linDefStack.length; i++) {
+      const map = linDefStack[i]!;
+      for (const [id, def] of map) {
+        if (written.has(id) || linTouchesAny(def, written)) map.delete(id);
+      }
+    }
+  }
+
+  function collectActiveLinFacts(active: Bound[]): LinExpr[] {
+    const facts: LinExpr[] = [];
+    for (const frame of linFactStack) {
+      for (const f of frame) facts.push(f);
+    }
+    for (const bound of active) {
+      // counter >= bound.minimum => -counter + minimum <= 0
+      const lower = linShiftConst(
+        { constant: 0, terms: new Map([[bound.counter, -1]]) },
+        bound.minimum,
+      );
+      if (lower) facts.push(lower);
+      // counter < len(receiver) + bound.offset => counter - len(receiver) + (1 - bound.offset) <= 0
+      const upper = linShiftConst(
+        {
+          constant: 0,
+          terms: new Map([
+            [bound.counter, 1],
+            [`${LEN_PREFIX}${bound.receiver}`, -1],
+          ]),
+        },
+        1 - bound.offset,
+      );
+      if (upper) facts.push(upper);
+    }
+    return facts;
+  }
+
+  function proveNonPositive(target: LinExpr, facts: readonly LinExpr[]): boolean {
+    if (target.terms.size === 0) return target.constant <= 0;
+    // Any typed-array length is non-negative: -len(r) + c <= 0 for c <= 0.
+    if (target.terms.size === 1) {
+      for (const [key, coeff] of target.terms) {
+        if (key.startsWith(LEN_PREFIX) && coeff < 0 && target.constant <= 0) return true;
+      }
+    }
+    for (let i = 0; i < facts.length; i++) {
+      const f = facts[i]!;
+      if (linSameTerms(f, target) && target.constant <= f.constant) return true;
+    }
+    // Single-step linear combination of two active facts (transitivity / cancellation).
+    for (let i = 0; i < facts.length; i++) {
+      const f1 = facts[i]!;
+      for (let j = i + 1; j < facts.length; j++) {
+        const sum = linAdd(f1, facts[j]!, 1);
+        if (sum && linSameTerms(sum, target) && target.constant <= sum.constant) return true;
+      }
+      // Also allow combining one fact with implicit `-len(r) <= 0`.
+      for (const [key, coeff] of f1.terms) {
+        if (!key.startsWith(LEN_PREFIX) || coeff <= 0) continue;
+        const reduced = linAdd(f1, { constant: 0, terms: new Map([[key, -1]]) }, 1);
+        if (reduced && linSameTerms(reduced, target) && target.constant <= reduced.constant)
+          return true;
+      }
+    }
+    return false;
+  }
+
+  function proveNonNegative(
+    exprNode: IrExpr | undefined,
+    lin: LinExpr,
+    facts: readonly LinExpr[],
+  ): boolean {
+    if (exprNode !== undefined) {
+      const r = ranges.get(exprNode);
+      if (r != null && r.min >= 0) return true;
+    }
+    const neg = linNeg(lin);
+    return neg !== null && proveNonPositive(neg, facts);
+  }
+
+  function checkSetFrom(e: IrExpr & { kind: "bytesIntrinsic" }, active: Bound[]): void {
+    let safe = false;
+    if (
+      e.receiver.type.kind === "bytes" &&
+      e.receiver.kind === "varRef" &&
+      eligible(e.receiver.localId) &&
+      e.args[0]?.type.kind === "bytes" &&
+      e.receiver.type.elem === e.args[0].type.elem
+    ) {
+      const dstId = e.receiver.localId;
+      const dstLen = linAtom(`${LEN_PREFIX}${dstId}`);
+      const dstOffExpr = e.args[1];
+      const dstOffLin = dstOffExpr === undefined ? linConst(0) : linFromExpr(dstOffExpr);
+      if (dstOffLin !== null) {
+        const writtenInCall = collectWrittenLocals([], e);
+        const facts = collectActiveLinFacts(active);
+        const offOk =
+          !writtenInCall.has(dstId) &&
+          !linTouchesAny(dstOffLin, writtenInCall) &&
+          proveNonNegative(dstOffExpr, dstOffLin, facts);
+        if (offOk) {
+          const srcArg = e.args[0]!;
+          if (
+            srcArg.kind === "varRef" &&
+            eligible(srcArg.localId) &&
+            !writtenInCall.has(srcArg.localId)
+          ) {
+            const srcLen = linAtom(`${LEN_PREFIX}${srcArg.localId}`);
+            const need = linAdd(linAdd(dstOffLin, srcLen, 1) ?? linConst(1), dstLen, -1);
+            // Only accept if linAdd(dstOffLin, srcLen, 1) succeeded.
+            const sum = linAdd(dstOffLin, srcLen, 1);
+            if (sum && need && proveNonPositive(need, facts)) safe = true;
+          } else if (
+            srcArg.kind === "bytesIntrinsic" &&
+            srcArg.method === "subarray" &&
+            srcArg.receiver.type.kind === "bytes" &&
+            srcArg.receiver.kind === "varRef" &&
+            eligible(srcArg.receiver.localId) &&
+            !writtenInCall.has(srcArg.receiver.localId)
+          ) {
+            const srcId = srcArg.receiver.localId;
+            const srcLen = linAtom(`${LEN_PREFIX}${srcId}`);
+            // Whole-source bound: `dstOff + src.length <= dst.length` holds for
+            // every possible subarray regardless of slice indices.
+            const wholeSum = linAdd(dstOffLin, srcLen, 1);
+            const wholeDiff = wholeSum ? linAdd(wholeSum, dstLen, -1) : null;
+            if (wholeDiff && proveNonPositive(wholeDiff, facts)) {
+              safe = true;
+            } else {
+              const aExpr = srcArg.args[0];
+              const bExpr = srcArg.args[1];
+              const aLin = aExpr === undefined ? linConst(0) : linFromExpr(aExpr);
+              const bLin =
+                bExpr === undefined || (bExpr.kind === "numLit" && bExpr.value === Infinity)
+                  ? srcLen
+                  : linFromExpr(bExpr);
+              if (
+                aLin !== null &&
+                bLin !== null &&
+                !linTouchesAny(aLin, writtenInCall) &&
+                !linTouchesAny(bLin, writtenInCall)
+              ) {
+                const aLeB = linAdd(aLin, bLin, -1);
+                const bLeSrc = linAdd(bLin, srcLen, -1);
+                const sliceLen = linAdd(bLin, aLin, -1);
+                const dstEnd = sliceLen ? linAdd(dstOffLin, sliceLen, 1) : null;
+                const dstFits = dstEnd ? linAdd(dstEnd, dstLen, -1) : null;
+                if (
+                  aLeB &&
+                  bLeSrc &&
+                  dstFits &&
+                  proveNonNegative(aExpr, aLin, facts) &&
+                  proveNonPositive(aLeB, facts) &&
+                  proveNonPositive(bLeSrc, facts) &&
+                  proveNonPositive(dstFits, facts)
+                ) {
+                  safe = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    proved.set(e, (proved.get(e) ?? true) && safe);
+  }
+
   function expr(e: IrExpr, active: Bound[]): boolean {
     if (e.kind === "bytesIntrinsic" && e.method === "get" && e.args[0])
       access(e, e.receiver, e.args[0], active, 1);
+    if (e.kind === "bytesIntrinsic" && e.method === "setFrom") checkSetFrom(e, active);
     const numeric = byteNumberAccess(e);
     if (numeric && e.kind === "bytesIntrinsic")
       access(e, e.receiver, e.args[numeric.offsetArg]!, active, numeric.width);
@@ -514,38 +878,69 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
    * nothing bounds the counter there. Every write of the counter adds a
    * positive literal (whileBound), so the minimum survives any write. */
   function flow(list: IrStmt[], active: Bound[], bound: Bound): Bound {
-    for (const s of list) {
-      const current = Number.isFinite(bound.offset) ? [...active, bound] : active;
-      const step = increment(s, bound.counter);
-      if (step !== null) {
-        bound = { ...bound, offset: bound.offset + step, minimum: bound.minimum + step };
-      } else if (s.kind === "if") {
-        expr(s.cond, current);
-        const [then, else_] = narrow(s.cond, bound);
-        const left = flow(s.then, active, then),
-          right = s.else_ ? flow(s.else_, active, else_) : else_;
-        bound = {
-          ...bound,
-          offset: Math.max(left.offset, right.offset),
-          minimum: Math.min(left.minimum, right.minimum),
-        };
-      } else if (s.kind === "block" && !s.labels?.length) {
-        bound = flow(s.body, active, bound);
-      } else if (writes(s, bound.counter)) {
-        stmt(s, active);
-        bound = { ...bound, offset: Infinity };
-      } else {
-        stmt(s, current);
-        if (
-          s.kind === "break" ||
-          s.kind === "continue" ||
-          s.kind === "return" ||
-          s.kind === "throw"
-        )
-          bound = { ...bound, offset: -Infinity, minimum: Infinity };
+    const linScope: LinExpr[] = [];
+    const defScope = new Map<string, LinExpr>();
+    linFactStack.push(linScope);
+    linDefStack.push(defScope);
+    try {
+      for (const s of list) {
+        const current = Number.isFinite(bound.offset) ? [...active, bound] : active;
+        const step = increment(s, bound.counter);
+        if (step !== null) {
+          invalidateLin(new Set([bound.counter]));
+          bound = { ...bound, offset: bound.offset + step, minimum: bound.minimum + step };
+        } else if (s.kind === "if") {
+          expr(s.cond, current);
+          const [then, else_] = narrow(s.cond, bound);
+          const { thenFacts, elseFacts } = linFactsFromCond(s.cond);
+          linFactStack.push([...thenFacts]);
+          const left = flow(s.then, active, then);
+          linFactStack.pop();
+          linFactStack.push([...elseFacts]);
+          const right = s.else_ ? flow(s.else_, active, else_) : else_;
+          linFactStack.pop();
+          const branchWrites = collectWrittenLocals(s.else_ ? [...s.then, ...s.else_] : s.then);
+          invalidateLin(branchWrites);
+          if (exitsList(s.then) && (!s.else_ || !exitsList(s.else_))) {
+            for (const f of elseFacts) if (!linTouchesAny(f, branchWrites)) linScope.push(f);
+          } else if (s.else_ && exitsList(s.else_) && !exitsList(s.then)) {
+            for (const f of thenFacts) if (!linTouchesAny(f, branchWrites)) linScope.push(f);
+          }
+          bound = {
+            ...bound,
+            offset: Math.max(left.offset, right.offset),
+            minimum: Math.min(left.minimum, right.minimum),
+          };
+        } else if (s.kind === "block" && !s.labels?.length) {
+          bound = flow(s.body, active, bound);
+        } else if (s.kind === "varDecl" && s.init !== null) {
+          expr(s.init, current);
+          const initLin = eligible(s.localId) ? linFromExpr(s.init) : null;
+          invalidateLin(collectWrittenLocals([s]));
+          if (initLin !== null && !linTouchesAny(initLin, new Set([s.localId]))) {
+            defScope.set(s.localId, initLin);
+          }
+        } else if (writes(s, bound.counter)) {
+          stmt(s, active);
+          invalidateLin(collectWrittenLocals([s]));
+          bound = { ...bound, offset: Infinity };
+        } else {
+          stmt(s, current);
+          invalidateLin(collectWrittenLocals([s]));
+          if (
+            s.kind === "break" ||
+            s.kind === "continue" ||
+            s.kind === "return" ||
+            s.kind === "throw"
+          )
+            bound = { ...bound, offset: -Infinity, minimum: Infinity };
+        }
       }
+      return bound;
+    } finally {
+      linDefStack.pop();
+      linFactStack.pop();
     }
-    return bound;
   }
   function exitsList(list: IrStmt[]): boolean {
     if (list.length === 0) return false;
@@ -559,58 +954,94 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
   }
   function stmtList(list: IrStmt[], active: Bound[]): boolean {
     const scope = new Set<string>();
+    const linScope: LinExpr[] = [];
+    const defScope = new Map<string, LinExpr>();
     nonEmptyStack.push(scope);
+    linFactStack.push(linScope);
+    linDefStack.push(defScope);
     try {
       for (const s of list) {
         if (s.kind === "if") {
           expr(s.cond, active);
           const { thenReceivers, elseReceivers } = nonEmptyFromCond(s.cond);
-          if (thenReceivers.length > 0) {
-            nonEmptyStack.push(new Set(thenReceivers));
-            stmtList(s.then, active);
-            nonEmptyStack.pop();
-          } else {
-            stmtList(s.then, active);
-          }
+          const { thenFacts, elseFacts } = linFactsFromCond(s.cond);
+          if (thenReceivers.length > 0) nonEmptyStack.push(new Set(thenReceivers));
+          linFactStack.push([...thenFacts]);
+          stmtList(s.then, active);
+          linFactStack.pop();
+          if (thenReceivers.length > 0) nonEmptyStack.pop();
           if (s.else_) {
-            if (elseReceivers.length > 0) {
-              nonEmptyStack.push(new Set(elseReceivers));
-              stmtList(s.else_, active);
-              nonEmptyStack.pop();
-            } else {
-              stmtList(s.else_, active);
-            }
+            if (elseReceivers.length > 0) nonEmptyStack.push(new Set(elseReceivers));
+            linFactStack.push([...elseFacts]);
+            stmtList(s.else_, active);
+            linFactStack.pop();
+            if (elseReceivers.length > 0) nonEmptyStack.pop();
           }
+          const branchWrites = collectWrittenLocals(s.else_ ? [...s.then, ...s.else_] : s.then);
+          invalidateLin(branchWrites);
           if (exitsList(s.then) && (!s.else_ || !exitsList(s.else_))) {
             for (const r of elseReceivers) scope.add(r);
+            for (const f of elseFacts) if (!linTouchesAny(f, branchWrites)) linScope.push(f);
           } else if (s.else_ && exitsList(s.else_) && !exitsList(s.then)) {
             for (const r of thenReceivers) scope.add(r);
+            for (const f of thenFacts) if (!linTouchesAny(f, branchWrites)) linScope.push(f);
+          }
+          continue;
+        }
+        if (s.kind === "varDecl" && s.init !== null) {
+          expr(s.init, active);
+          const initLin = eligible(s.localId) ? linFromExpr(s.init) : null;
+          invalidateLin(collectWrittenLocals([s]));
+          if (initLin !== null && !linTouchesAny(initLin, new Set([s.localId]))) {
+            defScope.set(s.localId, initLin);
           }
           continue;
         }
         stmt(s, active);
+        invalidateLin(collectWrittenLocals([s]));
       }
       return true;
     } finally {
+      linDefStack.pop();
+      linFactStack.pop();
       nonEmptyStack.pop();
     }
   }
   function stmt(s: IrStmt, active: Bound[]): boolean {
     if (s.kind === "bytesSet") access(s, s.arr, s.index, active, 1);
     if (s.kind === "while") {
+      const loopWrites = collectWrittenLocals(s.body, s.cond);
+      invalidateLin(loopWrites);
       expr(s.cond, active);
+      const { thenFacts } = linFactsFromCond(s.cond);
       const bound = whileBound(s);
-      if (!bound) return stmtList(s.body, active);
-      flow(s.body, active, bound);
-      return true;
+      linFactStack.push([...thenFacts]);
+      try {
+        if (!bound) return stmtList(s.body, active);
+        flow(s.body, active, bound);
+        return true;
+      } finally {
+        linFactStack.pop();
+      }
     }
     if (s.kind === "for") {
       if (s.init) stmt(s.init, active);
+      const loopWrites = collectWrittenLocals(
+        s.update ? [...s.body, s.update] : s.body,
+        s.cond ?? undefined,
+      );
+      invalidateLin(loopWrites);
       if (s.cond) expr(s.cond, active);
       if (s.update) stmt(s.update, active);
+      const { thenFacts } = s.cond ? linFactsFromCond(s.cond) : { thenFacts: [] };
       const bound = loopBound(s);
       const body = bound ? [...active, bound] : active;
-      return stmtList(s.body, body);
+      linFactStack.push([...thenFacts]);
+      try {
+        return stmtList(s.body, body);
+      } finally {
+        linFactStack.pop();
+      }
     }
     if (s.kind === "block") {
       return stmtList(s.body, active);
@@ -632,7 +1063,15 @@ export function findAllBytesAccesses(fn: IrFunction): ReadonlySet<Node> {
   if (fn.async || fn.generator) return all;
   everyStmtList(fn.body, {
     expr: (e) => {
-      if (e.kind === "bytesIntrinsic" && (e.method === "get" || byteNumberAccess(e) !== null)) {
+      if (
+        e.kind === "bytesIntrinsic" &&
+        (e.method === "get" ||
+          byteNumberAccess(e) !== null ||
+          (e.method === "setFrom" &&
+            e.receiver.type.kind === "bytes" &&
+            e.args[0]?.type.kind === "bytes" &&
+            e.receiver.type.elem === e.args[0].type.elem))
+      ) {
         all.add(e);
       } else if (e.kind === "call" && e.callee.startsWith("%bytes.idxOr.")) {
         all.add(e);

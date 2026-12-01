@@ -1123,6 +1123,213 @@ function emitInlineBytesFillRange(
   B.startBlock(done);
 }
 
+/** Fuse `dst.set(src.subarray(start?, end?), dstOff?)` for same-element-kind
+ * fixed-header non-worker views directly into `@llvm.memmove`, avoiding the
+ * temporary `subarray` heap allocation and RC retain/release pair. Preserves
+ * exact JS `.subarray` relative-index clamping and `RangeError("offset is out
+ * of bounds")` when bounds are not statically proven. */
+function emitFusedSetSubarray(
+  host: LlvmEmitterContext,
+  e: IrExpr & { kind: "bytesIntrinsic" },
+  sub: IrExpr & { kind: "bytesIntrinsic" },
+): LlValue {
+  const B = host.B;
+  const sizeTy = host.sizeType;
+  const elem = (e.receiver.type as Extract<typeof e.receiver.type, { kind: "bytes" }>).elem;
+  const elemSize = BYTES_ELEMENT_SIZE[elem];
+  const subArgs = sub.args;
+  const offExpr = e.args[1];
+  const afterDst =
+    offExpr !== undefined ? [sub.receiver, ...subArgs, offExpr] : [sub.receiver, ...subArgs];
+  const afterSrc = offExpr !== undefined ? [...subArgs, offExpr] : subArgs;
+  const dst = host.emitStableReceiver(e.receiver, afterDst);
+  const src = host.emitStableReceiver(sub.receiver, afterSrc);
+  noteBytesReceiver(host, e.receiver, dst.name);
+  noteBytesReceiver(host, sub.receiver, src.name);
+  const startVal = subArgs[0] !== undefined ? emitBorrowedInput(host, subArgs[0]) : undefined;
+  const endVal = subArgs[1] !== undefined ? emitBorrowedInput(host, subArgs[1]) : undefined;
+  const offVal = offExpr !== undefined ? emitBorrowedInput(host, offExpr) : undefined;
+
+  const dstLen = emitBytesHeaderLength(host, dst.name);
+  const srcLen = emitBytesHeaderLength(host, src.name);
+  const startSize = emitBytesRelIndex(host, subArgs[0], startVal, srcLen, false);
+  const endSize = emitBytesRelIndex(host, subArgs[1], endVal, srcLen, true);
+
+  let sliceLen: string;
+  if (startSize === "0") {
+    sliceLen = endSize;
+  } else {
+    const has = B.tmp();
+    const diff = B.tmp();
+    sliceLen = B.tmp();
+    B.line(`${has} = icmp ugt ${sizeTy} ${endSize}, ${startSize}`);
+    B.line(`${diff} = sub ${sizeTy} ${endSize}, ${startSize}`);
+    B.line(`${sliceLen} = select i1 ${has}, ${sizeTy} ${diff}, ${sizeTy} 0`);
+  }
+
+  const proven = host.bytesBounds.has(e);
+  const narrow = (v64: string): string => {
+    if (sizeTy === "i64") return v64;
+    const t = B.tmp();
+    B.line(`${t} = trunc i64 ${v64} to ${sizeTy}`);
+    return t;
+  };
+  const widen = (v: string): string => {
+    if (sizeTy === "i64") return v;
+    const t = B.tmp();
+    B.line(`${t} = zext ${sizeTy} ${v} to i64`);
+    return t;
+  };
+
+  let offSize = "0";
+  let inBounds = "true";
+  if (offVal === undefined) {
+    if (!proven) {
+      inBounds = B.tmp();
+      B.line(`${inBounds} = icmp ule ${sizeTy} ${sliceLen}, ${dstLen}`);
+    }
+  } else {
+    const offInt = exactInteger(host, offVal, offExpr);
+    if (offInt !== null) {
+      let wideOff: string;
+      if (offInt.type === "i64") {
+        wideOff = offInt.name;
+      } else {
+        wideOff = B.tmp();
+        B.line(`${wideOff} = ${offInt.signed ? "sext" : "zext"} i32 ${offInt.name} to i64`);
+      }
+      offSize = narrow(wideOff);
+      if (!proven) {
+        const dstLen64 = widen(dstLen);
+        const sliceLen64 = widen(sliceLen);
+        const offOk = B.tmp();
+        const rem = B.tmp();
+        const fits = B.tmp();
+        inBounds = B.tmp();
+        B.line(`${offOk} = icmp ule i64 ${wideOff}, ${dstLen64}`);
+        B.line(`${rem} = sub i64 ${dstLen64}, ${wideOff}`);
+        B.line(`${fits} = icmp ule i64 ${sliceLen64}, ${rem}`);
+        B.line(`${inBounds} = and i1 ${offOk}, ${fits}`);
+      }
+    } else if (proven && host.currentCheckFree) {
+      const wideOff =
+        offVal.nanInteger ??
+        (() => {
+          const t = B.tmp();
+          B.line(`${t} = fptosi double ${offVal.name} to i64`);
+          return t;
+        })();
+      offSize = narrow(wideOff);
+    } else {
+      // Exact scr_bytes_set_from double offset semantics: NaN -> 0, trunc(offset),
+      // reject negative or > dstLen, then check sliceLen <= dstLen - off.
+      host.declare(`declare double @llvm.trunc.f64(double)`);
+      const dstLen64 = widen(dstLen);
+      const sliceLen64 = widen(sliceLen);
+      const tr = B.tmp();
+      const isNan = B.tmp();
+      const t0 = B.tmp();
+      const dstLenF = B.tmp();
+      const ge0 = B.tmp();
+      const leDst = B.tmp();
+      const offOk = B.tmp();
+      const safeT = B.tmp();
+      const wideOff = B.tmp();
+      B.line(`${tr} = call double @llvm.trunc.f64(double ${offVal.name})`);
+      B.line(`${isNan} = fcmp uno double ${offVal.name}, 0.0`);
+      B.line(`${t0} = select i1 ${isNan}, double 0.0, double ${tr}`);
+      B.line(`${dstLenF} = uitofp i64 ${dstLen64} to double`);
+      B.line(`${ge0} = fcmp oge double ${t0}, 0.0`);
+      B.line(`${leDst} = fcmp ole double ${t0}, ${dstLenF}`);
+      B.line(`${offOk} = and i1 ${ge0}, ${leDst}`);
+      B.line(`${safeT} = select i1 ${offOk}, double ${t0}, double 0.0`);
+      B.line(`${wideOff} = fptoui double ${safeT} to i64`);
+      offSize = narrow(wideOff);
+      if (!proven) {
+        const rem = B.tmp();
+        const fits = B.tmp();
+        inBounds = B.tmp();
+        B.line(`${rem} = sub i64 ${dstLen64}, ${wideOff}`);
+        B.line(`${fits} = icmp ule i64 ${sliceLen64}, ${rem}`);
+        B.line(`${inBounds} = and i1 ${offOk}, ${fits}`);
+      }
+    }
+  }
+
+  const emitCopy = (): void => {
+    const nonEmpty = B.tmp();
+    const copyLbl = B.newLabel("bytes.setsub.copy");
+    const afterLbl = B.newLabel("bytes.setsub.end");
+    B.line(`${nonEmpty} = icmp ne ${sizeTy} ${sliceLen}, 0`);
+    B.condBr(nonEmpty, copyLbl, afterLbl);
+    B.startBlock(copyLbl);
+    const dstData = host.emitBytesData(dst.name);
+    const srcData = host.emitBytesData(src.name);
+    let dstByteOff = offSize;
+    if (offSize !== "0" && elemSize !== 1) {
+      dstByteOff = B.tmp();
+      B.line(`${dstByteOff} = shl ${sizeTy} ${offSize}, ${Math.log2(elemSize)}`);
+    }
+    let srcByteOff = startSize;
+    if (startSize !== "0" && elemSize !== 1) {
+      srcByteOff = B.tmp();
+      B.line(`${srcByteOff} = shl ${sizeTy} ${startSize}, ${Math.log2(elemSize)}`);
+    }
+    const dstPtr =
+      dstByteOff === "0"
+        ? dstData
+        : (() => {
+            const t = B.tmp();
+            B.line(`${t} = getelementptr inbounds i8, ptr ${dstData}, ${sizeTy} ${dstByteOff}`);
+            return t;
+          })();
+    const srcPtr =
+      srcByteOff === "0"
+        ? srcData
+        : (() => {
+            const t = B.tmp();
+            B.line(`${t} = getelementptr inbounds i8, ptr ${srcData}, ${sizeTy} ${srcByteOff}`);
+            return t;
+          })();
+    let byteCount = sliceLen;
+    if (elemSize !== 1) {
+      byteCount = B.tmp();
+      B.line(`${byteCount} = shl ${sizeTy} ${sliceLen}, ${Math.log2(elemSize)}`);
+    }
+    host.declare(`declare void @llvm.memmove.p0.p0.${sizeTy}(ptr, ptr, ${sizeTy}, i1)`);
+    B.line(
+      `call void @llvm.memmove.p0.p0.${sizeTy}(ptr align 1 ${dstPtr}, ptr align 1 ${srcPtr}, ${sizeTy} ${byteCount}, i1 false)`,
+    );
+    B.br(afterLbl);
+    B.startBlock(afterLbl);
+  };
+
+  if (proven) {
+    emitCopy();
+    return { name: "", type: e.type };
+  }
+
+  const fast = B.newLabel("bytes.setsub.fast");
+  const oob = B.newLabel("bytes.setsub.oob");
+  const done = B.newLabel("bytes.setsub.done");
+  host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
+  const likely = B.tmp();
+  B.line(`${likely} = call i1 @llvm.expect.i1(i1 ${inBounds}, i1 true)`);
+  B.condBr(likely, fast, oob);
+  B.startBlock(fast);
+  emitCopy();
+  B.br(done);
+  B.startBlock(oob);
+  const msg = "offset is out of bounds";
+  host.declare(`declare void @scr_throw_error_msg(i32, ptr, ${sizeTy})`);
+  B.line(
+    `call void @scr_throw_error_msg(i32 2, ptr ${host.cstr(msg)}, ${sizeTy} ${Buffer.byteLength(msg, "utf8")})`,
+  );
+  host.emitUnwind();
+  B.startBlock(done);
+  return { name: "", type: e.type };
+}
+
 export function emitBytesIntrinsic(
   host: LlvmEmitterContext,
   e: IrExpr & { kind: "bytesIntrinsic" },
@@ -1234,6 +1441,19 @@ export function emitBytesIntrinsic(
     );
   }
   const method = e.method;
+  if (
+    method === "setFrom" &&
+    !host.mod.workers &&
+    host.mod.bytesHeadersMutable !== true &&
+    host.mod.bytesViewsRegistry !== true &&
+    e.receiver.type.kind === "bytes" &&
+    e.args[0]?.kind === "bytesIntrinsic" &&
+    e.args[0].method === "subarray" &&
+    e.args[0].receiver.type.kind === "bytes" &&
+    e.receiver.type.elem === e.args[0].receiver.type.elem
+  ) {
+    return emitFusedSetSubarray(host, e, e.args[0]);
+  }
   const directElementAccess =
     method === "length" ||
     method === "byteLength" ||
