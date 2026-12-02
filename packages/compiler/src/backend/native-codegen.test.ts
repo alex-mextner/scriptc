@@ -827,3 +827,46 @@ test("nativeCodegenThreadsFromEnv parses valid thread counts and ignores invalid
   expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "1" })).toBe(1);
   expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: " 8 " })).toBe(8);
 });
+
+test("emitNativeArtifact forwards --disable-llvm-passes when advertised and keys cache separately", async () => {
+  const pkg = await fakePackage();
+  const versionWithFeature = JSON.stringify({
+    ok: true,
+    protocol_version: "1",
+    scriptc_package_version: compilerReleaseVersion(),
+    llvm_version: "23.1.3",
+    host_triple: "arm64-apple-darwin24.0.0",
+    targets: ["AArch64"],
+    supported_targets: [MACOS_ARM64_TARGET.llvmTriple],
+    default_target: MACOS_ARM64_TARGET.llvmTriple,
+    data_layout: MACOS_ARM64_TARGET.dataLayout,
+    features: ["codegen-threads", "disable-llvm-passes"],
+  });
+  await writeFile(
+    pkg.bin,
+    (await readFile(pkg.bin, "utf8")).replace(
+      /printf '%s\\n' '\{[^\n]+\}'/,
+      `printf '%s\\n' '${versionWithFeature}'`,
+    ),
+  );
+  const cacheRoot = join(pkg.root, "cache");
+  await emitNativeArtifact({
+    ...request(pkg.root, pkg.packageJson, join(pkg.root, "a.o")),
+    cacheRoot,
+    optimization: "3",
+    codegenThreads: 4,
+    disableLlvmPasses: false,
+  });
+  await emitNativeArtifact({
+    ...request(pkg.root, pkg.packageJson, join(pkg.root, "b.o")),
+    cacheRoot,
+    optimization: "3",
+    codegenThreads: 4,
+    disableLlvmPasses: true,
+  });
+  const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).not.toContain("--disable-llvm-passes");
+  expect(calls[1]).toContain("--disable-llvm-passes");
+  expect(calls[1]).toContain("--codegen-threads 4");
+});

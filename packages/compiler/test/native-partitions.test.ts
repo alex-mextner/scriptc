@@ -126,10 +126,11 @@ async function emit(
   source: string,
   options: {
     outputs: number;
-    optLevel: "0" | "2";
+    optLevel: "0" | "2" | "3";
     cache?: string;
     split?: boolean;
     codegenThreads?: number;
+    disableLlvmPasses?: boolean;
     env?: NodeJS.ProcessEnv;
     profileGenerate?: string;
     triple?: string;
@@ -165,6 +166,7 @@ async function emit(
       ...(options.codegenThreads === undefined
         ? []
         : ["--codegen-threads", String(options.codegenThreads)]),
+      ...(options.disableLlvmPasses === true ? ["--disable-llvm-passes"] : []),
       ...(options.profileGenerate === undefined
         ? []
         : ["--profile-generate", options.profileGenerate]),
@@ -1747,5 +1749,118 @@ describe.runIf(helper !== null)("LLVM program partitions", () => {
     const combined = join(dir, "combined.o");
     await execFileAsync("ld.lld", ["-r", "-o", combined, elfA!, elfB!]);
     expect((await exportedOf(combined)).sort()).toEqual(["entry_a", "entry_b"]);
+  });
+
+  test("--disable-llvm-passes skips middle-end IR passes while running parallel --codegen-threads at -O3", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-disable-llvm-passes-"));
+    dirs.push(dir);
+    const { stdout: versionText } = await execFileAsync(helper!, ["version", "--format=json"], {
+      encoding: "utf8",
+    });
+    const version = JSON.parse(versionText) as { features?: string[] };
+    expect(version.features).toContain("disable-llvm-passes");
+
+    const deadInternal = [
+      "define internal i32 @dead_kept_without_middle_end() noinline {",
+      "  ret i32 123",
+      "}",
+    ].join("\n");
+    const source = program(0, deadInternal);
+
+    const [optimized] = await emit(dir, source, {
+      outputs: 1,
+      optLevel: "3",
+      codegenThreads: 4,
+      name: "opt3",
+    });
+    const [noMiddleEnd] = await emit(dir, source, {
+      outputs: 1,
+      optLevel: "3",
+      codegenThreads: 4,
+      disableLlvmPasses: true,
+      name: "no-passes",
+    });
+    const [noMiddleEndAgain] = await emit(dir, source, {
+      outputs: 1,
+      optLevel: "3",
+      codegenThreads: 4,
+      disableLlvmPasses: true,
+      name: "no-passes-again",
+    });
+
+    // Middle-end GlobalDCE removes the unreferenced internal function under -O3,
+    // while --disable-llvm-passes skips the middle-end pipeline so it survives
+    // into machine code generation.
+    const { stdout: optSyms } = await execFileAsync("nm", [optimized!]);
+    const { stdout: rawSyms } = await execFileAsync("nm", [noMiddleEnd!]);
+    expect(optSyms).not.toMatch(/dead_kept_without_middle_end/);
+    expect(rawSyms).toMatch(/dead_kept_without_middle_end/);
+
+    // Promoted internals are still demoted back to local, and execution matches.
+    const { stdout: exported } = await execFileAsync("nm", ["-gU", noMiddleEnd!]);
+    const externalNames = exported
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.replace(/^[0-9a-fA-F]+\s+[A-Za-z]\s+_?/, ""));
+    expect(externalNames).toEqual(["main"]);
+    expect(await exitCode(dir, [noMiddleEnd!], "no-passes-exe")).toBe(expectedExit());
+    expect(await readFile(noMiddleEndAgain!)).toEqual(await readFile(noMiddleEnd!));
+
+    // Combining --disable-llvm-passes with ThinLTO multi-output partitions is rejected.
+    const badInput = join(dir, "bad.ll");
+    await writeFile(badInput, source);
+    let failed = false;
+    try {
+      await execFileAsync(helper!, [
+        "emit",
+        "--input",
+        badInput,
+        "--output",
+        join(dir, "bad.0.o"),
+        "--output",
+        join(dir, "bad.1.o"),
+        "--filetype",
+        "obj",
+        "--target",
+        target!.llvmTriple,
+        "--opt-level",
+        "3",
+        "--disable-llvm-passes",
+      ]);
+    } catch (error) {
+      failed = true;
+      const stderr = String((error as { stderr?: string }).stderr ?? "");
+      expect(stderr).toContain("invalid_disable_llvm_passes");
+    }
+    expect(failed).toBe(true);
+  });
+
+  test("Mach-O single-object codegen preserves DWARF debug units and DW_TAG_LLVM_annotation with --codegen-threads 4", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-macho-dwarf-guard-"));
+    dirs.push(dir);
+    // Attach DW_TAG_LLVM_annotation metadata to step0's DISubprogram.
+    const annotatedDebug = debugProgram()
+      .replace(
+        '!10 = distinct !DISubprogram(name: "step0", scope: !1, file: !1, line: 1, type: !4, spFlags: DISPFlagDefinition, unit: !0)',
+        '!10 = distinct !DISubprogram(name: "step0", scope: !1, file: !1, line: 1, type: !4, spFlags: DISPFlagDefinition, unit: !0, annotations: !90)',
+      )
+      .concat('!90 = !{!91}\n!91 = !{!"probe_annotation", !"preserved_on_macho"}\n');
+
+    const [machoObj] = await emit(dir, annotatedDebug, {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 4,
+      triple: "arm64-apple-macosx14.0.0",
+      name: "macho-dwarf",
+    });
+
+    const dwarfdump = await execFileAsync("llvm-dwarfdump", [machoObj!], {
+      encoding: "utf8",
+    }).catch(() => execFileAsync("dwarfdump", [machoObj!], { encoding: "utf8" }));
+    expect(dwarfdump.stdout).toContain("DW_TAG_compile_unit");
+    expect(dwarfdump.stdout).toContain("DW_TAG_LLVM_annotation");
+    expect(dwarfdump.stdout).toContain("probe_annotation");
+    expect(dwarfdump.stdout).toContain("preserved_on_macho");
   });
 });

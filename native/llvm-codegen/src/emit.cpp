@@ -90,6 +90,10 @@ std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv) {
   Options.Target = DefaultTarget.str();
   for (int I = 2; I < Argc; ++I) {
     StringRef Arg(Argv[I]);
+    if (Arg == "--disable-llvm-passes") {
+      Options.DisableLlvmPasses = true;
+      continue;
+    }
     if (!Arg.starts_with("--") || I + 1 >= Argc)
       return std::nullopt;
     StringRef Value(Argv[++I]);
@@ -907,27 +911,29 @@ emitModule(const EmitOptions &Options, Module &M, TargetMachine &Machine,
            OptimizationPolicy Policy, std::optional<PGOOptions> Profile,
            CodeGenFileType Type, StringRef OutputPath,
            std::vector<SmallString<256>> &Temporaries, ProfileMatch &Match) {
-  applySizeAttributes(M, Policy);
-  bool Annotating = Profile && Profile->Action == PGOOptions::IRUse;
-  std::string ProfileUse = Annotating ? Profile->ProfileFile : "";
-  MatchWeigher Weigher(M);
-  if (Annotating)
-    M.getContext().setDiagnosticHandler(
-        std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
-  Pipeline P(Machine, Policy, std::move(Profile));
-  if (Annotating) {
-    // Registered first, so it lists the functions the profile itself
-    // annotated, before block counts recover any.
-    P.collectAnnotated(Weigher.Annotated);
-    P.afterProfileAnnotation(Match);
+  if (!Options.DisableLlvmPasses) {
+    applySizeAttributes(M, Policy);
+    bool Annotating = Profile && Profile->Action == PGOOptions::IRUse;
+    std::string ProfileUse = Annotating ? Profile->ProfileFile : "";
+    MatchWeigher Weigher(M);
+    if (Annotating)
+      M.getContext().setDiagnosticHandler(
+          std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
+    Pipeline P(Machine, Policy, std::move(Profile));
+    if (Annotating) {
+      // Registered first, so it lists the functions the profile itself
+      // annotated, before block counts recover any.
+      P.collectAnnotated(Weigher.Annotated);
+      P.afterProfileAnnotation(Match);
+    }
+    P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
+    if (Annotating)
+      Weigher.weigh(ProfileUse, Match);
+    useBaselineBodies(M);
+    if (std::optional<EmitFailure> Failure =
+            verify(M, "post_optimization_verification_failed"))
+      return Failure;
   }
-  P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
-  if (Annotating)
-    Weigher.weigh(ProfileUse, Match);
-  useBaselineBodies(M);
-  if (std::optional<EmitFailure> Failure =
-          verify(M, "post_optimization_verification_failed"))
-    return Failure;
   return generateSingleOutputCode(Options, M, Machine, Type, OutputPath,
                                   Temporaries);
 }
@@ -1830,28 +1836,30 @@ void keepCodegenPart(Module &P, const StringMap<size_t> &PartOf, size_t I) {
 std::optional<EmitFailure>
 emitSplitCodegen(const EmitOptions &Options, Module &M, TargetMachine &Machine,
                  OptimizationPolicy Policy, ProfileMatch &Match) {
-  applySizeAttributes(M, Policy);
-  bool Annotating = !Options.ProfileUse.empty();
-  MatchWeigher Weigher(M);
-  if (Annotating)
-    M.getContext().setDiagnosticHandler(
-        std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
-  {
-    Pipeline P(Machine, Policy, profileOptions(Options));
-    if (Annotating) {
-      // Registered first, so it lists the functions the profile itself
-      // annotated, before block counts recover any.
-      P.collectAnnotated(Weigher.Annotated);
-      P.afterProfileAnnotation(Match);
+  if (!Options.DisableLlvmPasses) {
+    applySizeAttributes(M, Policy);
+    bool Annotating = !Options.ProfileUse.empty();
+    MatchWeigher Weigher(M);
+    if (Annotating)
+      M.getContext().setDiagnosticHandler(
+          std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
+    {
+      Pipeline P(Machine, Policy, profileOptions(Options));
+      if (Annotating) {
+        // Registered first, so it lists the functions the profile itself
+        // annotated, before block counts recover any.
+        P.collectAnnotated(Weigher.Annotated);
+        P.afterProfileAnnotation(Match);
+      }
+      P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
     }
-    P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
+    if (Annotating)
+      Weigher.weigh(Options.ProfileUse, Match);
+    useBaselineBodies(M);
+    if (std::optional<EmitFailure> Failure =
+            verify(M, "post_optimization_verification_failed"))
+      return Failure;
   }
-  if (Annotating)
-    Weigher.weigh(Options.ProfileUse, Match);
-  useBaselineBodies(M);
-  if (std::optional<EmitFailure> Failure =
-          verify(M, "post_optimization_verification_failed"))
-    return Failure;
   size_t Count = Options.Outputs.size();
   std::optional<CodegenSplit> Split = splitForCodegen(M, Count);
   std::string Identifier = M.getModuleIdentifier();
@@ -1945,7 +1953,11 @@ size_t chooseSingleOutputCodegenParts(const EmitOptions &Options,
     return 1;
   if (!canMergeRelocatableObjects(TargetTriple))
     return 1;
-  if (TargetTriple.isOSBinFormatMachO() && hasPreexistingHiddenGlobal(M))
+  // Apple ld -r demotes private external symbols and strips DWARF debug info
+  // (including DW_TAG_LLVM_annotation metadata), so keep single-threaded
+  // emission on Mach-O when the module defines hidden globals or DWARF units.
+  if (TargetTriple.isOSBinFormatMachO() &&
+      (hasPreexistingHiddenGlobal(M) || !M.debug_compile_units().empty()))
     return 1;
 
   size_t DefinedFunctions = 0;
@@ -2251,6 +2263,14 @@ int emit(const EmitOptions &Options) {
     return reportError("invalid_split",
                        "--split codegen requires several outputs, an "
                        "optimized build, and no cache directory",
+                       Options.DiagnosticFormat);
+  if (Options.DisableLlvmPasses &&
+      (!Options.ImportBitcode.empty() || !Options.ProfileGenerate.empty() ||
+       !Options.ProfileUse.empty() ||
+       (Options.Outputs.size() > 1 && !Options.SplitCodegen)))
+    return reportError("invalid_disable_llvm_passes",
+                       "--disable-llvm-passes cannot be combined with "
+                       "--import-bitcode, PGO flags, or ThinLTO partitions",
                        Options.DiagnosticFormat);
   if (Options.Outputs.size() > 1 && !Options.SplitCodegen)
     return emitPartitions(Options);

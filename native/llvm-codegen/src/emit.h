@@ -48,6 +48,9 @@ struct EmitOptions {
   // With several outputs: optimize the module whole and divide only its code
   // generation among the outputs.
   bool SplitCodegen = false;
+  // Skip the middle-end IR optimization pipeline and run only machine code
+  // generation at OptLevel's CodeGenOptLevel (including parallel codegen).
+  bool DisableLlvmPasses = false;
   // Parallel post-optimization code generation threads for a single object
   // output: 0 selects automatically when the module is large enough, 1
   // disables splitting, N > 1 splits into up to N parallel parts. Unset

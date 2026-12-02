@@ -64,7 +64,7 @@ int version(int Argc, char **Argv) {
       {"features", json::Array{"runtime-unit-profile", "profile-functions",
                                 "runtime-unit-optional-bitcode",
                                 "partition-jobs", "link-support",
-                                "codegen-threads"}},
+                                "codegen-threads", "disable-llvm-passes"}},
   };
   outs() << formatv("{0}\n", json::Value(std::move(Response)));
   return 0;
@@ -100,7 +100,7 @@ int scriptc::runCommand(int Argc, char **Argv) {
           "--filetype <obj|asm> --target <triple> --opt-level <0|1|2|3|s|z> "
           "--relocation-model pic --diagnostic-format json "
           "--source-path <path> --import-bitcode <file> --cache-dir <dir> "
-          "--jobs <n> --codegen-threads <n> --split codegen "
+          "--jobs <n> --codegen-threads <n> --disable-llvm-passes --split codegen "
           "--profile-generate <pattern> --profile-use <file.profdata>");
     return scriptc::emit(*Options);
   }

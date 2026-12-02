@@ -136,6 +136,8 @@ export interface NativeCodegenOptions {
   /** Parallel post-opt codegen threads for single-object emission (0 = auto,
    * 1 = disabled, N > 1 = explicit part count). */
   codegenThreads?: number;
+  /** Skip middle-end LLVM IR optimization passes and run machine codegen only. */
+  disableLlvmPasses?: boolean;
   /** Profile-guided optimization: instrumentation or an indexed profile. */
   profile?: NativeProfileOptions;
 }
@@ -386,6 +388,7 @@ function cacheKey(
           return threads === undefined ? "" : `\0codegen-threads:${threads}`;
         })(),
       )
+      .update(options.disableLlvmPasses === true ? "\0disable-llvm-passes" : "")
       .update(options.profile === undefined ? "" : `\0${nativeProfileKey(options.profile)}`)
       .digest("hex")
   );
@@ -621,6 +624,10 @@ export async function emitNativeArtifact(
       helper.identity.version.features?.includes("codegen-threads") !== true
         ? []
         : ["--codegen-threads", String(codegenThreads)]),
+      ...(options.disableLlvmPasses === true &&
+      helper.identity.version.features?.includes("disable-llvm-passes") === true
+        ? ["--disable-llvm-passes"]
+        : []),
       ...(partitionCache === null ? [] : ["--cache-dir", partitionCache]),
       ...nativeProfileHelperArgs(options.profile),
     ]);
