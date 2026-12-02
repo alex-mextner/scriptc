@@ -361,6 +361,159 @@ function emitSharedBytesSplit(host: LlvmEmitterContext, receiver: string): strin
   return local;
 }
 
+export interface SafeBytesRead {
+  call: Extract<IrExpr, { kind: "call" }>;
+  receiver: IrExpr;
+  index: IrExpr;
+  elem: IrBytesElem;
+}
+
+/** Recognizes a lowered safe typed-array element read `%bytes.idxOr.<elem>(b, i)`. */
+export function matchSafeBytesRead(e: IrExpr): SafeBytesRead | null {
+  if (
+    e.kind !== "call" ||
+    !e.callee.startsWith("%bytes.idxOr.") ||
+    e.args.length !== 2 ||
+    e.type.kind !== "union"
+  )
+    return null;
+  const receiver = e.args[0]!;
+  const index = e.args[1]!;
+  if (receiver.type.kind !== "bytes" || index.type.kind !== "f64") return null;
+  return { call: e, receiver, index, elem: receiver.type.elem };
+}
+
+/** Direct unboxed `typedArray[idx] ?? fallback` for numeric fallbacks: checks
+ * `0 <= idx < length` and integrality inline, loading the scalar element on a
+ * hit (preserving `0`, `-0`, and float `NaN` values) and lazily evaluating
+ * `fallback` on a miss with zero union boxing. */
+export function emitBytesGetOr(
+  host: LlvmEmitterContext,
+  read: SafeBytesRead,
+  fallback: IrExpr,
+): LlValue {
+  const B = host.B;
+  const recv = host.emitStableReceiver(read.receiver, [read.index]);
+  noteBytesReceiver(host, read.receiver, recv.name);
+  const index = host.emitExpr(read.index);
+  const inBounds = host.bytesBounds.has(read.call);
+  const owned = host.bytesOwned.has(read.call);
+  const scope = host.bytesAliasScopes.get(read.call) ?? "";
+  if (
+    inBounds &&
+    (alwaysExactInteger(host, index, exactInteger(host, index, read.index)) !== null ||
+      host.currentCheckFree)
+  ) {
+    const outer = host.bytesAccessScope;
+    host.bytesAccessScope = scope;
+    try {
+      return emitBytesLoad(host, read.elem, recv.name, index, read.index, true, undefined, owned);
+    } finally {
+      host.bytesAccessScope = outer;
+    }
+  }
+  const slot = B.slot();
+  B.entryAllocas.push(`${slot} = alloca double`);
+  const invalid = B.newLabel("bytes.nul.miss");
+  const join = B.newLabel("bytes.nul.join");
+  const outer = host.bytesAccessScope;
+  host.bytesAccessScope = scope;
+  let loaded: LlValue;
+  try {
+    loaded = emitBytesLoad(host, read.elem, recv.name, index, read.index, inBounds, invalid, owned);
+  } finally {
+    host.bytesAccessScope = outer;
+  }
+  B.line(`store double ${loaded.name}, ptr ${slot}`);
+  B.br(join);
+  B.startBlock(invalid);
+  host.emitBranchInto(slot, fallback);
+  B.br(join);
+  B.startBlock(join);
+  const out = B.tmp();
+  B.line(`${out} = load double, ptr ${slot}`);
+  return { name: out, type: F64 };
+}
+
+/** Stack-allocated `%ScrUnion` for projecting a safe typed-array element read
+ * (`arr[i] === undefined`, `const v = arr[i]; v ?? d`, `arr[i] ?? "none"`)
+ * without heap-boxing via `@scr_union_new_f64`. */
+export function emitStackBytesRead(host: LlvmEmitterContext, read: SafeBytesRead): LlValue {
+  const unionId = read.call.type.kind === "union" ? read.call.type.unionId : "";
+  const def = host.unionsById.get(unionId);
+  if (!def)
+    throw new InternalCompilerError(
+      `llvm emitter bug: safe bytes read of unknown union ${unionId}`,
+    );
+  const presentTag = def.arms.findIndex((arm) => arm.kind === "f64");
+  const missingTag = def.arms.findIndex((arm) => arm.kind === "undefinedT");
+  if (presentTag < 0 || missingTag < 0)
+    throw new InternalCompilerError(`llvm emitter bug: safe bytes read union ${unionId}`);
+  const B = host.B;
+  const recv = host.emitStableReceiver(read.receiver, [read.index]);
+  noteBytesReceiver(host, read.receiver, recv.name);
+  const index = host.emitExpr(read.index);
+  const inBounds = host.bytesBounds.has(read.call);
+  const owned = host.bytesOwned.has(read.call);
+  const scope = host.bytesAliasScopes.get(read.call) ?? "";
+  const box = B.slot(),
+    payload = B.slot(),
+    tag = B.slot();
+  B.entryAllocas.push(`${box} = alloca %ScrUnion`);
+  B.entryAllocas.push(`${payload} = getelementptr inbounds %ScrUnion, ptr ${box}, i32 0, i32 5`);
+  B.entryAllocas.push(`${tag} = getelementptr inbounds %ScrUnion, ptr ${box}, i32 0, i32 1`);
+  const outer = host.bytesAccessScope;
+  host.bytesAccessScope = scope;
+  try {
+    if (
+      inBounds &&
+      (alwaysExactInteger(host, index, exactInteger(host, index, read.index)) !== null ||
+        host.currentCheckFree)
+    ) {
+      const loaded = emitBytesLoad(
+        host,
+        read.elem,
+        recv.name,
+        index,
+        read.index,
+        true,
+        undefined,
+        owned,
+      );
+      const bits = B.tmp();
+      B.line(`${bits} = bitcast double ${loaded.name} to i64`);
+      B.line(`store i64 ${bits}, ptr ${payload}`);
+      B.line(`store i32 ${presentTag}, ptr ${tag}`);
+      return { name: box, type: read.call.type };
+    }
+    const invalid = B.newLabel("bytes.opt.miss");
+    const join = B.newLabel("bytes.opt.join");
+    const loaded = emitBytesLoad(
+      host,
+      read.elem,
+      recv.name,
+      index,
+      read.index,
+      inBounds,
+      invalid,
+      owned,
+    );
+    const bits = B.tmp();
+    B.line(`${bits} = bitcast double ${loaded.name} to i64`);
+    B.line(`store i64 ${bits}, ptr ${payload}`);
+    B.line(`store i32 ${presentTag}, ptr ${tag}`);
+    B.br(join);
+    B.startBlock(invalid);
+    B.line(`store i64 0, ptr ${payload}`);
+    B.line(`store i32 ${missingTag}, ptr ${tag}`);
+    B.br(join);
+    B.startBlock(join);
+    return { name: box, type: read.call.type };
+  } finally {
+    host.bytesAccessScope = outer;
+  }
+}
+
 export function emitBytesGet(
   host: LlvmEmitterContext,
   elem: IrBytesElem,

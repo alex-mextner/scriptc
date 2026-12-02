@@ -385,6 +385,7 @@ import {
   emitToUint32,
   emitBytesSet,
   emitBytesIntrinsic,
+  matchSafeBytesRead,
 } from "./expr-bytes.js";
 import {
   borrowedRecordKeyGetOr,
@@ -3055,7 +3056,7 @@ export class LlEmitter {
       nullableField: (e) => this.nullableFieldGet(e) !== null,
       inlineField: (e) => this.inlineFieldGet(e),
       arrayRead: (e) => this.optionalArrayReads.get(e) !== null,
-      scalarCall: (e) => this.scalarResultCall(e),
+      scalarCall: (e) => this.scalarResultCall(e) || matchSafeBytesRead(e) !== null,
     };
     this.checkedNarrows = new CheckedNarrows(this.fnByName);
     this.referenceEffects = new ReferenceEffects(

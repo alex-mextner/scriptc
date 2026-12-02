@@ -7,6 +7,7 @@ import { DYN_KIND } from "./dyn.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 import { f64Lit } from "./common.js";
+import { emitBytesGetOr, matchSafeBytesRead } from "./expr-bytes.js";
 import { emitRecordKeyGetOr } from "./expr-records.js";
 import { emitLocalArrayRead } from "./local-array-reads.js";
 import { NULLABLE_NULL, SHAPE_WORD_INDEX, shapeWordHeader } from "./nullable-unions.js";
@@ -451,6 +452,10 @@ function emitNullish(host: LlvmEmitterContext, e: ExprOf<"nullish">): LlValue {
     throw new InternalCompilerError("llvm emitter bug: nullish union lacks unit arms");
   const fused = emitNullishOptionalChain(host, e);
   if (fused) return fused;
+  if (e.type.kind === "f64") {
+    const bytesRead = matchSafeBytesRead(e.left);
+    if (bytesRead) return emitBytesGetOr(host, bytesRead, e.right);
+  }
   if (
     e.left.kind === "recordKeyGet" &&
     e.left.missNaN !== true &&

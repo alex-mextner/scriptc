@@ -20,6 +20,7 @@ import {
   pointerMapGet,
 } from "./map-read-lifetimes.js";
 import { emitBorrowedResultCall, emitCallExpr } from "./expr-calls.js";
+import { emitStackBytesRead, matchSafeBytesRead } from "./expr-bytes.js";
 import { borrowsCheckedNarrow, emitCheckedNarrowReceiver } from "./checked-narrows.js";
 import { canStackUnion, emitStackUnion } from "./stack-unions.js";
 import { emitDowncastGuard, emitUnionNarrowGuard } from "./narrow-guards.js";
@@ -128,6 +129,8 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
     return emitBorrowedResultCall(emitter, e);
   const arrayRead = emitter.optionalArrayReads.get(e);
   if (arrayRead) return emitProjectedArrayRead(emitter, arrayRead);
+  const bytesRead = matchSafeBytesRead(e);
+  if (bytesRead) return emitStackBytesRead(emitter, bytesRead);
   if (e.kind === "recordKeyGet" && emitter.canBorrowReceiver(e))
     return emitBorrowedRecordKeyGet(emitter, e);
   if (e.kind === "nullish" && emitter.canBorrowReceiver(e)) {
@@ -544,6 +547,7 @@ export function isStackUnionSource(emitter: LlEmitter, e: IrExpr): boolean {
     canStackUnion(e, emitter.boxedUnionsById) ||
     matchMapRead(e, emitter.boxedUnionsById) !== null ||
     emitter.optionalArrayReads.get(e) !== null ||
+    matchSafeBytesRead(e) !== null ||
     isScalarOptionalSource(e, emitter.unionSources) ||
     emitter.scalarResultCall(e) ||
     emitter.inlineFieldGet(e) ||
