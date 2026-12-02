@@ -647,19 +647,17 @@ test("async and generator callers keep their established suspension representati
 test("indirect consumers do not receive immediate stack unions", () => {
   const module = immediateFixture();
   const call = immediateCall(module);
-  module.functions[2]!.body = [
+  const cbType = funcOf([optional], F64);
+  const work = module.functions[2]!;
+  work.params = [...work.params, { localId: "cb", name: "cb", type: cbType }];
+  work.locals = [...work.locals, { id: "cb", name: "cb", type: cbType, mutable: true }];
+  work.body = [
     {
       kind: "return",
       loc,
       value: {
         kind: "callValue",
-        callee: {
-          kind: "closure",
-          fnName: "consume",
-          captures: [],
-          type: funcOf([optional], F64),
-          loc,
-        },
+        callee: ref("cb", cbType),
         args: call.args,
         type: F64,
         loc,

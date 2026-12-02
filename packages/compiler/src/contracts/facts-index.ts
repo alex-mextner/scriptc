@@ -317,7 +317,15 @@ export class FactsIndex {
   /** The entry obligations of `fn` the code generator may assume at entry:
    * those its facts state, once they are established at every call. */
   verifiedRequires(fn: IrFunction, facts: FunctionFacts): readonly EntryFact[] {
-    if (facts.requirements?.established !== true || fn.async || fn.generator) return [];
+    // Direct-callback specialization clones remove callback parameters, which
+    // can shift parameter indices relative to the source signature.
+    if (
+      facts.requirements?.established !== true ||
+      fn.async ||
+      fn.generator ||
+      /\.fn\d+_*$/.test(fn.name)
+    )
+      return [];
     return facts.requirements.facts.filter(wellFormed);
   }
 }

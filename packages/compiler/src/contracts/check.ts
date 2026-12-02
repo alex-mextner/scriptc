@@ -56,6 +56,8 @@ import { unshareNodes } from "../ir/unshare.js";
 import { dynamicallyStoredFamilies, functionCallFacts, Int32Slots } from "../ir/int32-slots.js";
 import { provenCharCodeReads } from "../ir/string-index-bounds.js";
 import { computeMayThrow, type MayThrowReason } from "../backend/may-throw.js";
+import { stripCloneSuffix } from "../ir/clone-contracts.js";
+import { specializeDirectCallbacks } from "../ir/direct-callback-specialization.js";
 import { VirtualTargets } from "../ir/virtual-targets.js";
 import {
   computeTraced,
@@ -323,17 +325,18 @@ class ContractChecker {
   }
 
   displayName(fnName: string): string {
-    const fn = this.functions.get(fnName);
-    const method = /^%(.*)\.([^.]+)$/.exec(fnName);
-    if (method && !fnName.startsWith("%fn") && !fnName.startsWith("%init")) {
+    const baseName = stripCloneSuffix(fnName);
+    const fn = this.functions.get(baseName);
+    const method = /^%(.*)\.([^.]+)$/.exec(baseName);
+    if (method && !baseName.startsWith("%fn") && !baseName.startsWith("%init")) {
       const cls = this.classes.get(method[1]!);
       const owner = cls?.jsName ?? method[1]!;
       return `${owner}.${method[2]}`;
     }
     if (fn?.sourceName !== undefined && fn.sourceName !== "<anonymous>") return fn.sourceName;
-    if (fn !== undefined && /^%fn\.[0-9a-f]{12}$/.test(fnName))
+    if (fn !== undefined && /^%fn\.[0-9a-f]{12}$/.test(baseName))
       return `the function at ${this.where(fn.loc)}`;
-    return fnName.replace(/^%/, "");
+    return baseName.replace(/^%/, "");
   }
 
   /** A short TypeScript-like spelling of an IR type, for messages. */
@@ -822,18 +825,27 @@ class ContractChecker {
     // contract holds on every platform. Every function on a call cycle counts
     // as checking it, a superset of the functions the backend picks, so the
     // answer does not depend on that choice.
-    const modForMayThrow = this.recorded
-      ? {
-          ...this.mod,
-          contracts: { ...this.mod.contracts, ...this.contracts },
-        }
-      : this.mod;
+    const modForMayThrow = specializeDirectCallbacks(
+      this.recorded
+        ? {
+            ...this.mod,
+            contracts: { ...this.mod.contracts, ...this.contracts },
+          }
+        : this.mod,
+    );
     const mt = computeMayThrow(modForMayThrow, {
       stackChecks: "everyCycleMember",
       explain: true,
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
       ...(this.requireProofs ? { requireProofs: true } : {}),
     });
+    const versionsByBase = new Map<string, string[]>();
+    for (const candidate of modForMayThrow.functions) {
+      const base = stripCloneSuffix(candidate.name);
+      const list = versionsByBase.get(base);
+      if (list) list.push(candidate.name);
+      else versionsByBase.set(base, [candidate.name]);
+    }
     const proven: string[] = [];
     for (const { fn, note } of targets) {
       if (fn.async === true || fn.generator !== undefined) {
@@ -845,15 +857,17 @@ class ContractChecker {
         );
         continue;
       }
-      if (!mt.fns.has(fn.name)) {
+      const versions = versionsByBase.get(fn.name) ?? [fn.name];
+      const throwingName = versions.find((name) => mt.fns.has(name));
+      if (throwingName === undefined) {
         proven.push(fn.name);
         continue;
       }
       const steps: string[] = [];
       // The function's own stack guard throws on entry, outside any handler.
-      const ownStackGuard = mt.stackChecks?.has(fn.name) === true;
+      const ownStackGuard = mt.stackChecks?.has(throwingName) === true;
       const seen = new Set<string>();
-      let current: string | undefined = fn.name;
+      let current: string | undefined = throwingName;
       while (current !== undefined && !seen.has(current) && steps.length < 8) {
         seen.add(current);
         const reason: MayThrowReason | undefined = mt.why?.get(current);

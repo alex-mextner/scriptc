@@ -94,6 +94,7 @@ import {
 import { scalarizeLiteralResults, scalarizeNumericRecords } from "../../ir/scalar-records.js";
 import { addRecordResultEntries, resultEntryName } from "./record-results.js";
 import { specializeCallbackCalls } from "../../ir/callback-specialization.js";
+import { specializeDirectCallbacks } from "../../ir/direct-callback-specialization.js";
 import {
   type ChunkResult,
   EmitJournal,
@@ -982,34 +983,37 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
         scalarizeLiteralResults(
           scalarizeNumericRecords(
             specializeCallbackCalls(
-              specializeNumericCalls(
-                specializeConstantArrayLengths(
-                  specializeTypedArguments(
-                    pairRowSums(
-                      jamRuntimeCountLoops(
-                        jamSaturatingLoops(
-                          inlineArraysPass(
-                            options,
-                            inlineExpressionFunctions(
-                              foldConstantGlobals(
-                                copyStableCaptures(
-                                  resolveSelfCaptures(
-                                    hoistFinalFieldReads(
-                                      freezeInitOnlyGlobals(
-                                        holdCharLocalsAsUnits(
-                                          dropUnwrittenPropertyBags(
-                                            lowerByteSearches(
-                                              encodeHexAppendLoops(
-                                                runPairedWhileLoopsAsFor(
-                                                  shareDataViewWindows(mod, nodes),
+              specializeDirectCallbacks(
+                specializeNumericCalls(
+                  specializeConstantArrayLengths(
+                    specializeTypedArguments(
+                      pairRowSums(
+                        jamRuntimeCountLoops(
+                          jamSaturatingLoops(
+                            inlineArraysPass(
+                              options,
+                              inlineExpressionFunctions(
+                                foldConstantGlobals(
+                                  copyStableCaptures(
+                                    resolveSelfCaptures(
+                                      hoistFinalFieldReads(
+                                        freezeInitOnlyGlobals(
+                                          holdCharLocalsAsUnits(
+                                            dropUnwrittenPropertyBags(
+                                              lowerByteSearches(
+                                                encodeHexAppendLoops(
+                                                  runPairedWhileLoopsAsFor(
+                                                    shareDataViewWindows(mod, nodes),
+                                                    nodes,
+                                                  ),
                                                   nodes,
                                                 ),
+                                                moduleFacts(
+                                                  mod,
+                                                  options,
+                                                  writtenPositionsOf(mod, options),
+                                                ),
                                                 nodes,
-                                              ),
-                                              moduleFacts(
-                                                mod,
-                                                options,
-                                                writtenPositionsOf(mod, options),
                                               ),
                                               nodes,
                                             ),
@@ -1027,13 +1031,14 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                 ),
                                 nodes,
                               ),
-                              nodes,
                             ),
+                            nodes,
                           ),
                           nodes,
                         ),
                         nodes,
                       ),
+                      mangleFunction,
                       nodes,
                     ),
                     mangleFunction,

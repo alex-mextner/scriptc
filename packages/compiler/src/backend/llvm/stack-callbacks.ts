@@ -24,7 +24,6 @@ export class StackCallbacks {
       this.remaining === 0 ||
       value.kind !== "closure" ||
       value.adapts === true ||
-      value.captures.length === 0 ||
       !host.callLifetimes.locals.get(host.currentFunctionName)?.has(id) ||
       !value.captures.every((capture) => host.borrowedParameters.has(capture))
     )

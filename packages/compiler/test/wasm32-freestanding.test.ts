@@ -1361,4 +1361,59 @@ export function parseViaNumber(i: number): number {
       await rm(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test("monomorphizes direct function references and non-capturing arrows with NoThrow and zero closure allocs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-direct-cb-"));
+    try {
+      await symlink(resolve(process.cwd(), "node_modules"), join(dir, "node_modules"));
+      const entry = join(dir, "direct-cb.ts");
+      const outWasm = join(dir, "direct-cb.wasm");
+      await writeFile(
+        entry,
+        `
+import type { Int32, NoThrow } from "@scriptc/types";
+
+const DATA = new Int32Array([3, 5, 7, 11]);
+
+function add(acc: number, x: number): number {
+  return (acc + x) | 0;
+}
+
+function fold(xs: Int32Array, init: number, f: (acc: number, x: number) => number): Int32 {
+  let acc = init | 0;
+  for (let i = 0; i < xs.length; i++) {
+    acc = f(acc, xs[i]!) | 0;
+  }
+  return acc;
+}
+
+export function sumDirect(): NoThrow<Int32> {
+  return fold(DATA, 0, add);
+}
+
+export function sumWeighted(): NoThrow<Int32> {
+  return fold(DATA, 0, (acc, x) => (acc + x * 2) | 0);
+}
+`,
+      );
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+      const mod = new WebAssembly.Module(new Uint8Array(await readFile(outWasm)));
+      expect(WebAssembly.Module.imports(mod)).toEqual([]);
+      const inst = new WebAssembly.Instance(mod);
+      const { sumDirect, sumWeighted } = inst.exports as {
+        sumDirect: () => number;
+        sumWeighted: () => number;
+      };
+      expect(sumDirect()).toBe(26);
+      expect(sumWeighted()).toBe(52);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

@@ -29,9 +29,12 @@ test("loops that call a known callback test its closure once and call it directl
     function each(values: number[], visit: (v: number) => void): void {
       for (let i = 0; i < values.length; i++) visit(values[i]!);
     }
-    let sum = 0;
-    each([1, 2, 3], (v) => { sum += v; });
-    console.log(sum);
+    function run(values: number[]): number {
+      let sum = 0;
+      each(values, (v) => { sum += v; });
+      return sum;
+    }
+    console.log(run([1, 2, 3]));
   `);
   const fn = body(llvm, "@sc_bf_each");
   const fast = /^callback\.version\.fast\d+:$[^]*?^callback\.version\.done\d+:$/m.exec(fn)![0];
@@ -102,7 +105,10 @@ test("loops inside a callback version are not versioned again", async () => {
       }
       return s;
     }
-    console.log(nest(3, (v) => v - 1), nest(2, (v) => v * 3));
+    function run(offset: number, scale: number): void {
+      console.log(nest(3, (v) => v - offset), nest(2, (v) => v * scale));
+    }
+    run(1, 3);
   `);
   // One version for the outer loop of each compiled `nest`; its two copies
   // keep the inner loops whole.
