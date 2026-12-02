@@ -6753,6 +6753,54 @@ ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index) {
   return NULL;
 }
 
+bool scr_dyn_is_live_array(const ScrDyn *d, bool allow_dyn_arr) {
+  if (!d) return false;
+  if (d->kind == SCR_DYN_TYPED_REF) return scr_dyn_typed_ref_array_ops(d) != NULL;
+  return allow_dyn_arr && d->kind == SCR_DYN_ARR;
+}
+
+ScrDyn *scr_dyn_live_array_get(const ScrDyn *d, double index, bool allow_dyn_arr, int *state_out) {
+  if (!d) {
+    *state_out = -1;
+    return NULL;
+  }
+  if (d->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(d) != NULL) {
+    ScrArr *arr = (ScrArr *)d->v.typed_ref.ptr;
+    double state = scr_arr_state(arr, index);
+    if (state == (double)SCR_ARR_VALUE) {
+      *state_out = 1;
+      return scr_dyn_typed_ref_array_ops(d)->get(arr, index);
+    }
+    if (state == (double)SCR_ARR_FOREIGN) {
+      *state_out = 1;
+      return scr_arr_get_foreign(arr, index);
+    }
+    *state_out = (state == (double)SCR_ARR_UNDEFINED) ? 2 : 0;
+    return NULL;
+  }
+  if (allow_dyn_arr && d->kind == SCR_DYN_ARR) {
+    if (index >= 0.0 && index < (double)d->v.arr.len && trunc(index) == index) {
+      size_t i = (size_t)index;
+      if (scr_dyn_arr_has_index(d, i)) {
+        *state_out = 1;
+        return scr_dyn_retain(d->v.arr.items[i]);
+      }
+    }
+    *state_out = 0;
+    return NULL;
+  }
+  *state_out = -1;
+  return NULL;
+}
+
+double scr_dyn_live_array_len(const ScrDyn *d, bool allow_dyn_arr) {
+  if (!d) return -1.0;
+  if (d->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(d) != NULL)
+    return (double)((const ScrArr *)d->v.typed_ref.ptr)->len;
+  if (allow_dyn_arr && d->kind == SCR_DYN_ARR) return (double)d->v.arr.len;
+  return -1.0;
+}
+
 SCR_TL const ScrEventRefHooks *scr_event_ref_hooks = NULL;
 SCR_TL const ScrEmitterRefHooks *scr_emitter_ref_hooks = NULL;
 

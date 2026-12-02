@@ -5,6 +5,7 @@ import {
   emitInlineArrayView,
   inlineFieldTail,
 } from "./inline-arrays.js";
+import { emitDynCheckedArrayGet } from "./live-array-access.js";
 import { InternalCompilerError } from "../../errors.js";
 import { matchStringSelfConcat, undefinedArmTag } from "../../ir/analysis.js";
 import {
@@ -1715,6 +1716,12 @@ export function emitContainerExpr(
             ? host.own({ name: value, type: e.type })
             : { name: value, type: e.type };
         }
+      }
+      // An element of a dynChecked live array capsule (`iface.items[i]!`),
+      // read directly without materializing the entire array.
+      if (e.arr.kind === "dynCheck" && e.arr.type.kind === "array") {
+        const direct = emitDynCheckedArrayGet(host, e.arr, e.index, e.type);
+        if (direct) return direct;
       }
       // Element reads run no user code: a projection receiver (an array in
       // a parameter's field) stays rooted while the index preserves edges.

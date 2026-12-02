@@ -11,6 +11,7 @@ import {
 } from "../../ir/ir.js";
 import { InternalCompilerError } from "../../errors.js";
 import { emitInlineArrayGet, inlineFieldTail } from "./inline-arrays.js";
+import { emitDynCheckedLocalArrayRead } from "./live-array-access.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { analyzeCallLifetimes, type CallLifetimes } from "./call-lifetimes.js";
 import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
@@ -787,6 +788,8 @@ export function emitLocalArrayRead(
   localSlot: string,
   inline = true,
 ): { slot: string; type: IrType } | null {
+  const direct = emitDynCheckedLocalArrayRead(host, read, localSlot);
+  if (direct !== undefined) return direct;
   const B = host.B;
   const array = host.emitStableReceiver(read.array, [read.index]);
   const loopIndex = inline ? host.emitIntegerLoopIndex(read.index) : null;

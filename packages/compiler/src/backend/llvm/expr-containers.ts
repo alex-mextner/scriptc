@@ -1,6 +1,7 @@
 import { dynDesc } from "../../ir/analysis.js";
 /* Focused LLVM expression emission extracted from emitter.ts. */
 import { emitInlineArrayLength, inlineFieldTail } from "./inline-arrays.js";
+import { emitDynCheckedArrayLength } from "./live-array-access.js";
 import { arraySearchHelperName, arraySearchKind } from "./array-search.js";
 import { InternalCompilerError } from "../../errors.js";
 import { isStableReceiverOperand, undefinedArmTag } from "../../ir/analysis.js";
@@ -686,6 +687,10 @@ export function emitArrIntrinsic(
       const obj = host.emitStableReceiver(e.receiver.obj, e.args);
       return emitInlineArrayLength(host, obj.name, e.receiver.className, tail, e.type);
     }
+  }
+  if (e.method === "length" && e.receiver.kind === "dynCheck" && e.receiver.type.kind === "array") {
+    const direct = emitDynCheckedArrayLength(host, e.receiver, e.type);
+    if (direct) return direct;
   }
   // Every array intrinsic borrows its receiver, including mutation and
   // retained-identity results. Scalar reads also admit the narrower proof

@@ -77,6 +77,7 @@ import {
 } from "./borrowed-inputs.js";
 import type { Writes } from "./reference-writes.js";
 import { capsuleCallSite, emitCapsuleCall, emitJsIcCall, jsIcSiteOf } from "./js-ic.js";
+import { emitDynCheckedSafeArrayCall } from "./live-array-access.js";
 import { emitClassMembership, emitDowncastGuard } from "./narrow-guards.js";
 import { registerContentReplay } from "./emit-journal.js";
 
@@ -132,6 +133,19 @@ export function emitCallExpr(
       if (callee.fastRead === "index" && !plainCall && !awaitEntry && !resultSlot) {
         const indexed = emitNumericIndexRead(host, e, callee);
         if (indexed) return indexed;
+      }
+      if (
+        !plainCall &&
+        !awaitEntry &&
+        !resultSlot &&
+        !stackResult &&
+        e.callee.startsWith("%arr.idxOr.") &&
+        e.args.length === 2 &&
+        e.args[0]!.kind === "dynCheck" &&
+        e.args[0]!.type.kind === "array"
+      ) {
+        const direct = emitDynCheckedSafeArrayCall(host, e.callee, e.args[0]!, e.args[1]!, e.type);
+        if (direct) return direct;
       }
       if (callee.captures !== undefined)
         throw new InternalCompilerError(
