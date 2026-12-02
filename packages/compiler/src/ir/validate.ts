@@ -1177,6 +1177,8 @@ function validateFunction(
   // return type is frontend breakage (mapType never produces them).
   for (const l of fn.locals) {
     if (l.tdz && !l.boxed) err(`TDZ local "${l.name}" must be boxed`, fn.loc);
+    if (l.stackCell && !l.boxed) err(`stackCell local "${l.name}" must be boxed`, fn.loc);
+    if (l.stackCell && l.tdz) err(`stackCell local "${l.name}" cannot be TDZ`, fn.loc);
     if (isUnitType(l.type)) err(`local "${l.name}" has bare unit type ${l.type.kind}`, fn.loc);
   }
   if (isUnitType(fn.returnType)) {
@@ -1188,8 +1190,17 @@ function validateFunction(
   for (const p of fn.params) {
     if (p.type.kind === "caught" && !fn.name.startsWith("%caught."))
       err(`param "${p.name}" is caught-typed`, fn.loc);
-    if (!locals.has(p.localId)) {
+    const local = locals.get(p.localId);
+    if (!local) {
       err(`param "${p.name}" has no local entry "${p.localId}"`, fn.loc);
+    } else if (p.byRef !== undefined) {
+      if (fn.async || fn.generator !== undefined)
+        err(`byRef param "${p.name}" is not allowed on async/generator functions`, fn.loc);
+      if (!local.boxed) err(`byRef param "${p.name}" local "${p.localId}" must be boxed`, fn.loc);
+      if (p.byRef === "slot" && !local.stackCell)
+        err(`byRef("slot") param "${p.name}" local "${p.localId}" must be stackCell`, fn.loc);
+      if (p.byRef === "box" && local.stackCell)
+        err(`byRef("box") param "${p.name}" local "${p.localId}" cannot be stackCell`, fn.loc);
     }
   }
   for (const c of [...(fn.captures ?? []), ...(fn.classCaptures ?? [])]) {
@@ -2828,7 +2839,32 @@ function validateFunction(
         }
         e.args.forEach((a, i) => {
           const p = callee.params[i];
-          if (p) expectType(a, p.type, `call ${e.callee} arg ${i}`);
+          if (p) {
+            expectType(a, p.type, `call ${e.callee} arg ${i}`);
+            if (p.byRef !== undefined) {
+              if (a.kind !== "varRef") {
+                err(`call ${e.callee} byRef arg ${i} must be a varRef`, e.loc);
+              } else {
+                const callerLocal = locals.get(a.localId);
+                if (!callerLocal || !callerLocal.boxed) {
+                  err(
+                    `call ${e.callee} byRef arg ${i} local "${a.localId}" must be a boxed local`,
+                    e.loc,
+                  );
+                } else if (p.byRef === "slot" && !callerLocal.stackCell) {
+                  err(
+                    `call ${e.callee} byRef("slot") arg ${i} local "${a.localId}" must be stackCell`,
+                    e.loc,
+                  );
+                } else if (p.byRef === "box" && callerLocal.stackCell) {
+                  err(
+                    `call ${e.callee} byRef("box") arg ${i} local "${a.localId}" cannot be stackCell`,
+                    e.loc,
+                  );
+                }
+              }
+            }
+          }
         });
         const expected = callSiteReturnType(callee);
         if (!typeEquals(e.type, expected)) {

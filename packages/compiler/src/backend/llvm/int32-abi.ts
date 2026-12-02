@@ -76,7 +76,9 @@ export function findInt32Abis(mod: IrModule, slots: Int32Slots): Map<string, Int
     const uint64Result = fn.returnType.kind === "bigint" && uint64ReturnsSet.has(fn.name);
     const uint64Params = fn.params.map(
       (param) =>
-        param.type.kind === "bigint" && uint64ParamsSet.has(`${fn.name}\0${param.localId}`),
+        param.byRef === undefined &&
+        param.type.kind === "bigint" &&
+        uint64ParamsSet.has(`${fn.name}\0${param.localId}`),
     );
     const hasU64 = uint64Result || uint64Params.includes(true);
     const origName = fn.name.startsWith(RESULT_ENTRY_PREFIX)
@@ -92,7 +94,10 @@ export function findInt32Abis(mod: IrModule, slots: Int32Slots): Map<string, Int
     const ret = fn.returnType.kind === "f64" && slots.hasReturn(fn.name);
     const union = scalarUnionResult(fn, unions);
     let params = fn.params.map(
-      (param) => param.type.kind === "f64" && slots.hasParam(fn.name, param.localId),
+      (param) =>
+        param.byRef === undefined &&
+        param.type.kind === "f64" &&
+        slots.hasParam(fn.name, param.localId),
     );
     if (!ret && params.includes(true)) {
       const returned = returnedLocals(fn);

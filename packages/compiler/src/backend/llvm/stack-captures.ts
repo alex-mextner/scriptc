@@ -40,9 +40,17 @@ export class StackCaptures {
     this.locals = new Set();
     this.remaining = enabled ? 2048 : 0;
     if (!enabled) return;
+    const byRefIds = new Set(fn.params.filter((p) => p.byRef !== undefined).map((p) => p.localId));
     const possible = new Set(
       fn.locals
-        .filter((local) => local.boxed && !local.tdz && !plain.has(local.id))
+        .filter(
+          (local) =>
+            local.boxed &&
+            !local.tdz &&
+            !local.stackCell &&
+            !byRefIds.has(local.id) &&
+            !plain.has(local.id),
+        )
         .map((local) => local.id),
     );
     if (possible.size === 0) return;
@@ -68,8 +76,14 @@ export class StackCaptures {
       } else if (node.kind === "classRef") {
         for (const id of node.captures ?? []) invalid.add(id);
       } else if (node.kind === "call") {
+        const callee = this.functions.get(node.callee);
         const parameters = this.lifetimes.parameters.get(node.callee);
-        return node.args.every((arg, index) => expr(arg, parameters?.has(index) === true));
+        return node.args.every((arg, index) => {
+          if (callee?.params[index]?.byRef !== undefined && arg.kind === "varRef") {
+            invalid.add(arg.localId);
+          }
+          return expr(arg, parameters?.has(index) === true);
+        });
       } else if (node.kind === "callValue") {
         return (
           expr(node.callee, true) &&

@@ -1353,8 +1353,23 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
       expr: (e) => {
         if (e.kind === "call") {
           called.add(e.callee);
-          arityChecked(functions.get(e.callee), e.args.length, 0);
+          const calleeFn = functions.get(e.callee);
+          arityChecked(calleeFn, e.args.length, 0);
           reads(`ret:${e.callee}`, fn.name);
+          if (calleeFn) {
+            e.args.forEach((arg, i) => {
+              const p = calleeFn.params[i];
+              if (!p || p.byRef === undefined) return;
+              const innerKey = boxKey(calleeFn.name, p.localId);
+              if (arg.kind !== "varRef") {
+                unstableBoxes.add(innerKey);
+              } else {
+                const a = boxRoot(boxKey(fn.name, arg.localId));
+                const b = boxRoot(innerKey);
+                if (a !== b) boxParent.set(a, b);
+              }
+            });
+          }
         } else if (e.kind === "new") {
           const constructor = `%${e.className}.constructor`;
           called.add(constructor);
@@ -1417,7 +1432,11 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     )
       continue;
     for (const param of fn.params)
-      if (param.type.kind === "f64" && !slots.isPinned(paramKey(fn.name, param.localId))) {
+      if (
+        param.type.kind === "f64" &&
+        param.byRef === undefined &&
+        !slots.isPinned(paramKey(fn.name, param.localId))
+      ) {
         slots.addParam(fn.name, param.localId);
         slots.assumeNonNegative(paramKey(fn.name, param.localId));
       }
@@ -1447,7 +1466,11 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
   const capturedIn = (fnName: string, localId: string): boolean => {
     let ids = captureIds.get(fnName);
     if (ids === undefined) {
-      ids = new Set((functions.get(fnName)?.captures ?? []).map((c) => c.localId));
+      const target = functions.get(fnName);
+      ids = new Set([
+        ...(target?.captures ?? []).map((c) => c.localId),
+        ...(target?.params ?? []).filter((p) => p.byRef !== undefined).map((p) => p.localId),
+      ]);
       captureIds.set(fnName, ids);
     }
     return ids.has(localId);

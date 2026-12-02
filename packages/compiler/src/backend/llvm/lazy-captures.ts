@@ -132,8 +132,9 @@ export class LazyCaptures {
     if (fn.async || fn.generator) return result;
     const locals = new Map(fn.locals.map((local) => [local.id, local]));
     for (const param of fn.params) {
+      if (param.byRef !== undefined) continue;
       const local = locals.get(param.localId);
-      if (local?.boxed && !local.tdz) result.add(param.localId);
+      if (local?.boxed && !local.tdz && !local.stackCell) result.add(param.localId);
     }
     if (result.size === 0) return result;
     for (const id of this.rebindings(fn, result)) result.delete(id);
@@ -171,6 +172,15 @@ export class LazyCaptures {
       if (target !== null) changed.add(target);
       if (node.kind === "classRef") {
         for (const id of node.captures ?? []) changed.add(id);
+      } else if (node.kind === "call") {
+        const callee = this.functions.get(node.callee);
+        if (callee) {
+          node.args.forEach((arg, index) => {
+            if (callee.params[index]?.byRef !== undefined && arg.kind === "varRef") {
+              changed.add(arg.localId);
+            }
+          });
+        }
       } else if (node.kind === "closure") {
         const callee = this.functions.get(node.fnName);
         node.captures.forEach((id, index) => {

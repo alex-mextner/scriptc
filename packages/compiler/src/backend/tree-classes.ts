@@ -466,6 +466,8 @@ class LinearUse {
     }
     for (const capture of [...(fn.captures ?? []), ...(fn.classCaptures ?? [])])
       if (this.tree(capture.type)) this.fail("a closure captures it");
+    for (const param of fn.params)
+      if (param.byRef !== undefined && this.tree(param.type)) this.fail("a closure captures it");
     const params = new Set(fn.params.map((param) => param.localId));
     const ctorThis = fn.name === `%${this.cls}.constructor` ? fn.params[0]?.localId : undefined;
     this.ctorThis = ctorThis;

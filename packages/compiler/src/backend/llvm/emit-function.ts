@@ -155,6 +155,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.jumpTargets = [];
   emitter.currentLocals = new Map(fn.locals.map((l) => [l.id, l]));
   emitter.currentParameters = new Set(fn.params.map((p) => p.localId));
+  emitter.byRefSlotParams.clear();
+  emitter.byRefBoxParams.clear();
+  for (const p of fn.params) {
+    if (p.byRef === "slot") emitter.byRefSlotParams.add(p.localId);
+    else if (p.byRef === "box") emitter.byRefBoxParams.add(p.localId);
+  }
   emitter.lazyCaptureBoxes.clear();
   emitter.lazyStackBoxes.clear();
   // An unchanged captured parameter keeps its value in a plain slot; the
@@ -630,23 +636,28 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     }
   }
   for (const local of emitter.currentLocals.values()) {
-    // Boxed locals' slots hold their capture BOX (a ptr); captured
-    // (env-borrowed) locals bind the incoming box below. A caught-typed
-    // local is a catch binding: its slot holds the ScrCaught snapshot
-    // box the catch prologue takes (scr_exc_take).
+    // A `byRef: "slot"` parameter already arrives as a pointer to the caller's
+    // typed stack cell (`%p_<id>`), so it needs no local alloca.
+    if (emitter.byRefSlotParams.has(local.id)) continue;
+    // Boxed locals' slots hold their capture BOX (a ptr); stackCell locals
+    // hold their payload directly (`llType(local.type)`) on the declaring
+    // frame's stack; captured (env-borrowed) locals bind the incoming box
+    // below. A caught-typed local is a catch binding: its slot holds the
+    // ScrCaught snapshot box the catch prologue takes (scr_exc_take).
     const unboxedRecordUnion = emitter.unboxedRecordUnionLocals.get(local.id);
-    const slotTy =
-      local.boxed ||
+    const isBoxPtr =
+      (local.boxed && !local.stackCell) ||
       (emitter.captureIds.has(local.id) && !valueBindings.has(local.id)) ||
-      local.type.kind === "caught"
-        ? "ptr"
-        : emitter.int32Locals.has(local.id)
-          ? "i32"
-          : emitter.uint64Locals.has(local.id)
-            ? "i64"
-            : unboxedRecordUnion !== undefined
-              ? unboxedRecordUnion.llType
-              : emitter.llType(local.type);
+      local.type.kind === "caught";
+    const slotTy = isBoxPtr
+      ? "ptr"
+      : emitter.int32Locals.has(local.id)
+        ? "i32"
+        : emitter.uint64Locals.has(local.id)
+          ? "i64"
+          : unboxedRecordUnion !== undefined
+            ? unboxedRecordUnion.llType
+            : emitter.llType(local.type);
     B.entryAllocas.push(`%${mangleLocal(local.id)} = alloca ${slotTy} ; ${local.name}`);
     emitter.emitDebugLocal(
       local,
@@ -666,7 +677,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       }
       continue;
     }
-    if (local.boxed || isRefCounted(local.type)) {
+    if ((local.boxed && !local.stackCell) || isRefCounted(local.type)) {
       const slot = `%${mangleLocal(local.id)}`;
       B.line(`store ptr null, ptr ${slot}`);
       emitter.entryNullSlots.add(slot);
@@ -759,7 +770,22 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const borrowed = emitter.callLifetimes.borrowed.get(fn.name);
   for (const [index, p] of fn.params.entries()) {
     const local = emitter.currentLocals.get(p.localId)!;
+    if (p.byRef === "slot") continue;
     const slot = `%${mangleLocal(p.localId)}`;
+    if (p.byRef === "box") {
+      B.line(`store ptr %p_${mangleLocal(p.localId)}, ptr ${slot} ; ${p.name} (byRef box)`);
+      continue;
+    }
+    if (local.stackCell) {
+      B.line(
+        `store ${emitter.llType(p.type)} %p_${mangleLocal(p.localId)}, ptr ${slot} ; ${p.name} (stack cell param)`,
+      );
+      if (isRefCounted(p.type) && !borrowed?.has(index)) {
+        fnScope.push({ slot, type: p.type });
+        emitter.entryNullSlots.add(slot);
+      }
+      continue;
+    }
     if (local.boxed) {
       const box = B.tmp();
       B.line(`${box} = ${boxNewCall(emitter.shapeHost, p.type)} ; ${p.name} (boxed param)`);
@@ -1217,11 +1243,13 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     B.entryAllocas.push(`%logargs = alloca [${emitter.logArgSlots} x %ScrLogArg]`);
   }
   const params = fn.params.map((p, index) =>
-    int32Abi?.params[index]
-      ? `i32 %p_${mangleLocal(p.localId)}${INT32_ABI_SUFFIX}`
-      : int32Abi?.uint64Params?.[index]
-        ? `i64 %p_${mangleLocal(p.localId)}.u64`
-        : `${emitter.llType(p.type)} %p_${mangleLocal(p.localId)}`,
+    p.byRef !== undefined
+      ? `ptr %p_${mangleLocal(p.localId)}`
+      : int32Abi?.params[index]
+        ? `i32 %p_${mangleLocal(p.localId)}${INT32_ABI_SUFFIX}`
+        : int32Abi?.uint64Params?.[index]
+          ? `i64 %p_${mangleLocal(p.localId)}.u64`
+          : `${emitter.llType(p.type)} %p_${mangleLocal(p.localId)}`,
   );
   // The i32 entry widens its i32 parameters once; the proof makes the
   // double exact, so readers of the incoming number see the same value.
@@ -1303,7 +1331,13 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       }
       let block = "entry";
       fn.params.forEach((p, index) => {
-        if (!isRefCounted(p.type) || borrowed?.has(index) === true || scalar(index)) return;
+        if (
+          p.byRef !== undefined ||
+          !isRefCounted(p.type) ||
+          borrowed?.has(index) === true ||
+          scalar(index)
+        )
+          return;
         if (emitter.llType(p.type) !== "ptr") return;
         lines.push(
           `  %a${index}.some = icmp ne ptr %a${index}, null`,
@@ -1323,8 +1357,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       // Exported boundaries keep the boxed `ptr` ABI by forwarding through the
       // boxed wrapper rather than exposing the internal register struct.
       const extRet = emitter.llType(fn.returnType);
-      const extParams = fn.params.map((p, index) => `${emitter.llType(p.type)} %a${index}`);
-      const extArgs = fn.params.map((p, index) => `${emitter.llType(p.type)} %a${index}`);
+      const extParams = fn.params.map(
+        (p, index) => `${p.byRef !== undefined ? "ptr" : emitter.llType(p.type)} %a${index}`,
+      );
+      const extArgs = fn.params.map(
+        (p, index) => `${p.byRef !== undefined ? "ptr" : emitter.llType(p.type)} %a${index}`,
+      );
       const { lines } = lend(() => false);
       lines.push(
         `  %r = tail call ${extRet} @${symbol}(${extArgs.join(", ")})`,
@@ -1334,18 +1372,22 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
     } else {
       const extParams = fn.params.map((p, index) =>
-        int32Abi?.params[index]
-          ? `i32 %a${index}`
-          : int32Abi?.uint64Params?.[index]
-            ? `i64 %a${index}`
-            : `${emitter.llType(p.type)} %a${index}`,
+        p.byRef !== undefined
+          ? `ptr %a${index}`
+          : int32Abi?.params[index]
+            ? `i32 %a${index}`
+            : int32Abi?.uint64Params?.[index]
+              ? `i64 %a${index}`
+              : `${emitter.llType(p.type)} %a${index}`,
       );
       const extArgs = fn.params.map((p, index) =>
-        int32Abi?.params[index]
-          ? `i32 %a${index}`
-          : int32Abi?.uint64Params?.[index]
-            ? `i64 %a${index}`
-            : `${emitter.llType(p.type)} %a${index}`,
+        p.byRef !== undefined
+          ? `ptr %a${index}`
+          : int32Abi?.params[index]
+            ? `i32 %a${index}`
+            : int32Abi?.uint64Params?.[index]
+              ? `i64 %a${index}`
+              : `${emitter.llType(p.type)} %a${index}`,
       );
       const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
       const { lines, block } = lend(

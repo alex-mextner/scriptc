@@ -540,6 +540,7 @@ export function analyzeCallLifetimes(
       if (
         local &&
         !param.owned &&
+        param.byRef === undefined &&
         isRefCounted(param.type) &&
         (stable(local) || unchangedCaptures.has(local.id)) &&
         !uses.declarations.has(local.id)

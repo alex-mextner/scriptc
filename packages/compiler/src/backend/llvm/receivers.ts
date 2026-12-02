@@ -476,7 +476,14 @@ export function analyzeBorrowedReturns(emitter: LlEmitter): void {
     (fn) => emitter.referenceEffects.functions.has(fn.name) || emitter.referenceWrites !== null,
   );
   const candidates = preserving.filter((fn) => {
-    if (!pointer(fn.returnType) || fn.async || fn.generator || fn.captures) return false;
+    if (
+      !pointer(fn.returnType) ||
+      fn.async ||
+      fn.generator ||
+      fn.captures ||
+      fn.params.some((p) => p.byRef !== undefined)
+    )
+      return false;
     // A borrowing vtable slot dispatches to the borrowing body (or its
     // virtual adapter) directly, and virtual callers own the result.
     if (emitter.implSlotBorrowed(fn.name).size > 0) return false;

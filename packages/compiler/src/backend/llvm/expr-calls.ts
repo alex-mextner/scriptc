@@ -154,6 +154,16 @@ export function emitCallExpr(
       if (borrowed) host.frames.push([]);
       let suffixes: Writes[] | undefined;
       const args = e.args.map((a, index) => {
+        const param = callee.params[index];
+        if (param?.byRef !== undefined) {
+          if (a.kind !== "varRef")
+            throw new InternalCompilerError(
+              `llvm emitter bug: byRef call argument ${index} to ${e.callee} must be varRef`,
+            );
+          const ptr =
+            param.byRef === "slot" ? host.binding(a.localId).slot : host.captureBox(a.localId);
+          return { name: ptr, type: a.type };
+        }
         if (abi?.uint64Params?.[index]) {
           return { name: emitUInt64(host, a), type: a.type };
         }
@@ -229,15 +239,22 @@ export function emitCallExpr(
       // This also preserves snapshots when a later argument mutates its
       // source, and releases earlier arguments if evaluation throws.
       args.forEach((a, index) => {
-        if (!borrowed?.has(index) && !abi?.uint64Params?.[index]) host.toFrame(a);
+        if (
+          !borrowed?.has(index) &&
+          !abi?.uint64Params?.[index] &&
+          callee.params[index]?.byRef === undefined
+        )
+          host.toFrame(a);
       });
       const argList = args
         .map((a, i) =>
-          abi?.params[i]
-            ? `i32 ${host.int32Argument(a, e.args[i]!)}`
-            : abi?.uint64Params?.[i]
-              ? `i64 ${a.name}`
-              : `${host.llType(callee.params[i]!.type)} ${a.name}`,
+          callee.params[i]?.byRef !== undefined
+            ? `ptr ${a.name}`
+            : abi?.params[i]
+              ? `i32 ${host.int32Argument(a, e.args[i]!)}`
+              : abi?.uint64Params?.[i]
+                ? `i64 ${a.name}`
+                : `${host.llType(callee.params[i]!.type)} ${a.name}`,
         )
         .join(", ");
       if (awaitEntry === "direct") {

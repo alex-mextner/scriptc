@@ -2562,6 +2562,12 @@ export class LlEmitter {
   /** The current function's parameters whose every call passes an array of a
    * known number of present elements (IrParam.constLength). */
   constLengthParams = new Map<string, number>();
+  /** The current function's `byRef: "slot"` parameter localIds: `%p_<id>` is
+   * already the raw pointer to the caller's typed stack cell. */
+  byRefSlotParams = new Set<string>();
+  /** The current function's `byRef: "box"` parameter localIds: `%p_<id>` is a
+   * borrowed `%ScrBox*` owned by the caller. */
+  byRefBoxParams = new Set<string>();
   /** The current function's bounded for-loop cursors (integer-ranges.ts). */
   integerLoopRanges: ReadonlyMap<IrStmt, ReadonlyMap<string, IntegerRange>> = new Map();
   /** Number arrays of the current function whose every present element is
@@ -7460,6 +7466,14 @@ export class LlEmitter {
   } {
     const local = this.currentLocals.get(id);
     if (local) {
+      if (local.stackCell) {
+        return {
+          kind: "local",
+          slot: this.byRefSlotParams.has(id) ? `%p_${mangleLocal(id)}` : `%${mangleLocal(id)}`,
+          type: local.type,
+          local,
+        };
+      }
       return {
         kind: local.boxed ? "boxed" : "local",
         slot: `%${mangleLocal(id)}`,
@@ -8390,7 +8404,7 @@ export class LlEmitter {
     const params: string[] = [];
     const args: string[] = [];
     fn.params.forEach((param, index) => {
-      const type = this.llType(param.type);
+      const type = param.byRef !== undefined ? "ptr" : this.llType(param.type);
       params.push(`${type} %p${index}`);
       if (abi.params[index]) {
         lines.push(`  %a${index} = fptosi double %p${index} to i32`);
@@ -8627,7 +8641,9 @@ export class LlEmitter {
   ): string {
     const B = new BlockBuilder();
     this.B = B;
-    const params = fn.params.map((param, index) => `${this.llType(param.type)} %p${index}`);
+    const params = fn.params.map(
+      (param, index) => `${param.byRef !== undefined ? "ptr" : this.llType(param.type)} %p${index}`,
+    );
     // Lifted bodies receive their closure first (the callValue ABI).
     if (fn.captures !== undefined) params.unshift("ptr %sc_env");
     const ret = this.llType(fn.returnType);
@@ -8926,6 +8942,7 @@ export class LlEmitter {
       !this.lastUseMovesAllowed() ||
       fn.async ||
       fn.generator !== undefined ||
+      this.currentLocals.get(localId)?.boxed === true ||
       (this.walkBorrowsByFunction.get(fn.name)?.size ?? 0) > 0 ||
       this.reboundByFunction.get(fn.name)?.has(localId) === true ||
       this.integerViews.has(localId)

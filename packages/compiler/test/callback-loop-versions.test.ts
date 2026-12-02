@@ -26,7 +26,9 @@ const body = (llvm: string, marker: string): string => {
 
 test("loops that call a known callback test its closure once and call it directly", async () => {
   const llvm = await emitLlvm(`
+    const keep: ((v: number) => void)[] = [];
     function each(values: number[], visit: (v: number) => void): void {
+      if (values.length < 0) keep.push(visit);
       for (let i = 0; i < values.length; i++) visit(values[i]!);
     }
     function run(values: number[]): number {
@@ -34,7 +36,7 @@ test("loops that call a known callback test its closure once and call it directl
       each(values, (v) => { sum += v; });
       return sum;
     }
-    console.log(run([1, 2, 3]));
+    console.log(run([1, 2, 3]), keep.length);
   `);
   const fn = body(llvm, "@sc_bf_each");
   const fast = /^callback\.version\.fast\d+:$[^]*?^callback\.version\.done\d+:$/m.exec(fn)![0];
@@ -48,12 +50,14 @@ test("loops that call a known callback test its closure once and call it directl
 
 test("captured number payloads carry their own alias tag", async () => {
   const llvm = await emitLlvm(`
+    const keep: (() => number)[] = [];
     function total(values: number[]): number {
       let sum = 0;
+      keep.push(() => sum);
       values.forEach((v) => { sum += v; });
       return sum;
     }
-    console.log(total([1, 2, 3]));
+    console.log(total([1, 2, 3]), keep[0]!());
   `);
   // Every read and write through a box's payload slot (field 5) is tagged.
   const slots = [
@@ -106,7 +110,7 @@ test("loops inside a callback version are not versioned again", async () => {
       return s;
     }
     function run(offset: number, scale: number): void {
-      console.log(nest(3, (v) => v - offset), nest(2, (v) => v * scale));
+      console.log(nest(3, adder(-offset)), nest(2, adder(scale)));
     }
     run(1, 3);
   `);

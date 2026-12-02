@@ -482,7 +482,7 @@ export function computeMayThrow(
     const tdzLocals = new Set(fn.locals.filter((l) => l.tdz).map((l) => l.id));
     const mutableTdzLocals = new Set(fn.locals.filter((l) => l.tdz && l.mutable).map((l) => l.id));
     const boxedLocals = fallibleAlloc
-      ? new Set(fn.locals.filter((l) => l.boxed).map((l) => l.id))
+      ? new Set(fn.locals.filter((l) => l.boxed && !l.stackCell).map((l) => l.id))
       : null;
     // Traverse typed executable nodes without copying the IR into unknown.
     const visit = (rec: IrExpr | IrStmt): boolean => {

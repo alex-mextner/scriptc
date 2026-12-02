@@ -160,7 +160,9 @@ function loopBounds(
   index: IrNodeIndex | undefined,
 ): Set<string> {
   const params = new Set(
-    fn.params.filter((param) => param.type.kind === "f64").map((param) => param.localId),
+    fn.params
+      .filter((param) => param.type.kind === "f64" && param.byRef === undefined)
+      .map((param) => param.localId),
   );
   const result = new Set<string>();
   if (params.size === 0) return result;

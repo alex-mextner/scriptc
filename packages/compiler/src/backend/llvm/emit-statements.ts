@@ -346,7 +346,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         if (isRefCounted(b.type)) {
           B.line(`store ptr null, ptr ${b.slot}`);
           emitter.scopes[emitter.scopes.length - 1]!.push({ slot: b.slot, type: b.type });
-        } else if (owning) {
+        } else if (owning || b.local?.stackCell === true) {
           // The box this slot replaces started zeroed.
           B.line(`store ${emitter.llType(b.type)} zeroinitializer, ptr ${b.slot}`);
         }

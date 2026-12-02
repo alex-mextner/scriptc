@@ -2547,6 +2547,11 @@ export interface IrParam {
    * builds the prologue `const x = slot is undefined ? e : narrow(slot)`, and nothing else sets this. A parameter the
    * program declared (optional, or a union with undefined) never has it, whatever its uses look like. */
   defaultOf?: string;
+  /** Passed by pointer to the caller's mutable storage cell (used for
+   * non-escaping mutable captures threaded into specialized direct callbacks):
+   * - `"slot"`: raw `ptr` to an unboxed caller stack slot (`alloca llType(type)`).
+   * - `"box"`: borrowed `ptr` to a caller-owned `%ScrBox`. */
+  byRef?: "slot" | "box";
 }
 
 export interface IrGlobal {
@@ -2583,6 +2588,12 @@ export interface IrLocal {
    * (a shared binding — mutations are visible through every capture). All
    * access, including in the declaring function, goes through the box. */
   boxed?: true;
+  /** Paired with `boxed`: the binding's address never escapes its declaring
+   * frame (only passed to `byRef: "slot"` parameters, never captured by a
+   * surviving `closure` or `classRef`), so it lives directly in a typed stack
+   * slot (`alloca llType(type)`) with ordinary scope cleanup instead of a
+   * `%ScrBox`. */
+  stackCell?: true;
   /** A forward-captured lexical binding (a function declared BEFORE the binding it
    * captures): the box is allocated TDZ-empty at scope entry (a `varDecl`
    * with `init: null`) so earlier closures can capture it, and the source

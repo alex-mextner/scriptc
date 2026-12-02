@@ -162,6 +162,7 @@ function receiverFreeLibCall(e: Extract<IrExpr, { kind: "libCall" }>): boolean {
   if (isBorrowSafeMath(e.fn) || RECEIVER_FREE_LIB_FNS.has(e.fn)) return true;
   if (e.fn === "error.newOptions") return e.args.every(primitiveDynOperand);
   if (e.fn.startsWith("string.") || e.fn.startsWith("num.")) return e.args.every(primitiveOperand);
+  if (e.fn.startsWith("bigint.")) return true;
   return false;
 }
 

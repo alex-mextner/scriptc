@@ -9,10 +9,14 @@ import {
 import {
   callSiteReturnType,
   funcHiddenParamCount,
+  isUnitType,
   typeEquals,
+  type IrContracts,
   type IrExpr,
   type IrFunction,
+  type IrLocal,
   type IrModule,
+  type IrParam,
   type IrStmt,
   type IrType,
 } from "./ir.js";
@@ -27,6 +31,8 @@ const MAX_FUNCTION_NODES = 400;
 const MAX_COPIES_PER_FUNCTION = 8;
 /** Maximum specialization chain depth across distinct higher-order functions. */
 const MAX_SPEC_DEPTH = 4;
+/** Maximum captured bindings threaded into a specialized direct callback. */
+const MAX_CAPTURES = 16;
 /** Module-wide copied node budget: at least this many, or a share of module size. */
 const MIN_COPIED_NODES = 8000;
 const COPIED_NODE_FRACTION = 0.25;
@@ -34,6 +40,14 @@ const COPIED_NODE_FRACTION = 0.25;
 type FuncType = Extract<IrType, { kind: "func" }>;
 type CallExpr = Extract<IrExpr, { kind: "call" }>;
 type CallValueExpr = Extract<IrExpr, { kind: "callValue" }>;
+type CaptureMode = "value" | "byRef";
+
+interface CaptureSpec {
+  mode: CaptureMode;
+  type: IrType;
+  /** True when the capture is a read-only UInt64 binding (passed as unboxed `i64`). */
+  uint64?: true;
+}
 
 interface PureAdapter {
   factory: IrFunction;
@@ -51,15 +65,35 @@ interface Candidate {
 }
 
 interface ResolvedTarget {
-  /** Stable deduplication key for this concrete callback target. */
+  /** Stable deduplication key for this concrete callback target and capture modes. */
   key: string;
-  /** Capture-free function name (`captures === undefined`) or non-capturing lifted function. */
+  /** Direct function/lambda target, or pure signature adapter over one. */
   kind: "direct" | "adapter";
   fnName: string;
   adapterName?: string;
+  /** Per-capture mode/type in `target.captures` order (empty for capture-free targets). */
+  captures: readonly CaptureSpec[];
+  /** Caller's localId for each capture at this call site (same length as `captures`). */
+  sourceIds: readonly string[];
 }
 
-const SCAN_KINDS: readonly IrNodeKind[] = ["varDecl", "call", "callValue", "selfRef"];
+interface DirectCalleeBinding {
+  fnName: string;
+  capIds: readonly string[];
+  capTypes: readonly IrType[];
+}
+
+const SCAN_KINDS: readonly IrNodeKind[] = [
+  "varDecl",
+  "rethrow",
+  "call",
+  "callValue",
+  "selfRef",
+  "closure",
+  "classRef",
+  "for",
+  "forOf",
+];
 
 function isPureLiteral(expr: IrExpr): boolean {
   return (
@@ -88,6 +122,18 @@ function countNodes(fn: IrFunction, index?: IrNodeIndex): number {
     expr: () => ++count <= MAX_FUNCTION_NODES,
   });
   return count;
+}
+
+function captureSignatureKey(captures: readonly CaptureSpec[]): string {
+  if (captures.length === 0) return "";
+  return captures.map((c) => (c.mode === "byRef" ? "r" : c.uint64 === true ? "vu" : "v")).join(",");
+}
+
+function freshLocalId(used: Set<string>, base: string): string {
+  let id = base;
+  while (used.has(id)) id += "_";
+  used.add(id);
+  return id;
 }
 
 /** Recognizes a compiler-generated pure signature adapter factory
@@ -207,8 +253,8 @@ function walkBodyWithParent(
 }
 
 /** Monomorphize direct calls to higher-order functions whose callback
- * arguments resolve to statically known capture-free functions (top-level
- * declarations, static methods, non-capturing arrow/function expressions, or
+ * arguments resolve to statically known functions (top-level declarations,
+ * static methods, non-capturing OR capturing arrow/function expressions, and
  * pure signature adapters over them).
  *
  * When a callback parameter is only invoked directly (`callValue` with no
@@ -218,11 +264,18 @@ function walkBodyWithParent(
  * removed and every invocation rewritten into a direct IR `call` to the
  * concrete target function.
  *
- * This eliminates closure allocations, retain/release traffic, indirect calls,
- * and receiver/exception guards; enables LLVM inlining and auto-vectorization
- * across the callback boundary; and allows whole-module `computeMayThrow` and
- * `NoThrow` verification to prove specialized loops non-throwing even when
- * unrelated closures elsewhere in the module may throw. */
+ * For capturing closures:
+ * - Read-only captures (never written by any closure or captured by a local
+ *   class) are threaded directly as plain SSA value parameters into the
+ *   specialized higher-order clone and direct callback twin; if no surviving
+ *   closure captures the original binding, it is unboxed in the caller.
+ * - Mutable captures are threaded as `byRef` pointer parameters. After all
+ *   specializations finish, any `byRef` component whose address never escapes
+ *   into a surviving `closure` or `classRef` is promoted to a raw caller stack
+ *   slot (`stackCell` + `byRef: "slot"`), eliminating `%ScrBox` allocation and
+ *   runtime box accessors; components shared with an escaping closure keep
+ *   their existing `%ScrBox` (`byRef: "box"`) while still eliminating the
+ *   callback closure allocation and indirect call. */
 export function specializeDirectCallbacks(
   mod: IrModule,
   symbolName: (name: string) => string = (name) => name,
@@ -242,11 +295,20 @@ export function specializeDirectCallbacks(
   const tdzGlobals = new Set<string>();
   for (const g of mod.globals ?? []) if (g.tdz === true) tdzGlobals.add(g.id);
 
+  const uint64Bindings = new Set<string>([
+    ...(mod.contracts?.uint64Params ?? []),
+    ...(mod.contracts?.uint64Locals ?? []),
+  ]);
+
   const hasSelfRef = new Set<string>();
   const nodesOf = new Map<string, number>();
-  // Single-definition non-TDZ non-boxed local bindings initialized to a pure
-  // capture-free closure or adapter expression.
+  // Single-definition non-TDZ non-boxed local bindings initialized to a
+  // closure or pure signature adapter expression.
   const localDefs = new Map<string, Map<string, IrExpr>>();
+  const loopFreshened = new Map<string, Set<string>>();
+  const ownerMutable = new Map<string, Set<string>>();
+  const classCaptured = new Map<string, Set<string>>();
+  const closureSites: { owner: string; fnName: string; captures: string[] }[] = [];
   const hasCalls = new Set<string>();
   const hasCallValues = new Set<string>();
   let totalNodes = 0;
@@ -260,8 +322,11 @@ export function specializeDirectCallbacks(
     const paramIds = new Set(fn.params.map((p) => p.localId));
     const fnLocals = new Map(fn.locals.map((l) => [l.id, l]));
     const rebound = written.get(fn.name);
+    const fnOwnerMutable = new Set<string>(rebound);
     const declCount = new Map<string, number>();
     const declInit = new Map<string, IrExpr>();
+    const fnLoopFreshened = new Set<string>();
+    const fnClassCaptured = new Set<string>();
     let fnHasCall = false;
     let fnHasCallValue = false;
 
@@ -272,7 +337,24 @@ export function specializeDirectCallbacks(
           const count = (declCount.get(stmt.localId) ?? 0) + 1;
           declCount.set(stmt.localId, count);
           if (count === 1 && stmt.init !== null) declInit.set(stmt.localId, stmt.init);
-          else declInit.delete(stmt.localId);
+          else {
+            declInit.delete(stmt.localId);
+            fnOwnerMutable.add(stmt.localId);
+          }
+          if (paramIds.has(stmt.localId)) fnOwnerMutable.add(stmt.localId);
+        } else if (stmt.kind === "rethrow") {
+          fnOwnerMutable.add(stmt.localId);
+        } else if (stmt.kind === "for" && stmt.init !== null) {
+          const inits = stmt.init.kind === "block" ? stmt.init.body : [stmt.init];
+          for (const init of inits) {
+            if (init.kind === "varDecl") {
+              fnLoopFreshened.add(init.localId);
+              fnOwnerMutable.add(init.localId);
+            }
+          }
+        } else if (stmt.kind === "forOf") {
+          fnLoopFreshened.add(stmt.localId);
+          fnOwnerMutable.add(stmt.localId);
         }
         return;
       }
@@ -280,10 +362,18 @@ export function specializeDirectCallbacks(
       if (expr.kind === "selfRef") hasSelfRef.add(fn.name);
       else if (expr.kind === "call") fnHasCall = true;
       else if (expr.kind === "callValue") fnHasCallValue = true;
+      else if (expr.kind === "closure" && expr.captures.length > 0) {
+        closureSites.push({ owner: fn.name, fnName: expr.fnName, captures: expr.captures });
+      } else if (expr.kind === "classRef" && expr.captures !== undefined) {
+        for (const id of expr.captures) fnClassCaptured.add(id);
+      }
     });
 
     if (fnHasCall) hasCalls.add(fn.name);
     if (fnHasCallValue) hasCallValues.add(fn.name);
+    if (fnLoopFreshened.size > 0) loopFreshened.set(fn.name, fnLoopFreshened);
+    if (fnOwnerMutable.size > 0) ownerMutable.set(fn.name, fnOwnerMutable);
+    if (fnClassCaptured.size > 0) classCaptured.set(fn.name, fnClassCaptured);
 
     const single = new Map<string, IrExpr>();
     for (const [id, init] of declInit) {
@@ -293,13 +383,52 @@ export function specializeDirectCallbacks(
       const local = fnLocals.get(id);
       if (!local || local.type.kind !== "func" || local.boxed || local.tdz) continue;
       if (
-        (init.kind === "closure" && !init.adapts && init.captures.length === 0) ||
+        (init.kind === "closure" && !init.adapts) ||
         (init.kind === "call" && adapters.has(init.callee) && init.args.length === 1)
       ) {
         single.set(id, init);
       }
     }
     if (single.size > 0) localDefs.set(fn.name, single);
+  }
+
+  // Compute every binding of each function that ANY closure it creates
+  // (directly or transitively) writes or captures in a local class.
+  const writtenOrClass = new Map<string, Set<string>>();
+  for (const fn of mod.functions) {
+    const s = new Set<string>(written.get(fn.name));
+    const cc = classCaptured.get(fn.name);
+    if (cc) for (const id of cc) s.add(id);
+    writtenOrClass.set(fn.name, s);
+  }
+  const closureMutated = new Map<string, Set<string>>();
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const site of closureSites) {
+      const lifted = functions.get(site.fnName)?.captures;
+      const inner = writtenOrClass.get(site.fnName);
+      const outerWritten = writtenOrClass.get(site.owner);
+      if (!outerWritten) continue;
+      for (let i = 0; i < site.captures.length; i++) {
+        const sourceId = site.captures[i]!;
+        const capId = lifted?.[i]?.localId;
+        if (capId === undefined || inner?.has(capId)) {
+          let mut = closureMutated.get(site.owner);
+          if (!mut) {
+            mut = new Set<string>();
+            closureMutated.set(site.owner, mut);
+          }
+          if (!mut.has(sourceId)) {
+            mut.add(sourceId);
+            changed = true;
+          }
+          if (!outerWritten.has(sourceId)) {
+            outerWritten.add(sourceId);
+            changed = true;
+          }
+        }
+      }
+    }
   }
 
   // Step 1: Identify candidate HOFs and collect per-slot usage facts.
@@ -466,15 +595,33 @@ export function specializeDirectCallbacks(
   }
 
   // Step 2: Check whether a function can serve as a direct call target for `expected`.
-  function canDirectTarget(fnName: string, expected: FuncType): boolean {
+  function canDirectTarget(fnName: string, expected: FuncType, allowCaptures: boolean): boolean {
     if (funcHiddenParamCount(expected) !== 0) return false;
     const target = functions.get(fnName);
     if (!target) return false;
     if (target.async || target.generator !== undefined) return false;
     if (target.classCaptures?.length) return false;
     if (target.captures !== undefined) {
-      if (target.captures.length !== 0) return false;
+      if (target.captures.length > 0 && !allowCaptures) return false;
+      if (target.captures.length > MAX_CAPTURES) return false;
       if (hasSelfRef.has(fnName)) return false;
+      if (target.captures.length > 0) {
+        const targetLocals = new Map(target.locals.map((l) => [l.id, l]));
+        const seenCaps = new Set<string>();
+        for (const cap of target.captures) {
+          if (seenCaps.has(cap.localId)) return false;
+          seenCaps.add(cap.localId);
+          const local = targetLocals.get(cap.localId);
+          if (
+            !local ||
+            local.tdz === true ||
+            local.type.kind === "caught" ||
+            isUnitType(local.type) ||
+            !typeEquals(local.type, cap.type)
+          )
+            return false;
+        }
+      }
     }
     if (!receiverReaders.ignores(target)) return false;
     if (target.params.length !== expected.params.length) return false;
@@ -483,51 +630,6 @@ export function specializeDirectCallbacks(
     }
     if (!typeEquals(callSiteReturnType(target), expected.ret)) return false;
     return true;
-  }
-
-  /** Resolve an expression in `(owner, context)` to a capture-free direct
-   * callback target whose evaluation is completely effect-free (so dropping it
-   * at a specialized call site preserves evaluation order and exceptions). */
-  function resolveExpr(
-    owner: IrFunction,
-    context: ReadonlyMap<string, ResolvedTarget>,
-    expr: IrExpr,
-    expected: FuncType,
-    depth = 0,
-  ): ResolvedTarget | null {
-    if (depth > 8) return null;
-    if (expr.kind === "closure") {
-      if (expr.adapts === true || expr.captures.length !== 0) return null;
-      if (!canDirectTarget(expr.fnName, expected)) return null;
-      return { key: `d:${expr.fnName}`, kind: "direct", fnName: expr.fnName };
-    }
-    if (expr.kind === "varRef") {
-      const bound = context.get(expr.localId);
-      if (bound !== undefined) return bound;
-      if (tdzGlobals.has(expr.localId)) return null;
-      const def = localDefs.get(owner.name)?.get(expr.localId);
-      if (!def) return null;
-      return resolveExpr(owner, context, def, expected, depth + 1);
-    }
-    if (expr.kind === "call" && expr.args.length === 1) {
-      const adapter = adapters.get(expr.callee);
-      if (!adapter) return null;
-      // Verify adapter impl signature matches `expected`.
-      if (adapter.impl.params.length !== expected.params.length) return null;
-      for (let i = 0; i < expected.params.length; i++) {
-        if (!typeEquals(adapter.impl.params[i]!.type, expected.params[i]!)) return null;
-      }
-      if (!typeEquals(callSiteReturnType(adapter.impl), expected.ret)) return null;
-      const inner = resolveExpr(owner, context, expr.args[0]!, adapter.paramType, depth + 1);
-      if (!inner || inner.kind !== "direct") return null;
-      return {
-        key: `a:${adapter.factory.name}:${inner.fnName}`,
-        kind: "adapter",
-        fnName: inner.fnName,
-        adapterName: adapter.factory.name,
-      };
-    }
-    return null;
   }
 
   // Step 3: Clone state with transactional rollback for fail-closed specialization.
@@ -544,17 +646,20 @@ export function specializeDirectCallbacks(
   const directAdapters = new Map<string, string>();
   const removable = new Set<string>();
   const directPending: { twin: IrFunction; source: IrFunction }[] = [];
+  const addedUint64Params: string[] = [];
 
   interface Transaction {
     savedCopiedNodes: number;
     savedCloneCount: number;
     savedDirectPendingCount: number;
+    savedUint64Count: number;
     addedSymbols: string[];
     addedMemo: string[];
     addedSourceOf: string[];
     addedDirectTwins: string[];
     addedDirectAdapters: string[];
     addedRemovable: string[];
+    addedUint64Bindings: string[];
     prevPerOrigin: Map<string, number | undefined>;
   }
 
@@ -565,12 +670,14 @@ export function specializeDirectCallbacks(
       savedCopiedNodes: copiedNodes,
       savedCloneCount: cloneOrder.length,
       savedDirectPendingCount: directPending.length,
+      savedUint64Count: addedUint64Params.length,
       addedSymbols: [],
       addedMemo: [],
       addedSourceOf: [],
       addedDirectTwins: [],
       addedDirectAdapters: [],
       addedRemovable: [],
+      addedUint64Bindings: [],
       prevPerOrigin: new Map(),
     };
     txStack.push(tx);
@@ -587,6 +694,7 @@ export function specializeDirectCallbacks(
     for (const d of tx.addedDirectTwins) parent.addedDirectTwins.push(d);
     for (const a of tx.addedDirectAdapters) parent.addedDirectAdapters.push(a);
     for (const r of tx.addedRemovable) parent.addedRemovable.push(r);
+    for (const u of tx.addedUint64Bindings) parent.addedUint64Bindings.push(u);
     for (const [k, v] of tx.prevPerOrigin) {
       if (!parent.prevPerOrigin.has(k)) parent.prevPerOrigin.set(k, v);
     }
@@ -600,12 +708,14 @@ export function specializeDirectCallbacks(
       clones.delete(name);
     }
     directPending.length = tx.savedDirectPendingCount;
+    addedUint64Params.length = tx.savedUint64Count;
     for (const s of tx.addedSymbols) usedSymbols.delete(s);
     for (const m of tx.addedMemo) memo.delete(m);
     for (const s of tx.addedSourceOf) sourceOf.delete(s);
     for (const d of tx.addedDirectTwins) directTwins.delete(d);
     for (const a of tx.addedDirectAdapters) directAdapters.delete(a);
     for (const r of tx.addedRemovable) removable.delete(r);
+    for (const u of tx.addedUint64Bindings) uint64Bindings.delete(u);
     for (const [k, v] of tx.prevPerOrigin) {
       if (v === undefined) perOrigin.delete(k);
       else perOrigin.set(k, v);
@@ -614,6 +724,14 @@ export function specializeDirectCallbacks(
 
   function currentTx(): Transaction | undefined {
     return txStack[txStack.length - 1];
+  }
+
+  function recordUint64Param(fnName: string, localId: string): void {
+    const key = `${fnName}\0${localId}`;
+    if (uint64Bindings.has(key)) return;
+    uint64Bindings.add(key);
+    addedUint64Params.push(key);
+    currentTx()?.addedUint64Bindings.push(key);
   }
 
   function allocateName(base: string, count: number): string {
@@ -644,14 +762,134 @@ export function specializeDirectCallbacks(
     currentTx()?.addedRemovable.push(name);
   }
 
+  /** Resolve an expression in `(owner, context)` to a direct callback target
+   * (capture-free or capturing) whose evaluation is completely effect-free
+   * (so replacing it with its capture varRefs at a specialized call site
+   * preserves evaluation order and exceptions). */
+  function resolveExpr(
+    owner: IrFunction,
+    context: ReadonlyMap<string, ResolvedTarget>,
+    expr: IrExpr,
+    expected: FuncType,
+    depth = 0,
+    viaLocalDef = false,
+  ): ResolvedTarget | null {
+    if (depth > 8) return null;
+    if (expr.kind === "closure") {
+      if (expr.adapts === true) return null;
+      if (!canDirectTarget(expr.fnName, expected, true)) return null;
+      if (expr.captures.length === 0) {
+        return {
+          key: `d:${expr.fnName}`,
+          kind: "direct",
+          fnName: expr.fnName,
+          captures: [],
+          sourceIds: [],
+        };
+      }
+      const target = functions.get(expr.fnName)!;
+      if (!target.captures || target.captures.length !== expr.captures.length) return null;
+      if (new Set(expr.captures).size !== expr.captures.length) return null;
+      const ownerLocals = new Map(owner.locals.map((l) => [l.id, l]));
+      const ownerByRefIds = new Set(
+        owner.params.filter((p) => p.byRef !== undefined).map((p) => p.localId),
+      );
+      const ownerCaptureIds = new Set(
+        [...(owner.captures ?? []), ...(owner.classCaptures ?? [])].map((c) => c.localId),
+      );
+      const origOwner = sourceOf.get(owner.name) ?? owner.name;
+      const ownerMutatedByClosure = closureMutated.get(origOwner);
+      const ownerMutableIds = ownerMutable.get(origOwner);
+      const ownerClassCaptured = classCaptured.get(origOwner);
+      const ownerLoopFreshened = viaLocalDef ? loopFreshened.get(origOwner) : undefined;
+      const captures: CaptureSpec[] = [];
+      for (let i = 0; i < expr.captures.length; i++) {
+        const sourceId = expr.captures[i]!;
+        const cap = target.captures[i]!;
+        const srcLocal = ownerLocals.get(sourceId);
+        if (
+          !srcLocal ||
+          srcLocal.tdz === true ||
+          srcLocal.type.kind === "caught" ||
+          isUnitType(srcLocal.type) ||
+          !typeEquals(srcLocal.type, cap.type)
+        )
+          return null;
+        if (ownerLoopFreshened?.has(sourceId)) return null;
+        const isReadOnly =
+          !ownerByRefIds.has(sourceId) &&
+          !ownerCaptureIds.has(sourceId) &&
+          !ownerMutatedByClosure?.has(sourceId) &&
+          !ownerMutableIds?.has(sourceId) &&
+          !ownerClassCaptured?.has(sourceId);
+        const mode: CaptureMode = isReadOnly ? "value" : "byRef";
+        if (mode === "byRef" && srcLocal.boxed !== true) return null;
+        const isU64 =
+          mode === "value" &&
+          srcLocal.type.kind === "bigint" &&
+          (uint64Bindings.has(`${owner.name}\0${sourceId}`) ||
+            uint64Bindings.has(`${origOwner}\0${sourceId}`));
+        captures.push(isU64 ? { mode, type: cap.type, uint64: true } : { mode, type: cap.type });
+      }
+      const sig = captureSignatureKey(captures);
+      return {
+        key: `d:${expr.fnName}[${sig}]`,
+        kind: "direct",
+        fnName: expr.fnName,
+        captures,
+        sourceIds: [...expr.captures],
+      };
+    }
+    if (expr.kind === "varRef") {
+      const bound = context.get(expr.localId);
+      if (bound !== undefined) return bound;
+      if (tdzGlobals.has(expr.localId)) return null;
+      const origOwner = sourceOf.get(owner.name) ?? owner.name;
+      const def = localDefs.get(origOwner)?.get(expr.localId);
+      if (!def) return null;
+      return resolveExpr(owner, context, def, expected, depth + 1, true);
+    }
+    if (expr.kind === "call" && expr.args.length === 1) {
+      const adapter = adapters.get(expr.callee);
+      if (!adapter) return null;
+      // Verify adapter impl signature matches `expected`.
+      if (adapter.impl.params.length !== expected.params.length) return null;
+      for (let i = 0; i < expected.params.length; i++) {
+        if (!typeEquals(adapter.impl.params[i]!.type, expected.params[i]!)) return null;
+      }
+      if (!typeEquals(callSiteReturnType(adapter.impl), expected.ret)) return null;
+      const inner = resolveExpr(
+        owner,
+        context,
+        expr.args[0]!,
+        adapter.paramType,
+        depth + 1,
+        viaLocalDef,
+      );
+      if (!inner || inner.kind !== "direct") return null;
+      return {
+        key: `a:${adapter.factory.name}:${inner.key}`,
+        kind: "adapter",
+        fnName: inner.fnName,
+        adapterName: adapter.factory.name,
+        captures: inner.captures,
+        sourceIds: inner.sourceIds,
+      };
+    }
+    return null;
+  }
+
   /** Returns a capture-free (`captures === undefined`) callable function name
-   * for `target`, creating a memoized direct twin or direct adapter if needed. */
+   * for `target`, creating a memoized direct twin or direct adapter (taking
+   * `target.captures` as trailing params) if needed. */
   function materializeTarget(target: ResolvedTarget): string | null {
     if (target.kind === "direct") {
       const fn = functions.get(target.fnName);
       if (!fn) return null;
-      if (fn.captures === undefined) return fn.name;
-      const existing = directTwins.get(fn.name);
+      if (fn.captures === undefined && target.captures.length === 0) return fn.name;
+      const sig = captureSignatureKey(target.captures);
+      const twinKey = `${fn.name}\0${sig}`;
+      const existing = directTwins.get(twinKey);
       if (existing !== undefined) return existing;
       const nodes = nodesOf.get(fn.name) ?? countNodes(fn);
       if (copiedNodes + nodes > budget) return null;
@@ -668,15 +906,39 @@ export function specializeDirectCallbacks(
         sourceText: _sourceText,
         ...rest
       } = fn;
+      const fnCaptures = fn.captures ?? [];
+      const capIndexById = new Map<string, number>();
+      const extraParams: IrParam[] = fnCaptures.map((cap, idx): IrParam => {
+        capIndexById.set(cap.localId, idx);
+        const spec = target.captures[idx]!;
+        if (spec.uint64 === true) recordUint64Param(name, cap.localId);
+        return spec.mode === "byRef"
+          ? { localId: cap.localId, name: cap.name, type: cap.type, byRef: "box" }
+          : { localId: cap.localId, name: cap.name, type: cap.type };
+      });
+      const twinLocals: IrLocal[] = fn.locals.map((l): IrLocal => {
+        const capIdx = capIndexById.get(l.id);
+        if (capIdx !== undefined) {
+          const spec = target.captures[capIdx]!;
+          if (spec.mode === "value") {
+            // Keep `boxed: true` until `finalizeSpecializedCaptures` confirms
+            // no surviving nested closure/classRef in `twin` still captures it.
+            const { stackCell: _stackCell, ...restLocal } = l;
+            return { ...restLocal, mutable: false, boxed: true };
+          }
+          return { ...l, boxed: true };
+        }
+        return { ...l };
+      });
       const twin: IrFunction = {
         ...rest,
         name,
-        params: fn.params.map((p) => ({ ...p })),
-        locals: fn.locals.map((l) => ({ ...l })),
+        params: [...fn.params.map((p) => ({ ...p })), ...extraParams],
+        locals: twinLocals,
         body: fn.body.map((s) => reparseStmt(s)),
       };
-      directTwins.set(fn.name, name);
-      currentTx()?.addedDirectTwins.push(fn.name);
+      directTwins.set(twinKey, name);
+      currentTx()?.addedDirectTwins.push(twinKey);
       clones.set(name, twin);
       cloneOrder.push(name);
       recordSourceOf(name, fn.name);
@@ -686,13 +948,16 @@ export function specializeDirectCallbacks(
     }
 
     // Pure signature adapter: create a capture-free direct wrapper calling the
-    // concrete inner target directly.
+    // concrete inner target directly, forwarding any capture params.
     const adapter = adapters.get(target.adapterName!);
     if (!adapter) return null;
+    const innerSig = captureSignatureKey(target.captures);
     const innerDirect = materializeTarget({
-      key: `d:${target.fnName}`,
+      key: innerSig ? `d:${target.fnName}[${innerSig}]` : `d:${target.fnName}`,
       kind: "direct",
       fnName: target.fnName,
+      captures: target.captures,
+      sourceIds: target.sourceIds,
     });
     if (innerDirect === null) return null;
     const adapterKey = `${adapter.factory.name}\0${innerDirect}`;
@@ -704,10 +969,35 @@ export function specializeDirectCallbacks(
     const count = perOrigin.get(adapter.impl.name) ?? 0;
     recordPerOrigin(adapter.impl.name, count + 1);
     const name = allocateName(adapter.impl.name, count);
+
+    const baseLocals = adapter.impl.locals
+      .filter((l) => l.id !== adapter.capId)
+      .map((l) => ({ ...l }));
+    const usedIds = new Set(baseLocals.map((l) => l.id));
+    const capParams: IrParam[] = [];
+    const capLocals: IrLocal[] = [];
+    const capArgs: IrExpr[] = [];
+    target.captures.forEach((spec, idx) => {
+      const capId = freshLocalId(usedIds, `%cbcap.a.${idx}`);
+      const capName = `$cap_${idx}`;
+      if (spec.uint64 === true) recordUint64Param(name, capId);
+      capParams.push(
+        spec.mode === "byRef"
+          ? { localId: capId, name: capName, type: spec.type, byRef: "box" }
+          : { localId: capId, name: capName, type: spec.type },
+      );
+      capLocals.push(
+        spec.mode === "byRef"
+          ? { id: capId, name: capName, type: spec.type, mutable: true, boxed: true }
+          : { id: capId, name: capName, type: spec.type, mutable: false },
+      );
+      capArgs.push({ kind: "varRef", localId: capId, type: spec.type, loc: adapter.callVal.loc });
+    });
+
     const directCall: CallExpr = {
       kind: "call",
       callee: innerDirect,
-      args: adapter.callVal.args.map((a) => reparseExpr(a)),
+      args: [...adapter.callVal.args.map((a) => reparseExpr(a)), ...capArgs],
       type: adapter.callVal.type,
       loc: adapter.callVal.loc,
     };
@@ -730,8 +1020,8 @@ export function specializeDirectCallbacks(
     const wrapper: IrFunction = {
       ...rest,
       name,
-      params: adapter.impl.params.map((p) => ({ ...p })),
-      locals: adapter.impl.locals.filter((l) => l.id !== adapter.capId).map((l) => ({ ...l })),
+      params: [...adapter.impl.params.map((p) => ({ ...p })), ...capParams],
+      locals: [...baseLocals, ...capLocals],
       body,
     };
     directAdapters.set(adapterKey, name);
@@ -765,9 +1055,15 @@ export function specializeDirectCallbacks(
 
     const tx = beginTx();
     const resolvedDirect = new Map<string, ResolvedTarget>();
-    const directCalleeByParam = new Map<string, string>();
+    const directCalleeByParam = new Map<string, DirectCalleeBinding>();
     const removedParamIds = new Set<string>();
     const removedSlotSet = new Set<number>();
+    const extraParams: IrParam[] = [];
+    const extraLocals: IrLocal[] = [];
+
+    const usedIds = new Set(candidate.fn.locals.map((l) => l.id));
+    const cloneCount = count;
+    const name = allocateName(candidate.fn.name, cloneCount);
 
     for (const [slot, target] of entries) {
       const directFnName = materializeTarget(target);
@@ -778,13 +1074,40 @@ export function specializeDirectCallbacks(
       const param = candidate.fn.params[slot]!;
       removedSlotSet.add(slot);
       removedParamIds.add(param.localId);
-      resolvedDirect.set(param.localId, target);
-      directCalleeByParam.set(param.localId, directFnName);
+
+      const forwardedCapIds: string[] = [];
+      const forwardedCapTypes: IrType[] = [];
+      target.captures.forEach((spec, idx) => {
+        const capId = freshLocalId(usedIds, `%cbcap.${slot}.${idx}`);
+        const capName = `$cap_${slot}_${idx}`;
+        if (spec.uint64 === true) recordUint64Param(name, capId);
+        extraParams.push(
+          spec.mode === "byRef"
+            ? { localId: capId, name: capName, type: spec.type, byRef: "box" }
+            : { localId: capId, name: capName, type: spec.type },
+        );
+        extraLocals.push(
+          spec.mode === "byRef"
+            ? { id: capId, name: capName, type: spec.type, mutable: true, boxed: true }
+            : { id: capId, name: capName, type: spec.type, mutable: false },
+        );
+        forwardedCapIds.push(capId);
+        forwardedCapTypes.push(spec.type);
+      });
+
+      resolvedDirect.set(param.localId, {
+        ...target,
+        sourceIds: forwardedCapIds,
+      });
+      directCalleeByParam.set(param.localId, {
+        fnName: directFnName,
+        capIds: forwardedCapIds,
+        capTypes: forwardedCapTypes,
+      });
     }
 
     copiedNodes += candidate.nodes;
-    recordPerOrigin(candidate.fn.name, count + 1);
-    const name = allocateName(candidate.fn.name, count);
+    recordPerOrigin(candidate.fn.name, cloneCount + 1);
     memo.set(memoKey, name);
     tx.addedMemo.push(memoKey);
     recordSourceOf(name, candidate.fn.name);
@@ -801,10 +1124,14 @@ export function specializeDirectCallbacks(
     const clone: IrFunction = {
       ...rest,
       name,
-      params: candidate.fn.params
-        .filter((_, idx) => !removedSlotSet.has(idx))
-        .map((p) => ({ ...p })),
-      locals: candidate.fn.locals.filter((l) => !removedParamIds.has(l.id)).map((l) => ({ ...l })),
+      params: [
+        ...candidate.fn.params.filter((_, idx) => !removedSlotSet.has(idx)).map((p) => ({ ...p })),
+        ...extraParams,
+      ],
+      locals: [
+        ...candidate.fn.locals.filter((l) => !removedParamIds.has(l.id)).map((l) => ({ ...l })),
+        ...extraLocals,
+      ],
       body: [],
     };
     clones.set(name, clone);
@@ -837,7 +1164,7 @@ export function specializeDirectCallbacks(
   function rewriteBody(
     owner: IrFunction,
     context: ReadonlyMap<string, ResolvedTarget>,
-    directCalleeByParam: ReadonlyMap<string, string>,
+    directCalleeByParam: ReadonlyMap<string, DirectCalleeBinding>,
     lineage: ReadonlySet<string>,
     fresh: boolean,
   ): { body: IrStmt[]; changed: boolean } | null {
@@ -854,20 +1181,37 @@ export function specializeDirectCallbacks(
         node.callee.type.kind === "func" &&
         funcHiddenParamCount(node.callee.type) === 0
       ) {
-        let directFnName: string | null = null;
+        let directBinding: DirectCalleeBinding | null = null;
         if (node.callee.kind === "varRef" && directCalleeByParam.has(node.callee.localId)) {
-          directFnName = directCalleeByParam.get(node.callee.localId)!;
+          directBinding = directCalleeByParam.get(node.callee.localId)!;
         } else {
           const target = resolveExpr(owner, context, node.callee, node.callee.type);
-          if (target !== null) directFnName = materializeTarget(target);
+          if (target !== null) {
+            const fnName = materializeTarget(target);
+            if (fnName !== null) {
+              directBinding = {
+                fnName,
+                capIds: target.sourceIds,
+                capTypes: target.captures.map((c) => c.type),
+              };
+            }
+          }
         }
-        if (directFnName !== null) {
+        if (directBinding !== null) {
           const args = node.args.map((a) => expr(a));
           if (aborted) return node;
+          for (let i = 0; i < directBinding.capIds.length; i++) {
+            args.push({
+              kind: "varRef",
+              localId: directBinding.capIds[i]!,
+              type: directBinding.capTypes[i]!,
+              loc: node.loc,
+            });
+          }
           changed = true;
           return {
             kind: "call",
-            callee: directFnName,
+            callee: directBinding.fnName,
             args,
             type: node.type,
             loc: node.loc,
@@ -910,6 +1254,17 @@ export function specializeDirectCallbacks(
                 if (boundSlots.has(i)) continue;
                 keptArgs.push(expr(node.args[i]!));
                 if (aborted) return node;
+              }
+              const sortedSlots = [...boundSlots.entries()].sort((a, b) => a[0] - b[0]);
+              for (const [, resolved] of sortedSlots) {
+                for (let i = 0; i < resolved.sourceIds.length; i++) {
+                  keptArgs.push({
+                    kind: "varRef",
+                    localId: resolved.sourceIds[i]!,
+                    type: resolved.captures[i]!.type,
+                    loc: node.loc,
+                  });
+                }
               }
               changed = true;
               return {
@@ -1057,10 +1412,11 @@ export function specializeDirectCallbacks(
   }
 
   // Step 4: Rewrite every original function body (leaving untouched bodies by
-  // identity) and any newly created direct twins of non-capturing lambdas.
+  // identity) and any newly created direct twins of lifted lambdas.
   const emptyContext = new Map<string, ResolvedTarget>();
-  const emptyDirect = new Map<string, string>();
+  const emptyDirect = new Map<string, DirectCalleeBinding>();
   const emptyLineage = new Set<string>();
+  const modifiedFns = new Set<string>();
   let anyChanged = false;
 
   const functionsOut: IrFunction[] = mod.functions.map((fn) => {
@@ -1068,6 +1424,7 @@ export function specializeDirectCallbacks(
     const rewritten = rewriteBody(fn, emptyContext, emptyDirect, emptyLineage, false);
     if (!rewritten || !rewritten.changed) return fn;
     anyChanged = true;
+    modifiedFns.add(fn.name);
     const pruned = pruneDeadClosureLocals(fn, rewritten.body, localDefs.get(fn.name));
     return {
       ...fn,
@@ -1076,11 +1433,12 @@ export function specializeDirectCallbacks(
     };
   });
 
-  // Also specialize calls inside direct twins of non-capturing lambdas.
+  // Also specialize calls inside direct twins of lifted lambdas (including
+  // nested callbacks discovered while rewriting an outer twin).
   for (let i = 0; i < directPending.length; i++) {
     const { twin, source } = directPending[i]!;
     if (!hasCalls.has(source.name) && !hasCallValues.has(source.name)) continue;
-    const rewritten = rewriteBody(source, emptyContext, emptyDirect, new Set([source.name]), true);
+    const rewritten = rewriteBody(twin, emptyContext, emptyDirect, new Set([source.name]), true);
     if (rewritten !== null && rewritten.changed) {
       const pruned = pruneDeadClosureLocals(twin, rewritten.body, localDefs.get(source.name));
       twin.locals = pruned.locals;
@@ -1090,12 +1448,218 @@ export function specializeDirectCallbacks(
 
   if (!anyChanged && cloneOrder.length === 0) return mod;
 
-  for (const name of cloneOrder) functionsOut.push(clones.get(name)!);
+  for (const name of cloneOrder) {
+    functionsOut.push(clones.get(name)!);
+    modifiedFns.add(name);
+  }
 
   let out: IrModule = { ...mod, functions: functionsOut };
   if (removable.size > 0) out = withoutUnreachedFunctions(out, removable);
-  if (mod.contracts && sourceOf.size > 0) {
-    out = { ...out, contracts: extendContractsForClones(mod.contracts, sourceOf) };
+
+  // Step 5: Promote non-escaping `byRef` components to raw caller stack cells
+  // (`stackCell: true` + `byRef: "slot"`) and unbox bindings in modified
+  // functions that no surviving closure, classRef, or `byRef` edge captures.
+  out = finalizeSpecializedCaptures(out, modifiedFns);
+
+  if (mod.contracts || addedUint64Params.length > 0) {
+    let contracts: IrContracts =
+      mod.contracts && sourceOf.size > 0
+        ? extendContractsForClones(mod.contracts, sourceOf)
+        : mod.contracts
+          ? { ...mod.contracts }
+          : {};
+    if (addedUint64Params.length > 0) {
+      const survivingByName = new Map(out.functions.map((f) => [f.name, f]));
+      const existing = new Set(contracts.uint64Params ?? []);
+      const next = [...(contracts.uint64Params ?? [])];
+      for (const entry of addedUint64Params) {
+        const split = entry.indexOf("\0");
+        if (split < 0 || existing.has(entry)) continue;
+        const fnName = entry.slice(0, split);
+        const localId = entry.slice(split + 1);
+        const targetFn = survivingByName.get(fnName);
+        if (!targetFn) continue;
+        const local = targetFn.locals.find((l) => l.id === localId);
+        if (!local || local.boxed === true) continue;
+        existing.add(entry);
+        next.push(entry);
+      }
+      if (next.length > 0) contracts = { ...contracts, uint64Params: next };
+    }
+    out = { ...out, contracts };
   }
   return out;
+}
+
+/** Finalizes `byRef` parameter storage (`"slot"` vs `"box"`) and unboxes
+ * read-only bindings in modified functions whose captures were all eliminated.
+ *
+ * A connected component of `(caller local <-> byRef params)` qualifies for
+ * unboxed stack-cell storage (`stackCell: true`, `byRef: "slot"`) when:
+ * - No member is captured by any surviving `closure` or `classRef`.
+ * - No member belongs to an async/generator function or closure environment.
+ * - The declaring local is not TDZ or `caught`-typed, and is either a function
+ *   parameter or has exactly one ordinary `varDecl` (not a `for`-head,
+ *   `forOf`, `tryCatch` catch binding, or `switch` case declaration). */
+function finalizeSpecializedCaptures(mod: IrModule, modifiedFns: ReadonlySet<string>): IrModule {
+  const fnByName = new Map<string, IrFunction>();
+  for (const fn of mod.functions) fnByName.set(fn.name, fn);
+
+  const keyOf = (fnName: string, localId: string): string => `${fnName}\0${localId}`;
+  const survivingCaps = new Set<string>();
+  const passedByRef = new Set<string>();
+  const byRefParamKeys = new Set<string>();
+  const adj = new Map<string, string[]>();
+  const disqualified = new Set<string>();
+
+  const addEdge = (a: string, b: string): void => {
+    const la = adj.get(a);
+    if (la) la.push(b);
+    else adj.set(a, [b]);
+    const lb = adj.get(b);
+    if (lb) lb.push(a);
+    else adj.set(b, [a]);
+  };
+
+  for (const fn of mod.functions) {
+    const paramIds = new Set(fn.params.map((p) => p.localId));
+    const isAsyncOrGen = fn.async === true || fn.generator !== undefined;
+    for (const p of fn.params) {
+      if (p.byRef !== undefined) byRefParamKeys.add(keyOf(fn.name, p.localId));
+    }
+    for (const c of [...(fn.captures ?? []), ...(fn.classCaptures ?? [])]) {
+      disqualified.add(keyOf(fn.name, c.localId));
+    }
+    for (const l of fn.locals) {
+      if (isAsyncOrGen || l.tdz === true || l.type.kind === "caught") {
+        disqualified.add(keyOf(fn.name, l.id));
+      }
+    }
+
+    const declCounts = new Map<string, number>();
+    const hasBoxedOrByRef =
+      fn.locals.some((l) => l.boxed === true) ||
+      fn.params.some((p) => p.byRef !== undefined) ||
+      modifiedFns.has(fn.name);
+    if (!hasBoxedOrByRef) continue;
+
+    eachNodeOfKinds(fn, undefined, (node, statement) => {
+      if (statement) {
+        const s = node as IrStmt;
+        if (s.kind === "varDecl") {
+          declCounts.set(s.localId, (declCounts.get(s.localId) ?? 0) + 1);
+        } else if (s.kind === "forOf") {
+          disqualified.add(keyOf(fn.name, s.localId));
+        } else if (s.kind === "tryCatch" && s.catchLocalId !== null) {
+          disqualified.add(keyOf(fn.name, s.catchLocalId));
+        } else if (s.kind === "switch") {
+          for (const branch of s.cases) {
+            for (const child of branch.body) {
+              if (child.kind === "varDecl") disqualified.add(keyOf(fn.name, child.localId));
+            }
+          }
+        } else if (s.kind === "for" && s.init !== null) {
+          const inits = s.init.kind === "block" ? s.init.body : [s.init];
+          for (const init of inits) {
+            if (init.kind === "varDecl") disqualified.add(keyOf(fn.name, init.localId));
+          }
+        }
+        return;
+      }
+      const e = node as IrExpr;
+      if (e.kind === "closure") {
+        for (const id of e.captures) {
+          const k = keyOf(fn.name, id);
+          survivingCaps.add(k);
+          disqualified.add(k);
+        }
+      } else if (e.kind === "classRef" && e.captures !== undefined) {
+        for (const id of e.captures) {
+          const k = keyOf(fn.name, id);
+          survivingCaps.add(k);
+          disqualified.add(k);
+        }
+      } else if (e.kind === "call") {
+        const callee = fnByName.get(e.callee);
+        if (!callee) return;
+        for (let i = 0; i < e.args.length && i < callee.params.length; i++) {
+          const p = callee.params[i]!;
+          if (p.byRef === undefined) continue;
+          const a = e.args[i]!;
+          if (a.kind === "varRef") {
+            const fromKey = keyOf(fn.name, a.localId);
+            const toKey = keyOf(callee.name, p.localId);
+            passedByRef.add(fromKey);
+            addEdge(fromKey, toKey);
+          } else {
+            disqualified.add(keyOf(callee.name, p.localId));
+          }
+        }
+      }
+    });
+
+    for (const l of fn.locals) {
+      if (!l.boxed) continue;
+      if (paramIds.has(l.id)) continue;
+      if ((declCounts.get(l.id) ?? 0) !== 1) disqualified.add(keyOf(fn.name, l.id));
+    }
+  }
+
+  // Undirected BFS: any component touching a disqualified node stays `"box"`.
+  const queue = [...disqualified];
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i]!;
+    const neighbors = adj.get(cur);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      if (!disqualified.has(next)) {
+        disqualified.add(next);
+        queue.push(next);
+      }
+    }
+  }
+
+  let anyUpdated = false;
+  const nextFunctions = mod.functions.map((fn) => {
+    const isModified = modifiedFns.has(fn.name);
+    const envIds = new Set(
+      [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
+    );
+    let fnChanged = false;
+    const nextParams = fn.params.map((p): IrParam => {
+      if (p.byRef === undefined) return p;
+      const desired: "slot" | "box" = disqualified.has(keyOf(fn.name, p.localId)) ? "box" : "slot";
+      if (p.byRef === desired) return p;
+      fnChanged = true;
+      return { ...p, byRef: desired };
+    });
+    const nextLocals = fn.locals.map((l): IrLocal => {
+      if (l.boxed !== true) return l;
+      const k = keyOf(fn.name, l.id);
+      if (byRefParamKeys.has(k) || passedByRef.has(k)) {
+        const wantStackCell = !disqualified.has(k);
+        if (wantStackCell && l.stackCell !== true) {
+          fnChanged = true;
+          return { ...l, stackCell: true };
+        }
+        if (!wantStackCell && l.stackCell === true) {
+          fnChanged = true;
+          const { stackCell: _sc, ...rest } = l;
+          return rest;
+        }
+        return l;
+      }
+      if (isModified && l.tdz !== true && !survivingCaps.has(k) && !envIds.has(l.id)) {
+        fnChanged = true;
+        const { boxed: _boxed, stackCell: _sc, ...plain } = l;
+        return plain;
+      }
+      return l;
+    });
+    if (!fnChanged) return fn;
+    anyUpdated = true;
+    return { ...fn, params: nextParams, locals: nextLocals };
+  });
+
+  return anyUpdated ? { ...mod, functions: nextFunctions } : mod;
 }

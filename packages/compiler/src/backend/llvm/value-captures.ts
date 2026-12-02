@@ -118,7 +118,7 @@ export class ValueCaptures {
     const facts = this.factsOf(fn);
     const result = new Set<string>();
     for (const local of fn.locals) {
-      if (local.boxed !== true || local.tdz === true) continue;
+      if (local.boxed !== true || local.tdz === true || local.stackCell === true) continue;
       const kind = this.stableKind(fn, facts, local);
       if (kind === null || kind === "forOf") continue;
       const edges = facts.edges.get(local.id);
@@ -213,7 +213,13 @@ export class ValueCaptures {
     }
     if (site.early?.has(source) === true) return false;
     const local = facts.locals.get(source);
-    if (local === undefined || local.boxed !== true || local.tdz === true) return false;
+    if (
+      local === undefined ||
+      local.boxed !== true ||
+      local.tdz === true ||
+      local.stackCell === true
+    )
+      return false;
     if (!typeEquals(local.type, capture.type)) return false;
     return this.stableKind(owner, facts, local) !== null;
   }
@@ -284,7 +290,9 @@ export class ValueCaptures {
     if (known !== undefined) return known;
     // A closure captures boxed locals of its creator: a body without one
     // creates no environment and has nothing to decide.
-    const facts = fn.locals.some((local) => local.boxed === true) ? collect(fn) : NO_FACTS;
+    const facts = fn.locals.some((local) => local.boxed === true)
+      ? collect(fn, this.functions)
+      : NO_FACTS;
     this.facts.set(fn.name, facts);
     return facts;
   }
@@ -369,7 +377,7 @@ function bump(counts: Map<string, number>, id: string): void {
 /** One walk of `fn`'s body. `filled` holds the locals whose fill statement
  * lies before the node being visited, in a statement list that encloses
  * it. */
-function collect(fn: IrFunction): Facts {
+function collect(fn: IrFunction, functions: ReadonlyMap<string, IrFunction>): Facts {
   const facts: Facts = {
     locals: new Map(fn.locals.map((local) => [local.id, local])),
     params: new Set(fn.params.map((p) => p.localId)),
@@ -384,6 +392,9 @@ function collect(fn: IrFunction): Facts {
     sites: [],
     edges: new Map(),
   };
+  for (const param of fn.params) {
+    if (param.byRef !== undefined) facts.classCaptured.add(param.localId);
+  }
   (fn.captures ?? []).forEach((capture, index) => {
     if (!facts.captureIndex.has(capture.localId)) facts.captureIndex.set(capture.localId, index);
   });
@@ -406,6 +417,17 @@ function collect(fn: IrFunction): Facts {
       case "incDec":
         rebind(e.localId);
         break;
+      case "call": {
+        const callee = functions.get(e.callee);
+        if (callee) {
+          e.args.forEach((arg, index) => {
+            if (callee.params[index]?.byRef !== undefined && arg.kind === "varRef") {
+              facts.classCaptured.add(arg.localId);
+            }
+          });
+        }
+        break;
+      }
       case "closure": {
         if (e.captures.length === 0) break;
         const early = new Set<string>();
