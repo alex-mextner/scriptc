@@ -44,6 +44,7 @@ import { codegenServerName } from "../backend/codegen-server.js";
 import {
   failureText,
   NativeCodegenError,
+  nativeCodegenThreadsFromEnv,
   nativePartitionPaths,
   nativeProgramPartitions,
 } from "../backend/native-codegen-core.js";
@@ -378,6 +379,10 @@ export class NativeCompiler {
             identity: readFileSync(join(toolchain.helperPackageRoot, "package.json"), "utf8"),
             version: toolchain.compilerVersion,
             ...(partitions > 1 ? { partitions } : {}),
+            ...(() => {
+              const threads = nativeCodegenThreadsFromEnv();
+              return threads === undefined ? {} : { codegenThreads: threads };
+            })(),
             ...(profile === undefined ? {} : { profile: nativeProfileKey(profile) }),
           }),
         );
@@ -861,12 +866,20 @@ export class NativeCompiler {
           const refusal = staticExecutableRefusal(target, true, readFileSync(linkMap, "utf8"));
           if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
         }
-        if (target.platform === "darwin" && (optimization === "dev" || options.artifactOrigins) && !options.strip) {
+        if (
+          target.platform === "darwin" &&
+          (optimization === "dev" || options.artifactOrigins) &&
+          !options.strip
+        ) {
           runNativeTool(toolchain.dsymutil, [stagedOutput, "-o", stagedOutput + ".dSYM"]);
         }
         if (cacheable) executableCache?.publish(stagedOutput);
       }
-      if (target.platform === "darwin" && (optimization === "dev" || options.artifactOrigins) && !options.strip) {
+      if (
+        target.platform === "darwin" &&
+        (optimization === "dev" || options.artifactOrigins) &&
+        !options.strip
+      ) {
         rmSync(output + ".dSYM", { recursive: true, force: true });
         renameSync(stagedOutput + ".dSYM", output + ".dSYM");
       }
@@ -886,7 +899,10 @@ export class NativeCompiler {
       // same). Nothing else selects a data artifact, so the pack is asked
       // only for Intl programs.
       if (features.intl === true) installNativeRuntimeData(selectPack(), output);
-      if (target.platform === "darwin" && ((optimization !== "dev" && !options.artifactOrigins) || options.strip))
+      if (
+        target.platform === "darwin" &&
+        ((optimization !== "dev" && !options.artifactOrigins) || options.strip)
+      )
         rmSync(output + ".dSYM", { recursive: true, force: true });
       // A build that found divergence warnings lowers again (their sources
       // are not part of the record), so it records nothing. Neither does a
@@ -909,7 +925,9 @@ export class NativeCompiler {
               )
             : []),
           // Darwin keeps a dev build's debug information beside the executable.
-          ...(target.platform === "darwin" && (optimization === "dev" || options.artifactOrigins) && !options.strip
+          ...(target.platform === "darwin" &&
+          (optimization === "dev" || options.artifactOrigins) &&
+          !options.strip
             ? [output + ".dSYM"]
             : []),
         ];

@@ -48,6 +48,11 @@ struct EmitOptions {
   // With several outputs: optimize the module whole and divide only its code
   // generation among the outputs.
   bool SplitCodegen = false;
+  // Parallel post-optimization code generation threads for a single object
+  // output: 0 selects automatically when the module is large enough, 1
+  // disables splitting, N > 1 splits into up to N parallel parts. Unset
+  // checks SCRIPTC_CODEGEN_THREADS before defaulting to 0.
+  std::optional<unsigned> CodegenThreads;
 };
 
 std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv);

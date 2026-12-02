@@ -91,6 +91,7 @@ add_executable(scriptc-llvm-codegen
   # linked in place of LLVMAnalysis's copy (see the file's header).
   src/llvm/MemoryDependenceAnalysis.cpp
   src/main.cpp
+  src/object-merge.cpp
   src/partition.cpp
   src/profile-blocks.cpp
   src/profile.cpp

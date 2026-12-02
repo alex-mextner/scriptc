@@ -52,6 +52,7 @@ import { ensureExecutable } from "../executable-mode.js";
 import {
   NativeCodegenError,
   nativeCodegenJobs,
+  nativeCodegenThreadsFromEnv,
   nativeHelperFailureMessage,
   nativePartitionPaths,
   parseJsonObject,
@@ -132,6 +133,9 @@ export interface NativeCodegenOptions {
   cacheRoot?: string | null;
   /** Program partitions, written to nativePartitionPaths(outputPath). */
   partitions?: number;
+  /** Parallel post-opt codegen threads for single-object emission (0 = auto,
+   * 1 = disabled, N > 1 = explicit part count). */
+  codegenThreads?: number;
   /** Profile-guided optimization: instrumentation or an indexed profile. */
   profile?: NativeProfileOptions;
 }
@@ -376,6 +380,12 @@ function cacheKey(
       .update("\0")
       .update(basename(options.sourcePath))
       .update((options.partitions ?? 1) > 1 ? `\0partitions:${options.partitions}` : "")
+      .update(
+        (() => {
+          const threads = options.codegenThreads ?? nativeCodegenThreadsFromEnv();
+          return threads === undefined ? "" : `\0codegen-threads:${threads}`;
+        })(),
+      )
       .update(options.profile === undefined ? "" : `\0${nativeProfileKey(options.profile)}`)
       .digest("hex")
   );
@@ -577,6 +587,7 @@ export async function emitNativeArtifact(
       !helper.identity.version.supported_targets.includes("wasm32-unknown-unknown")
         ? "wasm32-unknown-wasi"
         : target.llvmTriple;
+    const codegenThreads = options.codegenThreads ?? nativeCodegenThreadsFromEnv();
     const { stdout } = await invoke(helper.binaryPath, [
       "emit",
       "--input",
@@ -606,6 +617,10 @@ export async function emitNativeArtifact(
               }),
             ),
           ]),
+      ...(codegenThreads === undefined ||
+      helper.identity.version.features?.includes("codegen-threads") !== true
+        ? []
+        : ["--codegen-threads", String(codegenThreads)]),
       ...(partitionCache === null ? [] : ["--cache-dir", partitionCache]),
       ...nativeProfileHelperArgs(options.profile),
     ]);

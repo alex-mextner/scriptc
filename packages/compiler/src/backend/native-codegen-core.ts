@@ -287,6 +287,17 @@ export function nativeHelperFailureMessage(failure: NativeHelperFailure): {
   };
 }
 
+/** Parses SCRIPTC_CODEGEN_THREADS (0 = auto, 1 = disabled, N > 1 = explicit
+ * part count) when set to a valid integer in [0, 1024]. */
+export function nativeCodegenThreadsFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): number | undefined {
+  const raw = env["SCRIPTC_CODEGEN_THREADS"]?.trim();
+  if (raw === undefined || raw === "" || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 1024 ? parsed : undefined;
+}
+
 export interface NativeCodegenVersion {
   ok: true;
   protocol_version: string;
@@ -297,6 +308,7 @@ export interface NativeCodegenVersion {
   supported_targets: string[];
   default_target: string;
   data_layout: string;
+  features?: string[];
 }
 
 export function validateNativeCodegenVersion(

@@ -23,6 +23,7 @@ import {
   failureText,
   nativeBuildPartitions,
   nativeCodegenJobs,
+  nativeCodegenThreadsFromEnv,
   nativeHelperFailureMessage,
   nativePartitionPaths,
   nativeProgramPartitions,
@@ -814,4 +815,15 @@ test("a non-Error thrown without text still names the internal failure", () => {
   expect(failureText("")).toBe("internal compiler error (a non-Error value was thrown)");
   expect(failureText("   ")).toBe("internal compiler error (a non-Error value was thrown)");
   expect(failureText("plain text")).toBe("plain text");
+});
+
+test("nativeCodegenThreadsFromEnv parses valid thread counts and ignores invalid values", () => {
+  expect(nativeCodegenThreadsFromEnv({})).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "" })).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "abc" })).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "-1" })).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "1025" })).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "0" })).toBe(0);
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "1" })).toBe(1);
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: " 8 " })).toBe(8);
 });

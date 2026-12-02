@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, test } from "vitest";
+import { compile } from "../src/index.js";
 import { nativeCodegenTarget, nativeHelperForTarget } from "../src/backend/targets.js";
 
 const execFileAsync = promisify(execFile);
@@ -128,6 +129,8 @@ async function emit(
     optLevel: "0" | "2";
     cache?: string;
     split?: boolean;
+    codegenThreads?: number;
+    env?: NodeJS.ProcessEnv;
     profileGenerate?: string;
     triple?: string;
     name: string;
@@ -138,29 +141,36 @@ async function emit(
   const outputs = Array.from({ length: options.outputs }, (_, index) =>
     join(dir, `${options.name}.${index}.o`),
   );
-  await execFileAsync(helper!, [
-    "emit",
-    "--input",
-    input,
-    ...outputs.flatMap((output) => ["--output", output]),
-    "--filetype",
-    "obj",
-    "--target",
-    options.triple ?? target!.llvmTriple,
-    "--opt-level",
-    options.optLevel,
-    "--relocation-model",
-    "pic",
-    "--diagnostic-format",
-    "json",
-    "--source-path",
-    "/src/program.ts",
-    ...(options.cache === undefined ? [] : ["--cache-dir", options.cache]),
-    ...(options.split === true ? ["--split", "codegen"] : []),
-    ...(options.profileGenerate === undefined
-      ? []
-      : ["--profile-generate", options.profileGenerate]),
-  ]);
+  await execFileAsync(
+    helper!,
+    [
+      "emit",
+      "--input",
+      input,
+      ...outputs.flatMap((output) => ["--output", output]),
+      "--filetype",
+      "obj",
+      "--target",
+      options.triple ?? target!.llvmTriple,
+      "--opt-level",
+      options.optLevel,
+      "--relocation-model",
+      "pic",
+      "--diagnostic-format",
+      "json",
+      "--source-path",
+      "/src/program.ts",
+      ...(options.cache === undefined ? [] : ["--cache-dir", options.cache]),
+      ...(options.split === true ? ["--split", "codegen"] : []),
+      ...(options.codegenThreads === undefined
+        ? []
+        : ["--codegen-threads", String(options.codegenThreads)]),
+      ...(options.profileGenerate === undefined
+        ? []
+        : ["--profile-generate", options.profileGenerate]),
+    ],
+    options.env === undefined ? {} : { env: options.env },
+  );
   return outputs;
 }
 
@@ -1477,5 +1487,265 @@ describe.runIf(helper !== null)("LLVM program partitions", () => {
           expect(object.includes("program.ts\0"), mode.name).toBe(true);
       }
     }
+  });
+
+  test("single-object parallel post-opt codegen links deterministically and keeps promoted internals local", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-single-parallel-cg-"));
+    dirs.push(dir);
+    const [single] = await emit(dir, program(), {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 1,
+      name: "single",
+    });
+    const [parallel] = await emit(dir, program(), {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 4,
+      name: "parallel",
+    });
+    const [parallelAgain] = await emit(dir, program(), {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 4,
+      name: "parallel-again",
+    });
+    const [fromEnv] = await emit(dir, program(), {
+      outputs: 1,
+      optLevel: "2",
+      env: { ...process.env, SCRIPTC_CODEGEN_THREADS: "4" },
+      name: "parallel-env",
+    });
+    expect(await exitCode(dir, [single!], "single")).toBe(expectedExit());
+    expect(await exitCode(dir, [parallel!], "parallel")).toBe(expectedExit());
+    expect(await exitCode(dir, [fromEnv!], "from-env")).toBe(expectedExit());
+    expect(await readFile(parallelAgain!)).toEqual(await readFile(parallel!));
+    expect(await readFile(fromEnv!)).toEqual(await readFile(parallel!));
+
+    // Only `main` was external in the input module; every promoted internal
+    // helper (bump, step0..step23) must be demoted back to local in the merged
+    // single object so separate compiles never collide.
+    const { stdout: exported } = await execFileAsync("nm", ["-gU", parallel!]);
+    const externalNames = exported
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.replace(/^[0-9a-fA-F]+\s+[A-Za-z]\s+_?/, ""));
+    expect(externalNames).toEqual(["main"]);
+  });
+
+  test("two separate --emit=obj --keep-exports modules with identically named private helpers link without symbol collisions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-single-parallel-collision-"));
+    dirs.push(dir);
+    const makeModule = (exportName: string, bias: number) => {
+      const fns = Array.from(
+        { length: 24 },
+        (_, i) =>
+          `function helper${i}(x: number): number {\n` +
+          `  let acc = x + ${i + bias};\n` +
+          `  for (let j = 0; j < 4; j++) acc = (acc * 3 + j + ${bias}) | 0;\n` +
+          `  return acc;\n` +
+          `}`,
+      ).join("\n");
+      const calls = Array.from(
+        { length: 24 },
+        (_, i) => `sum = (sum + helper${i}(x + ${i})) | 0;`,
+      ).join("\n  ");
+      return (
+        `${fns}\n` +
+        `function sharedHelper(x: number): number {\n` +
+        `  let sum = ${bias};\n` +
+        `  ${calls}\n` +
+        `  return sum;\n` +
+        `}\n` +
+        `export function ${exportName}(x: number): number {\n` +
+        `  return sharedHelper(x) + sharedHelper(x + 1);\n` +
+        `}\n`
+      );
+    };
+    const fileA = join(dir, "mod_a.ts");
+    const fileB = join(dir, "mod_b.ts");
+    const objA = join(dir, "mod_a.o");
+    const objB = join(dir, "mod_b.o");
+    await writeFile(fileA, makeModule("computeA", 1));
+    await writeFile(fileB, makeModule("computeB", 7));
+
+    const prevThreads = process.env["SCRIPTC_CODEGEN_THREADS"];
+    const prevNoCache = process.env["SCRIPTC_NO_CACHE"];
+    process.env["SCRIPTC_CODEGEN_THREADS"] = "4";
+    process.env["SCRIPTC_NO_CACHE"] = "1";
+    try {
+      const resA = await compile(fileA, {
+        outDir: dir,
+        outPath: objA,
+        outputKind: "obj",
+        optimization: "release",
+        keepExports: true,
+      });
+      if (!resA.ok) throw new Error(resA.diagnostics.map((d) => d.message).join("\n"));
+      const resB = await compile(fileB, {
+        outDir: dir,
+        outPath: objB,
+        outputKind: "obj",
+        optimization: "release",
+        keepExports: true,
+      });
+      if (!resB.ok) throw new Error(resB.diagnostics.map((d) => d.message).join("\n"));
+    } finally {
+      if (prevThreads === undefined) delete process.env["SCRIPTC_CODEGEN_THREADS"];
+      else process.env["SCRIPTC_CODEGEN_THREADS"] = prevThreads;
+      if (prevNoCache === undefined) delete process.env["SCRIPTC_NO_CACHE"];
+      else process.env["SCRIPTC_NO_CACHE"] = prevNoCache;
+    }
+
+    // Both objects must expose only their own export (plus no duplicate
+    // promoted private helpers) and link together both directly and via an archive.
+    const driverC = join(dir, "driver.c");
+    await writeFile(
+      driverC,
+      [
+        "#include <stdio.h>",
+        "extern double computeA(double);",
+        "extern double computeB(double);",
+        "int main(void) {",
+        "  double a = computeA(5.0);",
+        "  double b = computeB(5.0);",
+        '  printf("%.0f %.0f\\n", a, b);',
+        "  return (a != b) ? 0 : 1;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const directExe = join(dir, "direct");
+    await execFileAsync(process.env["CC"] ?? "cc", [driverC, objA, objB, "-o", directExe]);
+    const directOut = (await execFileAsync(directExe, [], { encoding: "utf8" })).stdout.trim();
+
+    const archive = join(dir, "libboth.a");
+    await execFileAsync("ar", ["rcs", archive, objA, objB]);
+    const archiveExe = join(dir, "archived");
+    await execFileAsync(process.env["CC"] ?? "cc", [driverC, archive, "-o", archiveExe]);
+    const archiveOut = (await execFileAsync(archiveExe, [], { encoding: "utf8" })).stdout.trim();
+    expect(archiveOut).toBe(directOut);
+  });
+
+  test("single-object parallel codegen preserves debug info, thread-locals, and constructors", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-single-parallel-features-"));
+    dirs.push(dir);
+    const [debugObj] = await emit(dir, debugProgram(), {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 4,
+      name: "debug",
+    });
+    expect(await exitCode(dir, [debugObj!], "debug-exe")).toBe(expectedExit());
+    if (process.platform === "darwin") {
+      await execFileAsync("dsymutil", [join(dir, "debug-exe")]);
+    }
+
+    const withCtorAndTls = [
+      "@tls_counter = internal thread_local(localexec) global i64 0",
+      "@ctor_ran = internal global i64 0",
+      "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @run_ctor, ptr null }]",
+      "define internal void @run_ctor() noinline {",
+      "  store volatile i64 17, ptr @ctor_ran",
+      "  ret void",
+      "}",
+    ].join("\n");
+    const ctorSource = program(0, withCtorAndTls).replace(
+      "  %total = load i64, ptr @total",
+      [
+        "  store volatile i64 3, ptr @tls_counter",
+        "  %tval = load volatile i64, ptr @tls_counter",
+        "  %cval = load volatile i64, ptr @ctor_ran",
+        "  %extra = add i64 %tval, %cval",
+        "  call void @bump(i64 %extra)",
+        "  %total = load i64, ptr @total",
+      ].join("\n"),
+    );
+    const [ctorObj] = await emit(dir, ctorSource, {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 4,
+      name: "ctor-tls",
+    });
+    expect(await exitCode(dir, [ctorObj!], "ctor-tls-exe")).toBe((expectedExit() + 20) % 251);
+  });
+
+  test("single-object parallel codegen cleanly falls back on wasm32 targets", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-single-parallel-wasm-"));
+    dirs.push(dir);
+    for (const threads of [0, 4]) {
+      const [wasmObj] = await emit(dir, program(), {
+        outputs: 1,
+        optLevel: "2",
+        codegenThreads: threads,
+        triple: "wasm32-unknown-wasi",
+        name: `wasm-${threads}`,
+      });
+      const bytes = await readFile(wasmObj!);
+      // Wasm object magic: \0asm
+      expect(bytes.subarray(0, 4)).toEqual(Buffer.from([0x00, 0x61, 0x73, 0x6d]));
+    }
+  });
+
+  test("single-object parallel codegen preserves pre-existing hidden external symbols", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-single-parallel-hidden-"));
+    dirs.push(dir);
+    const source = [
+      program(),
+      "define hidden i32 @keep_hidden_ext() noinline {",
+      "  ret i32 99",
+      "}",
+      "",
+    ].join("\n");
+    const [obj] = await emit(dir, source, {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 4,
+      name: "hidden",
+    });
+    const { stdout } = await execFileAsync("nm", ["-gU", obj!]);
+    expect(stdout).toMatch(/ T _?keep_hidden_ext$/m);
+  });
+
+  test("single-object parallel codegen localizes promoted symbols on ELF targets when ld.lld is available", async () => {
+    const hasLld = await execFileAsync("ld.lld", ["--version"]).then(
+      () => true,
+      () => false,
+    );
+    if (!hasLld) return;
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-single-parallel-elf-"));
+    dirs.push(dir);
+    const moduleWithExport = (exportName: string, delta: number) =>
+      program(delta).replace("define i32 @main()", `define i32 @${exportName}()`);
+    const [elfA] = await emit(dir, moduleWithExport("entry_a", 0), {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 4,
+      triple: "x86_64-unknown-linux-gnu",
+      name: "elf-a",
+    });
+    const [elfB] = await emit(dir, moduleWithExport("entry_b", 5), {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 4,
+      triple: "x86_64-unknown-linux-gnu",
+      name: "elf-b",
+    });
+    // Only the original external entry symbol remains global in each ELF object.
+    const exportedOf = async (obj: string) => {
+      const { stdout } = await execFileAsync("llvm-nm", ["-g", "--defined-only", obj]);
+      return stdout
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => line.trim().split(/\s+/).at(-1));
+    };
+    expect(await exportedOf(elfA!)).toEqual(["entry_a"]);
+    expect(await exportedOf(elfB!)).toEqual(["entry_b"]);
+    // Combining both separate ELF objects must succeed with zero duplicate symbols.
+    const combined = join(dir, "combined.o");
+    await execFileAsync("ld.lld", ["-r", "-o", combined, elfA!, elfB!]);
+    expect((await exportedOf(combined)).sort()).toEqual(["entry_a", "entry_b"]);
   });
 });

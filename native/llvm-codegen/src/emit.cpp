@@ -3,6 +3,7 @@
 #include "cache.h"
 #include "cpu-copies.h"
 #include "diagnostics.h"
+#include "object-merge.h"
 #include "partition.h"
 #include "profile-blocks.h"
 #include "runtime-import.h"
@@ -47,6 +48,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/ThreadPool.h"
@@ -114,6 +116,12 @@ std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv) {
     else if (Arg == "--jobs") {
       if (Value.getAsInteger(10, Options.Jobs) || Options.Jobs > 1024)
         return std::nullopt;
+    }
+    else if (Arg == "--codegen-threads") {
+      unsigned Threads = 0;
+      if (Value.getAsInteger(10, Threads) || Threads > 1024)
+        return std::nullopt;
+      Options.CodegenThreads = Threads;
     }
     else if (Arg == "--profile-generate")
       Options.ProfileGenerate = Value.str();
@@ -868,10 +876,16 @@ std::optional<EmitFailure> publish(StringRef TemporaryPath,
 }
 
 std::optional<EmitFailure>
-emitModule(Module &M, TargetMachine &Machine, OptimizationLevel Level,
-           std::optional<PGOOptions> Profile, CodeGenFileType Type,
-           StringRef OutputPath, std::vector<SmallString<256>> &Temporaries,
-           ProfileMatch &Match) {
+generateSingleOutputCode(const EmitOptions &Options, Module &M,
+                         TargetMachine &Machine, CodeGenFileType Type,
+                         StringRef OutputPath,
+                         std::vector<SmallString<256>> &Temporaries);
+
+std::optional<EmitFailure>
+emitModule(const EmitOptions &Options, Module &M, TargetMachine &Machine,
+           OptimizationLevel Level, std::optional<PGOOptions> Profile,
+           CodeGenFileType Type, StringRef OutputPath,
+           std::vector<SmallString<256>> &Temporaries, ProfileMatch &Match) {
   bool Annotating = Profile && Profile->Action == PGOOptions::IRUse;
   std::string ProfileUse = Annotating ? Profile->ProfileFile : "";
   MatchWeigher Weigher(M);
@@ -892,7 +906,8 @@ emitModule(Module &M, TargetMachine &Machine, OptimizationLevel Level,
   if (std::optional<EmitFailure> Failure =
           verify(M, "post_optimization_verification_failed"))
     return Failure;
-  return generateCode(M, Machine, Type, OutputPath, Temporaries);
+  return generateSingleOutputCode(Options, M, Machine, Type, OutputPath,
+                                  Temporaries);
 }
 
 // Bytes of each partition's module, as LLVM assembly or bitcode, plus the
@@ -1577,36 +1592,67 @@ struct CodegenSplit {
   SmallVector<char, 0> Bitcode;
   // The output that holds each definition, by name.
   StringMap<size_t> PartOf;
+  // Local definitions promoted to hidden external visibility so parts can
+  // reference each other; single-object merges demote them back to local.
+  StringSet<> PromotedSymbols;
 };
+
+bool hasBlockAddress(const Function &F) {
+  for (const BasicBlock &BB : F)
+    if (BB.hasAddressTaken())
+      return true;
+  return false;
+}
 
 // Divides an optimized module's definitions among Count outputs for code
 // generation. Functions are divided in module order into runs of about the
 // same instruction count, so linking the outputs in order lays the functions
-// out as one module would; a function that would take its run past an even
-// share starts the next run. A local definition that another output uses
-// becomes hidden so the outputs can reference each other; the others stay
-// local. Variables and aliases go with output 0 unless a comdat, an aliasee
-// or an ifunc resolver places them. When one run would hold more than three
-// quarters of the instructions, dividing cannot shorten code generation: the
-// result is empty and M is unchanged. Placement depends only on the module.
+// out as one module would; each run targets an even share of the remaining
+// instructions so later runs do not accumulate excess work. A local definition
+// that another output uses becomes hidden so the outputs can reference each
+// other; the others stay local. Variables, aliases, and functions whose blocks
+// have their address taken go with output 0 unless a comdat, an aliasee or an
+// ifunc resolver places them. When one run would hold more than three quarters
+// of the instructions, dividing cannot shorten code generation: the result is
+// empty and M is unchanged. Placement depends only on the module.
 std::optional<CodegenSplit> splitForCodegen(Module &M, size_t Count) {
+  if (Count < 2)
+    return std::nullopt;
   uint64_t Total = 0;
-  for (const Function &F : M)
-    if (!F.isDeclaration())
-      Total += F.getInstructionCount() + 1;
   DenseMap<const GlobalValue *, size_t> Part;
   DenseMap<const Comdat *, size_t> ComdatPart;
   std::vector<uint64_t> Load(Count, 0);
-  uint64_t Share = (Total + Count - 1) / Count;
-  size_t Current = 0;
-  uint64_t InRun = 0;
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
     uint64_t Size = F.getInstructionCount() + 1;
-    if (InRun > 0 && InRun + Size > Share && Current + 1 < Count) {
-      ++Current;
-      InRun = 0;
+    Total += Size;
+    if (hasBlockAddress(F)) {
+      Part[&F] = 0;
+      Load[0] += Size;
+      if (const Comdat *C = F.getComdat())
+        ComdatPart.try_emplace(C, 0);
+    }
+  }
+  if (Total == 0)
+    return std::nullopt;
+  size_t Current = 0;
+  uint64_t Remaining = Total;
+  uint64_t InRun = Load[0];
+  for (Function &F : M) {
+    if (F.isDeclaration() || Part.contains(&F))
+      continue;
+    uint64_t Size = F.getInstructionCount() + 1;
+    size_t PartsLeft = Count - Current;
+    uint64_t Share = (Remaining + PartsLeft - 1) / PartsLeft;
+    if (InRun > 0 && Current + 1 < Count && InRun + Size > Share) {
+      uint64_t Overshoot = (InRun + Size) - Share;
+      uint64_t Undershoot = Share > InRun ? Share - InRun : 0;
+      if (Overshoot >= Undershoot) {
+        Remaining -= InRun;
+        ++Current;
+        InRun = 0;
+      }
     }
     size_t Target = Current;
     if (const Comdat *C = F.getComdat()) {
@@ -1615,7 +1661,10 @@ std::optional<CodegenSplit> splitForCodegen(Module &M, size_t Count) {
     }
     Part[&F] = Target;
     Load[Target] += Size;
-    InRun += Size;
+    if (Target == Current)
+      InRun += Size;
+    else if (Remaining >= Size)
+      Remaining -= Size;
   }
   if (*std::max_element(Load.begin(), Load.end()) * 4 > Total * 3)
     return std::nullopt;
@@ -1654,15 +1703,23 @@ std::optional<CodegenSplit> splitForCodegen(Module &M, size_t Count) {
     }
     return false;
   };
+  CodegenSplit Split;
   for (GlobalValue &GV : M.global_values()) {
+    bool Promoted = false;
     if (GV.hasLocalLinkage() && UsedElsewhere(GV, PartOf(&GV))) {
       GV.setLinkage(GlobalValue::ExternalLinkage);
       GV.setVisibility(GlobalValue::HiddenVisibility);
+      Promoted = true;
     }
     if (!GV.hasName())
       GV.setName("scr.split");
+    if (Promoted) {
+      StringRef Name = GV.getName();
+      if (Name.starts_with("\x01"))
+        Name = Name.drop_front();
+      Split.PromotedSymbols.insert(Name);
+    }
   }
-  CodegenSplit Split;
   for (const GlobalValue &GV : M.global_values())
     if (!GV.isDeclaration())
       Split.PartOf[GV.getName()] = PartOf(&GV);
@@ -1828,6 +1885,191 @@ emitSplitCodegen(const EmitOptions &Options, Module &M, TargetMachine &Machine,
       for (const SmallString<256> &Temporary : Paths)
         sys::fs::remove(Temporary);
   return Failure;
+}
+
+unsigned resolveCodegenThreads(const EmitOptions &Options) {
+  if (Options.CodegenThreads)
+    return *Options.CodegenThreads;
+  if (const char *Env = std::getenv("SCRIPTC_CODEGEN_THREADS")) {
+    StringRef Text = StringRef(Env).trim();
+    unsigned Parsed = 0;
+    if (!Text.empty() && !Text.getAsInteger(10, Parsed) && Parsed <= 1024)
+      return Parsed;
+  }
+  return 0;
+}
+
+// Apple ld -r demotes every private external (hidden) symbol to non-external.
+// Skip Mach-O single-object merging if the module already defines a non-local
+// hidden symbol so its visibility is preserved verbatim.
+bool hasPreexistingHiddenGlobal(const Module &M) {
+  for (const GlobalValue &GV : M.global_values())
+    if (!GV.isDeclaration() && !GV.hasLocalLinkage() &&
+        GV.hasHiddenVisibility())
+      return true;
+  return false;
+}
+
+size_t chooseSingleOutputCodegenParts(const EmitOptions &Options,
+                                      const Module &M,
+                                      const Triple &TargetTriple) {
+  unsigned Requested = resolveCodegenThreads(Options);
+  if (Requested == 1)
+    return 1;
+  if (!canMergeRelocatableObjects(TargetTriple))
+    return 1;
+  if (TargetTriple.isOSBinFormatMachO() && hasPreexistingHiddenGlobal(M))
+    return 1;
+
+  size_t DefinedFunctions = 0;
+  uint64_t TotalInstructions = 0;
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    ++DefinedFunctions;
+    TotalInstructions += F.getInstructionCount();
+  }
+  if (DefinedFunctions < 2)
+    return 1;
+
+  size_t HardwareThreads =
+      std::max<unsigned>(1, laneStrategy(Options).compute_thread_count());
+  size_t Parts = 1;
+  if (Requested == 0) {
+    bool Unoptimized = Options.OptLevel == "0";
+    size_t MinFunctions = Unoptimized ? 256 : 64;
+    uint64_t MinInstructions = Unoptimized ? 32768 : 4096;
+    if (DefinedFunctions < MinFunctions || TotalInstructions < MinInstructions)
+      return 1;
+    size_t MaxAuto = std::min<size_t>({HardwareThreads, 8, MaxPartitions});
+    size_t ByWork = std::min<size_t>(
+        DefinedFunctions / 8, static_cast<size_t>(TotalInstructions / 2048));
+    Parts = std::min(MaxAuto, ByWork);
+  } else {
+    Parts = std::min<size_t>(
+        {static_cast<size_t>(Requested), MaxPartitions, DefinedFunctions});
+    if (Options.Jobs != 0)
+      Parts = std::min<size_t>(Parts, Options.Jobs);
+  }
+  return Parts >= 2 ? Parts : 1;
+}
+
+// Emits a single object file after whole-program middle-end optimization. When
+// the module is large enough (or --codegen-threads > 1 is requested) and the
+// host can relocatably merge objects for the target, machine code generation
+// runs concurrently across parts and combines them into one relocatable object
+// with all promoted local symbols restored to local linkage.
+std::optional<EmitFailure>
+generateSingleOutputCode(const EmitOptions &Options, Module &M,
+                         TargetMachine &Machine, CodeGenFileType Type,
+                         StringRef OutputPath,
+                         std::vector<SmallString<256>> &Temporaries) {
+  if (Type != CodeGenFileType::ObjectFile)
+    return generateCode(M, Machine, Type, OutputPath, Temporaries);
+
+  Triple TargetTriple = M.getTargetTriple();
+  size_t Parts = chooseSingleOutputCodegenParts(Options, M, TargetTriple);
+  if (Parts < 2)
+    return generateCode(M, Machine, Type, OutputPath, Temporaries);
+
+  std::optional<CodegenSplit> Split = splitForCodegen(M, Parts);
+  if (!Split)
+    return generateCode(M, Machine, Type, OutputPath, Temporaries);
+
+  std::vector<bool> HasPartDef(Parts, false);
+  HasPartDef[0] = true;
+  for (const auto &Entry : Split->PartOf)
+    if (Entry.second < Parts)
+      HasPartDef[Entry.second] = true;
+  std::vector<size_t> ActiveParts;
+  ActiveParts.reserve(Parts);
+  for (size_t I = 0; I < Parts; ++I)
+    if (HasPartDef[I])
+      ActiveParts.push_back(I);
+
+  size_t ActiveCount = ActiveParts.size();
+  std::vector<std::vector<SmallString<256>>> PartTemporaries(ActiveCount);
+  SharedFailure Failures;
+
+  EmitOptions ThreadOptions = Options;
+  size_t DesiredThreads =
+      Options.Jobs == 0 ? ActiveCount
+                        : std::min<size_t>(ActiveCount, Options.Jobs);
+  ThreadOptions.Jobs = static_cast<unsigned>(std::max<size_t>(1, DesiredThreads));
+
+  forEachPartition(ThreadOptions, ActiveCount, [&](size_t Slot) {
+    size_t PartIndex = ActiveParts[Slot];
+    std::string PartBase =
+        (OutputPath + ".cgpart" + std::to_string(PartIndex) + ".o").str();
+    if (PartIndex == 0) {
+      keepCodegenPart(M, Split->PartOf, 0);
+      if (std::optional<EmitFailure> Failure =
+              generateCode(M, Machine, CodeGenFileType::ObjectFile, PartBase,
+                           PartTemporaries[Slot]))
+        Failures.set(std::move(*Failure));
+      return;
+    }
+    std::string LookupError;
+    // The context must outlive the target machine: the subtarget caches the
+    // GlobalISel selector, whose builder holds metadata handles into it.
+    LLVMContext Context;
+    std::unique_ptr<TargetMachine> PartMachine =
+        createTargetMachine(Options.Target, Options.OptLevel, LookupError);
+    if (!PartMachine)
+      return Failures.set({"target_machine_failed", LookupError});
+    Expected<std::unique_ptr<Module>> Parsed = parseBitcodeFile(
+        MemoryBufferRef(StringRef(Split->Bitcode.data(), Split->Bitcode.size()),
+                        "part"),
+        Context);
+    if (!Parsed)
+      return Failures.set({"partition_failed", toString(Parsed.takeError())});
+    std::unique_ptr<Module> Part = std::move(*Parsed);
+    keepCodegenPart(*Part, Split->PartOf, PartIndex);
+    if (std::optional<EmitFailure> Failure =
+            generateCode(*Part, *PartMachine, CodeGenFileType::ObjectFile,
+                         PartBase, PartTemporaries[Slot]))
+      return Failures.set(std::move(*Failure));
+  });
+
+  auto CleanupParts = [&]() {
+    for (const std::vector<SmallString<256>> &Paths : PartTemporaries)
+      for (const SmallString<256> &Temporary : Paths)
+        sys::fs::remove(Temporary);
+  };
+
+  if (std::optional<EmitFailure> Failure = Failures.take()) {
+    CleanupParts();
+    return Failure;
+  }
+
+  std::vector<std::string> PartFiles;
+  PartFiles.reserve(ActiveCount);
+  for (size_t Slot = 0; Slot < ActiveCount; ++Slot) {
+    if (PartTemporaries[Slot].empty()) {
+      CleanupParts();
+      return EmitFailure{"partition_failed",
+                         "parallel codegen worker produced no object file"};
+    }
+    PartFiles.emplace_back(PartTemporaries[Slot][0].str());
+  }
+
+  SmallString<256> MergedPath(OutputPath);
+  MergedPath.append(".tmp-%%%%%%");
+  int MergedFd = -1;
+  if (std::error_code EC =
+          sys::fs::createUniqueFile(MergedPath, MergedFd, MergedPath)) {
+    CleanupParts();
+    return EmitFailure{"output_open_failed", EC.message()};
+  }
+  sys::Process::SafelyCloseFileDescriptor(MergedFd);
+  Temporaries.push_back(MergedPath);
+
+  std::optional<std::string> MergeError = mergeRelocatableObjects(
+      TargetTriple, PartFiles, MergedPath, Split->PromotedSymbols);
+  CleanupParts();
+  if (MergeError)
+    return EmitFailure{"object_merge_failed", *MergeError};
+  return std::nullopt;
 }
 
 // Lists the annotated and the mismatched functions of one module in
@@ -2056,7 +2298,7 @@ int emit(const EmitOptions &Options) {
   std::vector<SmallString<256>> Temporaries;
   ProfileMatch Match;
   std::optional<EmitFailure> Failure =
-      emitModule(*Mod, *Machine, Level, profileOptions(Options), Type,
+      emitModule(Options, *Mod, *Machine, Level, profileOptions(Options), Type,
                  Options.Outputs[0], Temporaries, Match);
   if (!Failure)
     Failure = publish(Temporaries[0], Options.Outputs[0]);

@@ -63,7 +63,8 @@ int version(int Argc, char **Argv) {
       // that also run against older helpers.
       {"features", json::Array{"runtime-unit-profile", "profile-functions",
                                 "runtime-unit-optional-bitcode",
-                                "partition-jobs", "link-support"}},
+                                "partition-jobs", "link-support",
+                                "codegen-threads"}},
   };
   outs() << formatv("{0}\n", json::Value(std::move(Response)));
   return 0;
@@ -99,7 +100,8 @@ int scriptc::runCommand(int Argc, char **Argv) {
           "--filetype <obj|asm> --target <triple> --opt-level <0|1|2|3|s|z> "
           "--relocation-model pic --diagnostic-format json "
           "--source-path <path> --import-bitcode <file> --cache-dir <dir> "
-          "--jobs <n> --profile-generate <pattern> --profile-use <file.profdata>");
+          "--jobs <n> --codegen-threads <n> --split codegen "
+          "--profile-generate <pattern> --profile-use <file.profdata>");
     return scriptc::emit(*Options);
   }
   return scriptc::reportError("usage",

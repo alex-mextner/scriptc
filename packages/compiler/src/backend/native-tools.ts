@@ -6,6 +6,7 @@ import type { NativeHelperSpec, NativeTargetSpec } from "./targets.js";
 import { runOnCodegenServer } from "./codegen-server.js";
 import {
   nativeCodegenJobs,
+  nativeCodegenThreadsFromEnv,
   nativeHelperFailureMessage,
   nativePartitionPaths,
   validateNativeCodegenVersion,
@@ -110,6 +111,7 @@ export function emitNativeObject(options: {
       : nativeCodegenJobs(statSync(options.inputPath).size, outputs.length, {
           unoptimized: options.optimization === "dev",
         });
+  const codegenThreads = nativeCodegenThreadsFromEnv();
   const stdout = runHelperTool(options.server ?? null, options.executable, [
     "emit",
     "--input",
@@ -128,6 +130,7 @@ export function emitNativeObject(options: {
     "--source-path",
     options.sourcePath,
     ...(jobs === null ? [] : ["--jobs", String(jobs)]),
+    ...(codegenThreads === undefined ? [] : ["--codegen-threads", String(codegenThreads)]),
     ...(options.partitionCache === undefined || outputs.length < 2
       ? []
       : ["--cache-dir", options.partitionCache]),
