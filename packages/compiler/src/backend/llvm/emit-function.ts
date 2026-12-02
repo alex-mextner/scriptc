@@ -148,6 +148,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.frames = [];
   emitter.scopes = [];
   emitter.unwindCleanups.clear();
+  emitter.fnCleanups.clear();
+  emitter.entryNullSlots.clear();
   emitter.unwindReleases.length = 0;
   emitter.unwindReleaseLabels.clear();
   emitter.jumpTargets = [];
@@ -388,19 +390,21 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     !fn.generator &&
     (fnFacts === null || spendable(fnFacts)) &&
     checkFreeBase(fn.name);
+  const pointerBits = emitter.sizeType === "i32" ? 32 : 64;
   if (emitter.requireProofs) {
     emitter.bytesBounds = verifiedBytesBounds(
       numericFn,
       emitter.integerRanges,
       emitter.currentBytesHeadersMutable,
       attested ?? undefined,
+      pointerBits,
     );
   } else {
     emitter.bytesBounds = emitter.currentCheckFree
       ? findAllBytesAccesses(numericFn)
       : emitter.currentBytesHeadersMutable
         ? new Set()
-        : findBytesBounds(numericFn, emitter.integerRanges);
+        : findBytesBounds(numericFn, emitter.integerRanges, pointerBits);
   }
   emitter.bytesOwned = new Set();
   // Debug builds keep every number local a double for the debugger's
@@ -663,7 +667,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       continue;
     }
     if (local.boxed || isRefCounted(local.type)) {
-      B.line(`store ptr null, ptr %${mangleLocal(local.id)}`);
+      const slot = `%${mangleLocal(local.id)}`;
+      B.line(`store ptr null, ptr ${slot}`);
+      emitter.entryNullSlots.add(slot);
     }
   }
   // A body holding thousands of capture boxes compiles unoptimized, its
@@ -785,6 +791,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.storeIntegerView(p.localId, incoming);
     if (isRefCounted(p.type) && !borrowed?.has(index)) {
       fnScope.push({ slot, type: p.type });
+      emitter.entryNullSlots.add(slot);
       emitter.noteParameterMove(fn, p.localId, slot);
     }
     if (emitter.reboundByFunction.get(fn.name)?.has(p.localId) && borrowed?.has(index)) {
@@ -794,6 +801,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       B.entryAllocas.push(`${owner} = alloca ptr`);
       B.line(`store ptr null, ptr ${owner}`);
       fnScope.push({ slot: owner, type: p.type });
+      emitter.entryNullSlots.add(owner);
       emitter.reboundOwnerSlots.set(p.localId, owner);
     }
   }
@@ -1139,10 +1147,68 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     B.br(release.next);
   }
   B.unmergedCalls = false;
-  for (const cleanup of emitter.unwindCleanups.values()) {
-    B.startBlock(cleanup.label);
-    emitter.releaseScope(cleanup.entries);
-    B.terminate(cleanup.terminator);
+  if (emitter.unwindCleanups.size > 0) {
+    // Fuse linear chains of single-predecessor cleanup blocks so entries
+    // pushed together without an intermediate unwind target share one block.
+    const byLabel = new Map<
+      string,
+      {
+        label: string;
+        entries: typeof fnScope;
+        next: string | null;
+        terminator: string | null;
+        directUses: number;
+      }
+    >();
+    const chainPreds = new Map<string, number>();
+    for (const cleanup of emitter.unwindCleanups.values()) {
+      byLabel.set(cleanup.label, cleanup);
+      if (cleanup.next !== null) {
+        chainPreds.set(cleanup.next, (chainPreds.get(cleanup.next) ?? 0) + 1);
+      }
+    }
+    // Also count references from unwindReleaseChain tails.
+    for (const rel of emitter.unwindReleases) {
+      const target = byLabel.get(rel.next);
+      if (target !== undefined) target.directUses++;
+    }
+    const canFuse = (label: string): boolean => {
+      const target = byLabel.get(label);
+      return target !== undefined && target.directUses === 0 && (chainPreds.get(label) ?? 0) === 1;
+    };
+    for (const cleanup of emitter.unwindCleanups.values()) {
+      if (canFuse(cleanup.label)) continue;
+      const entries = [...cleanup.entries];
+      let next = cleanup.next;
+      let terminator = cleanup.terminator;
+      while (next !== null && canFuse(next)) {
+        const succ = byLabel.get(next)!;
+        entries.push(...succ.entries);
+        next = succ.next;
+        terminator = succ.terminator;
+      }
+      B.startBlock(cleanup.label);
+      if (entries.length > 0) emitter.releaseScope(entries);
+      if (next !== null) B.br(next);
+      else B.terminate(terminator!);
+    }
+  }
+  if (emitter.fnCleanups.size > 0) {
+    // Release all entry-null-initialized plain top-level scope slots in LIFO
+    // order (deduplicated by slot); slots not reached yet hold NULL.
+    const seen = new Set<string>();
+    const plainTopEntries: typeof fnScope = [];
+    for (let i = fnScope.length - 1; i >= 0; i--) {
+      const entry = fnScope[i]!;
+      if (!emitter.isEntryNullPlainEntry(entry) || seen.has(entry.slot)) continue;
+      seen.add(entry.slot);
+      plainTopEntries.push(entry);
+    }
+    for (const cleanup of emitter.fnCleanups.values()) {
+      B.startBlock(cleanup.label);
+      if (plainTopEntries.length > 0) emitter.releaseScope(plainTopEntries);
+      B.terminate(cleanup.terminator);
+    }
   }
 
   if (emitter.usesLandingPads && emitter.currentUnwindAbi)

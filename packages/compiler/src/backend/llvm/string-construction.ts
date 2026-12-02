@@ -78,9 +78,7 @@ export function emitMixedConcat(
 export function emitStringParts(host: LlvmEmitterContext, parts: readonly IrExpr[]): LlValue {
   if (parts.some((part) => numberPart(part) !== null)) {
     const result = emitMixedConcat(host, null, emitConcatInputs(host, parts));
-    const out = host.own({ name: result, type: parts[0]!.type });
-    if (host.wasmFreestanding) host.emitPendingCheck();
-    return out;
+    return host.ownFallible({ name: result, type: parts[0]!.type });
   }
   const values = emitStringInputs(host, parts);
   const B = host.B;
@@ -96,7 +94,5 @@ export function emitStringParts(host: LlvmEmitterContext, parts: readonly IrExpr
   B.line(
     `${result} = call ptr @scr_str_concat_parts(ptr ${storage}, ${host.sizeType} ${parts.length})`,
   );
-  const out = host.own({ name: result, type: parts[0]!.type });
-  if (host.wasmFreestanding) host.emitPendingCheck();
-  return out;
+  return host.ownFallible({ name: result, type: parts[0]!.type });
 }

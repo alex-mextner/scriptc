@@ -68,26 +68,71 @@ export function boundedIntegerLoopFacts(
   initial: ReadonlyMap<string, IntegerRange>,
 ): ReadonlyMap<string, IntegerRange> {
   const result = new Map<string, IntegerRange>();
-  if (loop.init?.kind !== "varDecl" || loop.update?.kind !== "assign" || loop.cond?.kind !== "bin")
-    return result;
-  const counter = loop.init.localId,
-    start = initial.get(counter);
-  const constantInfo =
-    loop.update.localId === counter ? wrappedIncrement(counter, loop.update.value) : null;
+  if (loop.cond === null || loop.update === null) return result;
+  let counter: string | null = null;
+  if (loop.init?.kind === "varDecl") counter = loop.init.localId;
+  else if (loop.init === null) {
+    if (loop.update.kind === "assign") counter = loop.update.localId;
+    else if (loop.update.kind === "exprStmt" && loop.update.expr.kind === "incDec")
+      counter = loop.update.expr.localId;
+  }
+  if (counter === null) return result;
+  const counterLocal = locals.get(counter);
+  if (!counterLocal || counterLocal.boxed || counterLocal.tdz) return result;
+  const start = initial.get(counter);
+  let constantInfo: { delta: number; wrapped: boolean } | null = null;
+  let variable: { localId: string; sign: 1 | -1 } | null = null;
+  if (loop.update.kind === "assign" && loop.update.localId === counter) {
+    constantInfo = wrappedIncrement(counter, loop.update.value);
+    variable = variableIncrement(counter, loop.update.value);
+  } else if (
+    loop.update.kind === "exprStmt" &&
+    loop.update.expr.kind === "incDec" &&
+    loop.update.expr.localId === counter
+  ) {
+    constantInfo = { delta: loop.update.expr.op === "+" ? 1 : -1, wrapped: false };
+  }
   const constant = constantInfo?.delta ?? null;
   const driverWrapped = constantInfo?.wrapped ?? false;
-  const variable =
-    loop.update.localId === counter ? variableIncrement(counter, loop.update.value) : null;
   if (
     !start ||
     start.min < 0 ||
     (constant === null && variable === null) ||
-    (constant !== null && (constant <= 0 || constant > 2147483647)) ||
-    loop.cond.left.kind !== "varRef" ||
-    loop.cond.left.localId !== counter ||
-    (loop.cond.op !== "<" && loop.cond.op !== "<=")
+    (constant !== null && (constant <= 0 || constant > 2147483647))
   )
     return result;
+  const condBounds: { op: "<" | "<="; offset: number; other: IrExpr }[] = [];
+  const collectCond = (e: IrExpr): void => {
+    if (e.kind === "toBool") collectCond(e.operand);
+    else if (e.kind === "logical" && e.op === "&&") {
+      collectCond(e.left);
+      collectCond(e.right);
+    } else if (e.kind === "bin") {
+      const below = e.op === "<" || e.op === "<=";
+      const above = e.op === ">" || e.op === ">=";
+      if (!below && !above) return;
+      const lhs = below ? e.left : e.right;
+      const other = below ? e.right : e.left;
+      const strict = e.op === "<" || e.op === ">";
+      if (lhs.kind === "varRef" && lhs.localId === counter) {
+        condBounds.push({ op: strict ? "<" : "<=", offset: 0, other });
+      } else if (
+        lhs.kind === "bin" &&
+        (lhs.op === "+" || lhs.op === "-") &&
+        lhs.left.kind === "varRef" &&
+        lhs.left.localId === counter &&
+        lhs.right.kind === "numLit" &&
+        Number.isSafeInteger(lhs.right.value) &&
+        !Object.is(lhs.right.value, -0) &&
+        Math.abs(lhs.right.value) <= INT32_MAX
+      ) {
+        const offset = lhs.op === "+" ? lhs.right.value : -lhs.right.value;
+        condBounds.push({ op: strict ? "<" : "<=", offset, other });
+      }
+    }
+  };
+  collectCond(loop.cond);
+  if (condBounds.length === 0) return result;
   const written = new Set<string>(),
     refused = new Set<string>(),
     wrappedWrites = new Set<string>();
@@ -156,7 +201,8 @@ export function boundedIntegerLoopFacts(
   // not count, so it is neither a stable bound nor a copy source.
   opaque++;
   expr(loop.cond);
-  expr(loop.update.value);
+  if (loop.update.kind === "assign") expr(loop.update.value);
+  else if (loop.update.kind === "exprStmt") expr(loop.update.expr);
   opaque--;
   loop.body.every(stmt);
   if (written.has(counter)) return result;
@@ -193,11 +239,17 @@ export function boundedIntegerLoopFacts(
         : { min: -range.max, max: -range.min };
     if (step.min <= 0 || step.max > 2147483647) return result;
   }
-  const limit = bound(loop.cond.right);
-  // The counter is an integer, so a strict bound admits passes up to one
-  // below the limit.
-  const last = limit && (loop.cond.op === "<" ? limit.max - 1 : limit.max);
-  if (!limit || last === null || last < start.min) return result;
+  let last: number | null = null;
+  for (const cb of condBounds) {
+    const limit = bound(cb.other);
+    if (!limit) continue;
+    // The counter is an integer, so a strict bound admits passes up to one
+    // below the limit.
+    const candidate = (cb.op === "<" ? limit.max - 1 : limit.max) - cb.offset;
+    if (!Number.isSafeInteger(candidate)) continue;
+    last = last === null ? candidate : Math.min(last, candidate);
+  }
+  if (last === null || last < start.min) return result;
   const distance = last - start.min;
   const iterations = Math.floor(distance / step.min) + 1;
   if (!Number.isSafeInteger(distance) || !Number.isSafeInteger(iterations)) return result;

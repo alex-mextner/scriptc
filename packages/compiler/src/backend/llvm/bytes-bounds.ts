@@ -1,19 +1,29 @@
-import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
+import { BYTES_ELEMENT_SIZE, type IrExpr, type IrFunction, type IrStmt } from "../../ir/ir.js";
 import type { IntegerRanges } from "../../ir/integer-ranges.js";
-import { integerArithmeticRange, type IntegerRange, withinInt32 } from "../../ir/integer-ranges.js";
+import {
+  floorPowerOfTwoQuotient,
+  integerArithmeticRange,
+  type IntegerRange,
+  withinInt32,
+  withinUint32,
+} from "../../ir/integer-ranges.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import { isStableReceiverOperand } from "../../ir/analysis.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
 
 /** A linear integer expression `constant + sum(coeff * atom)` over local IDs
- * (`id`) and fixed typed-array lengths (`\0len:${receiverId}`), representing
- * the inequality `expr <= 0` when stored as a path fact. */
+ * (`id`), fixed typed-array lengths (`\0len:${receiverKey}`), and unsigned
+ * 32-bit projections (`\0u32:${id}`), representing the inequality `expr <= 0`
+ * when stored as a path fact. */
 interface LinExpr {
   readonly constant: number;
   readonly terms: ReadonlyMap<string, number>;
 }
 
 const LEN_PREFIX = "\0len:";
+const U32_PREFIX = "\0u32:";
+const FIELD_RECEIVER_PREFIX = "\0f:";
+const GLOBAL_RECEIVER_PREFIX = "\0g:";
 
 function linConst(value: number): LinExpr {
   return { constant: value, terms: new Map() };
@@ -21,6 +31,31 @@ function linConst(value: number): LinExpr {
 
 function linAtom(key: string): LinExpr {
   return { constant: 0, terms: new Map([[key, 1]]) };
+}
+
+function linGcd(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+function linScale(a: LinExpr, factor: number): LinExpr | null {
+  if (factor === 0) return linConst(0);
+  if (factor === 1) return a;
+  const constant = a.constant * factor;
+  if (!Number.isSafeInteger(constant)) return null;
+  const terms = new Map<string, number>();
+  for (const [key, coeff] of a.terms) {
+    const scaled = coeff * factor;
+    if (!Number.isSafeInteger(scaled)) return null;
+    terms.set(key, scaled);
+  }
+  return { constant, terms };
 }
 
 function linAdd(a: LinExpr, b: LinExpr, sign: 1 | -1): LinExpr | null {
@@ -37,30 +72,77 @@ function linAdd(a: LinExpr, b: LinExpr, sign: 1 | -1): LinExpr | null {
 }
 
 function linNeg(a: LinExpr): LinExpr | null {
-  const constant = -a.constant;
-  if (!Number.isSafeInteger(constant)) return null;
-  const terms = new Map<string, number>();
-  for (const [key, coeff] of a.terms) {
-    const neg = -coeff;
-    if (!Number.isSafeInteger(neg)) return null;
-    terms.set(key, neg);
-  }
-  return { constant, terms };
+  return linScale(a, -1);
 }
 
-function linSameTerms(a: LinExpr, b: LinExpr): boolean {
-  if (a.terms.size !== b.terms.size) return false;
-  for (const [key, coeff] of a.terms) {
-    if (b.terms.get(key) !== coeff) return false;
+/** True when `fact <= 0` implies `target <= 0` by positive rational scaling
+ * (with integer tightening: `q * S + c <= 0` implies `S + ceil(c / q) <= 0`). */
+function linImplies(fact: LinExpr, target: LinExpr): boolean {
+  if (fact.terms.size !== target.terms.size || target.terms.size === 0) return false;
+  let p = 0;
+  let q = 0;
+  for (const [key, tc] of target.terms) {
+    const fc = fact.terms.get(key);
+    if (fc === undefined || tc > 0 !== fc > 0) return false;
+    if (p === 0) {
+      const g = linGcd(tc, fc);
+      p = Math.abs(tc) / g;
+      q = Math.abs(fc) / g;
+    } else if (fc * p !== tc * q) {
+      return false;
+    }
   }
-  return true;
+  const scaledFactConst = fact.constant * p;
+  if (!Number.isSafeInteger(scaledFactConst)) return false;
+  if (q === 1) return target.constant <= scaledFactConst;
+  // Since `q * sum(target_terms) <= -scaledFactConst` and all terms are integers,
+  // `sum(target_terms) + ceil(scaledFactConst / q) <= 0`.
+  const ceilDiv =
+    scaledFactConst >= 0
+      ? Math.floor((scaledFactConst + q - 1) / q)
+      : -Math.floor(-scaledFactConst / q);
+  return target.constant <= ceilDiv;
+}
+
+/** True when `fact <= 0` implies `target <= 0`, also allowing any positive
+ * `\0len:` or `\0u32:` term in `fact` to be dropped (since lengths and `>>> 0`
+ * values are always non-negative). */
+function linImpliesWithNonNegAtoms(fact: LinExpr, target: LinExpr): boolean {
+  if (linImplies(fact, target)) return true;
+  if (fact.terms.size <= target.terms.size) return false;
+  let hasExtra = false;
+  const reduced = new Map<string, number>();
+  for (const [key, coeff] of fact.terms) {
+    if (target.terms.has(key)) {
+      reduced.set(key, coeff);
+    } else if ((key.startsWith(LEN_PREFIX) || key.startsWith(U32_PREFIX)) && coeff > 0) {
+      hasExtra = true;
+    } else {
+      return false;
+    }
+  }
+  return hasExtra && linImplies({ constant: fact.constant, terms: reduced }, target);
+}
+
+function atomLocalId(key: string): string {
+  if (key.startsWith(LEN_PREFIX)) {
+    const rest = key.slice(LEN_PREFIX.length);
+    if (rest.startsWith(FIELD_RECEIVER_PREFIX)) {
+      const inner = rest.slice(FIELD_RECEIVER_PREFIX.length);
+      const sep = inner.indexOf("\0");
+      return sep >= 0 ? inner.slice(0, sep) : inner;
+    }
+    if (rest.startsWith(GLOBAL_RECEIVER_PREFIX)) return rest.slice(GLOBAL_RECEIVER_PREFIX.length);
+    return rest;
+  }
+  if (key.startsWith(U32_PREFIX)) return key.slice(U32_PREFIX.length);
+  return key;
 }
 
 function linTouchesAny(lin: LinExpr, ids: ReadonlySet<string>): boolean {
   if (ids.size === 0) return false;
   for (const key of lin.terms.keys()) {
-    const localId = key.startsWith(LEN_PREFIX) ? key.slice(LEN_PREFIX.length) : key;
-    if (ids.has(localId)) return true;
+    if (ids.has(atomLocalId(key))) return true;
   }
   return false;
 }
@@ -68,6 +150,18 @@ function linTouchesAny(lin: LinExpr, ids: ReadonlySet<string>): boolean {
 function linShiftConst(lin: LinExpr, delta: number): LinExpr | null {
   const constant = lin.constant + delta;
   return Number.isSafeInteger(constant) ? { constant, terms: lin.terms } : null;
+}
+
+function linReplaceAtom(lin: LinExpr, fromKey: string, toKey: string): LinExpr | null {
+  const coeff = lin.terms.get(fromKey);
+  if (coeff === undefined) return null;
+  const terms = new Map<string, number>(lin.terms);
+  terms.delete(fromKey);
+  const next = (terms.get(toKey) ?? 0) + coeff;
+  if (!Number.isSafeInteger(next)) return null;
+  if (next === 0) terms.delete(toKey);
+  else terms.set(toKey, next);
+  return { constant: lin.constant, terms };
 }
 
 interface Extent {
@@ -96,9 +190,10 @@ export function verifiedBytesBounds(
   ranges: IntegerRanges,
   headersMutable: boolean,
   attested?: ReadonlySet<Node>,
+  pointerBits: 32 | 64 = 64,
 ): ReadonlySet<Node> {
   if (headersMutable) return attested ?? new Set();
-  const local = findBytesBounds(fn, ranges);
+  const local = findBytesBounds(fn, ranges, pointerBits);
   if (!attested?.size) return local;
   if (local.size === 0) return attested;
   return new Set([...local, ...attested]);
@@ -112,30 +207,116 @@ export function verifiedBytesBounds(
  * condition's bound and follow the body in order: increments raise it and
  * comparisons with the length in if conditions narrow it. Indexes are
  * `counter + c` or `L + d - counter`, where L is the receiver's length. */
-export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): ReadonlySet<Node> {
+export function findBytesBounds(
+  fn: IrFunction,
+  ranges: IntegerRanges,
+  pointerBits: 32 | 64 = 64,
+): ReadonlySet<Node> {
   const proved = new Map<Node, boolean>();
-  if (fn.async || fn.generator || !fn.locals.some((local) => local.type.kind === "bytes"))
-    return new Set();
+  if (fn.async || fn.generator) return new Set();
   const locals = new Map(fn.locals.map((l) => [l.id, l]));
   const captured = new Set(
     [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
   );
   const changed = new Set<string>();
   const initializers = new Map<string, IrExpr>();
+  let hasBytesAccess = fn.locals.some((local) => local.type.kind === "bytes");
+  let fnHasOpaqueHeapMutation = false;
+  const writtenFields = new Set<string>();
   everyStmtList(fn.body, {
     expr: (e) => {
       if (e.kind === "assignExpr" || e.kind === "incDec") changed.add(e.localId);
+      else if (e.kind === "bytesIntrinsic") {
+        hasBytesAccess = true;
+        if (e.args.some((a) => a.type.kind === "func" || a.type.kind === "dyn")) {
+          fnHasOpaqueHeapMutation = true;
+        }
+      } else if (
+        e.kind === "libCall" &&
+        (e.fn === "bigint.dataViewGet" ||
+          e.fn === "bigint.bufferRead" ||
+          e.fn === "bigint.dataViewSet" ||
+          e.fn === "bigint.bufferWrite")
+      ) {
+        hasBytesAccess = true;
+      } else if (
+        e.kind === "call" ||
+        e.kind === "virtualCall" ||
+        e.kind === "callValue" ||
+        e.kind === "new" ||
+        e.kind === "newValue" ||
+        e.kind === "ffiCall" ||
+        e.kind === "dynCall" ||
+        e.kind === "dynInvoke" ||
+        e.kind === "dynKeyGet" ||
+        e.kind === "awaitExpr" ||
+        e.kind === "awaitUnionExpr" ||
+        e.kind === "yieldExpr"
+      ) {
+        fnHasOpaqueHeapMutation = true;
+      } else if (e.kind === "arrIntrinsic") {
+        if (e.args.some((a) => a.type.kind === "func" || a.type.kind === "dyn")) {
+          fnHasOpaqueHeapMutation = true;
+        }
+      }
       return true;
     },
     stmt: (s) => {
       if (s.kind === "assign" || s.kind === "forOf") changed.add(s.localId);
       if (s.kind === "varDecl" && s.init) initializers.set(s.localId, s.init);
+      if (s.kind === "bytesSet") hasBytesAccess = true;
+      if (s.kind === "fieldSet") writtenFields.add(s.field);
       return true;
     },
   });
+  if (!hasBytesAccess) return new Set();
   const eligible = (id: string): boolean => {
     const local = locals.get(id);
     return local !== undefined && !local.boxed && !local.tdz && !captured.has(id);
+  };
+  /** Canonical receiver identity for a bytes binding that stays identical
+   * throughout its proven region: an eligible local (following unrebound
+   * aliases such as hoisted field locals), an unwritten global bytes binding
+   * in a call-free function, or an unwritten class field on an unrebound local
+   * in a call-free function. */
+  const receiverKey = (e: IrExpr, seen?: Set<string>): string | null => {
+    if (e.kind === "varRef") {
+      if (eligible(e.localId)) {
+        if (!changed.has(e.localId)) {
+          const init = initializers.get(e.localId);
+          if (init !== undefined && !(seen?.has(e.localId) ?? false)) {
+            if (!(init.kind === "varRef" && changed.has(init.localId))) {
+              const nextSeen = seen ?? new Set<string>();
+              nextSeen.add(e.localId);
+              const aliased = receiverKey(init, nextSeen);
+              if (aliased !== null) return aliased;
+            }
+          }
+        }
+        return e.localId;
+      }
+      if (
+        !locals.has(e.localId) &&
+        e.type.kind === "bytes" &&
+        !changed.has(e.localId) &&
+        !fnHasOpaqueHeapMutation
+      ) {
+        return `${GLOBAL_RECEIVER_PREFIX}${e.localId}`;
+      }
+      return null;
+    }
+    if (
+      e.kind === "fieldGet" &&
+      e.type.kind === "bytes" &&
+      e.obj.kind === "varRef" &&
+      eligible(e.obj.localId) &&
+      !changed.has(e.obj.localId) &&
+      !fnHasOpaqueHeapMutation &&
+      !writtenFields.has(e.field)
+    ) {
+      return `${FIELD_RECEIVER_PREFIX}${e.obj.localId}\0${e.className}\0${e.field}`;
+    }
+    return null;
   };
   const cached = new Map<string, Extent | null>();
   const resolving = new Set<string>();
@@ -493,43 +674,55 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
   function access(node: Node, array: IrExpr, index: IrExpr, active: Bound[], width: number): void {
     const integer = ranges.get(index);
     let safe = false;
-    if (array.kind === "varRef" && eligible(array.localId)) {
-      if (width === 1 && maskedIndexSafe(array.localId, index)) {
-        safe = true;
-      }
-      if (!safe)
-        for (const bound of active) {
-          if (array.localId !== bound.receiver) continue;
-          if (!integer && !affineRange(index, bound)) continue;
-          const offset = affine(index, bound.counter);
-          if (
-            offset !== null &&
-            bound.minimum + offset >= 0 &&
-            bound.offset + offset + width - 1 <= 0
-          ) {
-            safe = true;
-            break;
-          }
-          // counter < L + bound.offset and counter >= bound.minimum put
-          // L + d - counter in [0, L - width].
-          const d = integer ? reversed(index, bound) : null;
-          if (d !== null && bound.offset <= d + 1 && bound.minimum >= d + width) {
-            safe = true;
-            break;
-          }
+    const recvKey = receiverKey(array);
+    if (recvKey !== null) {
+      if (array.kind === "varRef" && eligible(array.localId)) {
+        if (width === 1 && maskedIndexSafe(array.localId, index)) {
+          safe = true;
         }
+        if (!safe)
+          for (const bound of active) {
+            if (array.localId !== bound.receiver) continue;
+            if (!integer && !affineRange(index, bound)) continue;
+            const offset = affine(index, bound.counter);
+            if (
+              offset !== null &&
+              bound.minimum + offset >= 0 &&
+              bound.offset + offset + width - 1 <= 0
+            ) {
+              safe = true;
+              break;
+            }
+            // counter < L + bound.offset and counter >= bound.minimum put
+            // L + d - counter in [0, L - width].
+            const d = integer ? reversed(index, bound) : null;
+            if (d !== null && bound.offset <= d + 1 && bound.minimum >= d + width) {
+              safe = true;
+              break;
+            }
+          }
+      }
       if (!safe && integer != null) {
         // Path-sensitive linear-inequality proof: prove 0 <= index and
         // index + width <= len(array) from dominating branch / loop facts.
-        const idxLin = linFromExpr(index);
-        if (idxLin !== null) {
+        const idxBounds = linBoundsFromExpr(index);
+        if (idxBounds !== null) {
           const writtenInIdx = collectWrittenLocals([], index);
-          if (!writtenInIdx.has(array.localId) && !linTouchesAny(idxLin, writtenInIdx)) {
+          const recvLocal = atomLocalId(`${LEN_PREFIX}${recvKey}`);
+          if (
+            !writtenInIdx.has(recvLocal) &&
+            !linTouchesAny(idxBounds.lower, writtenInIdx) &&
+            !linTouchesAny(idxBounds.upper, writtenInIdx)
+          ) {
             const facts = collectActiveLinFacts(active);
-            const lenAtom = linAtom(`${LEN_PREFIX}${array.localId}`);
-            const end = linShiftConst(idxLin, width);
+            const lenAtom = linAtom(`${LEN_PREFIX}${recvKey}`);
+            const end = linShiftConst(idxBounds.upper, width);
             const fits = end ? linAdd(end, lenAtom, -1) : null;
-            if (fits && proveNonNegative(index, idxLin, facts) && proveNonPositive(fits, facts)) {
+            if (
+              fits &&
+              proveNonNegative(index, idxBounds.lower, facts) &&
+              proveNonPositive(fits, facts)
+            ) {
               safe = true;
             }
           }
@@ -551,33 +744,81 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
     return undefined;
   }
 
-  function linFromExpr(e: IrExpr): LinExpr | null {
+  function safeShiftAmount(e: IrExpr): number | null {
+    if (e.kind !== "numLit" || !Number.isSafeInteger(e.value)) return null;
+    const s = (e.value >>> 0) & 31;
+    return s <= 30 ? s : null;
+  }
+
+  function nonWrappingLeftShiftFactor(left: IrExpr, shiftExpr: IrExpr): number | null {
+    const s = safeShiftAmount(shiftExpr);
+    if (s === null) return null;
+    const r = ranges.get(left);
+    if (!withinInt32(r)) return null;
+    const factor = 2 ** s;
+    return r!.min * factor >= -2147483648 && r!.max * factor <= 2147483647 ? factor : null;
+  }
+
+  function linFromExpr(e: IrExpr, assumeIntegerLocals?: ReadonlySet<string>): LinExpr | null {
     if (e.kind === "numLit") {
       return Number.isSafeInteger(e.value) && !Object.is(e.value, -0) ? linConst(e.value) : null;
     }
     if (
       e.kind === "bytesIntrinsic" &&
-      (e.method === "length" ||
-        (e.method === "byteLength" &&
-          e.receiver.type.kind === "bytes" &&
-          (e.receiver.type.elem === "u8" || e.receiver.type.elem === "u8c"))) &&
-      e.receiver.kind === "varRef" &&
-      eligible(e.receiver.localId)
+      (e.method === "length" || e.method === "byteLength") &&
+      e.receiver.type.kind === "bytes"
     ) {
-      return linAtom(`${LEN_PREFIX}${e.receiver.localId}`);
+      const key = receiverKey(e.receiver);
+      if (key !== null) {
+        const atom = linAtom(`${LEN_PREFIX}${key}`);
+        if (e.method === "length") return atom;
+        const elemSize = BYTES_ELEMENT_SIZE[e.receiver.type.elem];
+        return elemSize === 1 ? atom : linScale(atom, elemSize);
+      }
     }
-    if (e.kind === "varRef" && eligible(e.localId) && ranges.get(e) != null) {
+    if (
+      e.kind === "varRef" &&
+      eligible(e.localId) &&
+      (ranges.get(e) != null || assumeIntegerLocals?.has(e.localId) === true)
+    ) {
       return lookupDef(e.localId) ?? linAtom(e.localId);
     }
     if (e.kind === "unary" && e.op === "-" && ranges.get(e) != null) {
-      const inner = linFromExpr(e.operand);
+      const inner = linFromExpr(e.operand, assumeIntegerLocals);
       return inner ? linNeg(inner) : null;
     }
     if (e.kind === "bin" && (e.op === "+" || e.op === "-") && ranges.get(e) != null) {
-      const left = linFromExpr(e.left);
+      const left = linFromExpr(e.left, assumeIntegerLocals);
       if (!left) return null;
-      const right = linFromExpr(e.right);
+      const right = linFromExpr(e.right, assumeIntegerLocals);
       return right ? linAdd(left, right, e.op === "+" ? 1 : -1) : null;
+    }
+    if (e.kind === "bin" && e.op === "*" && ranges.get(e) != null) {
+      if (
+        e.right.kind === "numLit" &&
+        Number.isSafeInteger(e.right.value) &&
+        !Object.is(e.right.value, -0) &&
+        Math.abs(e.right.value) <= 0x10000000
+      ) {
+        const left = linFromExpr(e.left);
+        return left ? linScale(left, e.right.value) : null;
+      }
+      if (
+        e.left.kind === "numLit" &&
+        Number.isSafeInteger(e.left.value) &&
+        !Object.is(e.left.value, -0) &&
+        Math.abs(e.left.value) <= 0x10000000
+      ) {
+        const right = linFromExpr(e.right);
+        return right ? linScale(right, e.left.value) : null;
+      }
+    }
+    if (e.kind === "bin" && e.op === "<<") {
+      const factor = nonWrappingLeftShiftFactor(e.left, e.right);
+      if (factor !== null) {
+        const left = linFromExpr(e.left);
+        return left ? linScale(left, factor) : null;
+      }
     }
     if (e.kind === "bin" && e.op === "|") {
       if (e.right.kind === "numLit" && e.right.value === 0 && withinInt32(ranges.get(e.left))) {
@@ -587,13 +828,200 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
         return linFromExpr(e.right);
       }
     }
+    if (e.kind === "bin" && e.op === ">>>" && e.right.kind === "numLit" && e.right.value === 0) {
+      if (withinUint32(ranges.get(e.left))) return linFromExpr(e.left);
+      if (e.left.kind === "varRef" && eligible(e.left.localId)) {
+        return linAtom(`${U32_PREFIX}${e.left.localId}`);
+      }
+    }
     return null;
   }
 
-  function linFactsFromCond(cond: IrExpr): { thenFacts: LinExpr[]; elseFacts: LinExpr[] } {
+  /** Linear lower/upper envelope `{ lower, upper }` where `lower <= e <= upper`.
+   * Exact linear expressions yield `lower === upper`; bounded non-linear terms
+   * (such as `slot & 63` or `k % 8`) collapse to their constant range bounds. */
+  function linBoundsFromExpr(e: IrExpr): { lower: LinExpr; upper: LinExpr } | null {
+    const exact = linFromExpr(e);
+    if (exact !== null) return { lower: exact, upper: exact };
+    if (e.kind === "bin" && (e.op === "+" || e.op === "-") && ranges.get(e) != null) {
+      const left = linBoundsFromExpr(e.left);
+      const right = left ? linBoundsFromExpr(e.right) : null;
+      if (left && right) {
+        const lower =
+          e.op === "+" ? linAdd(left.lower, right.lower, 1) : linAdd(left.lower, right.upper, -1);
+        const upper =
+          e.op === "+" ? linAdd(left.upper, right.upper, 1) : linAdd(left.upper, right.lower, -1);
+        if (lower && upper) return { lower, upper };
+      }
+    }
+    if (e.kind === "bin" && e.op === "*" && ranges.get(e) != null) {
+      const literal =
+        e.right.kind === "numLit" &&
+        Number.isSafeInteger(e.right.value) &&
+        e.right.value > 0 &&
+        e.right.value <= 0x10000000
+          ? { factor: e.right.value, other: e.left }
+          : e.left.kind === "numLit" &&
+              Number.isSafeInteger(e.left.value) &&
+              e.left.value > 0 &&
+              e.left.value <= 0x10000000
+            ? { factor: e.left.value, other: e.right }
+            : null;
+      if (literal !== null) {
+        const inner = linBoundsFromExpr(literal.other);
+        if (inner) {
+          const lower = linScale(inner.lower, literal.factor);
+          const upper = linScale(inner.upper, literal.factor);
+          if (lower && upper) return { lower, upper };
+        }
+      }
+    }
+    if (e.kind === "bin" && e.op === "<<") {
+      const factor = nonWrappingLeftShiftFactor(e.left, e.right);
+      if (factor !== null) {
+        const inner = linBoundsFromExpr(e.left);
+        if (inner) {
+          const lower = linScale(inner.lower, factor);
+          const upper = linScale(inner.upper, factor);
+          if (lower && upper) return { lower, upper };
+        }
+      }
+    }
+    const r = ranges.get(e);
+    if (r != null && Number.isSafeInteger(r.min) && Number.isSafeInteger(r.max)) {
+      return { lower: linConst(r.min), upper: linConst(r.max) };
+    }
+    return null;
+  }
+
+  /** True when `rhs` is guaranteed `<= 2^31 - 1` (so any negative signed int32
+   * fails `(idx >>> 0) + c <= rhs` because `idx >>> 0 >= 2^31`). */
+  function maxBoundBelowSignBit(rhs: IrExpr, strict: boolean): boolean {
+    const limit = strict ? 2147483648 : 2147483647;
+    const r = ranges.get(rhs);
+    if (r != null && r.max <= limit) return true;
+    if (
+      pointerBits === 32 &&
+      rhs.kind === "bytesIntrinsic" &&
+      rhs.method === "length" &&
+      rhs.receiver.type.kind === "bytes" &&
+      BYTES_ELEMENT_SIZE[rhs.receiver.type.elem] >= 2
+    ) {
+      // On 32-bit targets a typed array of >=2-byte elements has at most 2^31-1 elements.
+      return true;
+    }
+    return false;
+  }
+
+  /** When a comparison proves `(x >>> 0) + c <= rhs` (with `c >= 0`) and `rhs`
+   * stays below `2^31`, any negative signed int32 `x` would wrap to `>= 2^31`
+   * and fail the check; so the branch also proves `0 <= x` and `x + c <= rhs`. */
+  function addUnsignedInt32Facts(
+    lhsExpr: IrExpr,
+    rhsExpr: IrExpr,
+    fact: LinExpr,
+    strict: boolean,
+    out: LinExpr[],
+  ): void {
+    if (!maxBoundBelowSignBit(rhsExpr, strict)) return;
+    // Only handle a single `+1 * u32(id)` on the left side with non-negative offset.
+    let u32Key: string | null = null;
+    for (const [key, coeff] of fact.terms) {
+      if (!key.startsWith(U32_PREFIX)) continue;
+      if (coeff !== 1 || u32Key !== null) return;
+      u32Key = key;
+    }
+    if (u32Key === null) return;
+    const localId = u32Key.slice(U32_PREFIX.length);
+    // Find the varRef inside lhsExpr to check its int32 range.
+    let int32Ok = false;
+    const scan = (n: IrExpr): boolean => {
+      if (n.kind === "varRef" && n.localId === localId) {
+        if (withinInt32(ranges.get(n))) int32Ok = true;
+      }
+      return everyExprChild(n, scan, () => true);
+    };
+    scan(lhsExpr);
+    if (!int32Ok) return;
+    // Constant in `fact` is `c + (strict ? 1 : 0)`; ensure `c >= 0` (i.e. fact.constant >= (strict ? 1 : 0)).
+    // Also ensure no other negative-valued local term could offset `u32(id)` downward.
+    const lhsLin = linFromExpr(lhsExpr);
+    if (!lhsLin || lhsLin.terms.size !== 1 || lhsLin.constant < 0) return;
+    const replaced = linReplaceAtom(fact, u32Key, localId);
+    if (replaced !== null) {
+      out.push({ constant: 0, terms: new Map([[localId, -1]]) });
+      out.push(replaced);
+    }
+  }
+
+  /** Record inequality facts implied by initializing `id = init` when `init`
+   * has no exact linear equality (shifts/floor division of non-negative values,
+   * `Math.min`, or tight integer ranges like `slot & 63`). */
+  function recordInitInequalities(
+    id: string,
+    init: IrExpr,
+    linScope: LinExpr[],
+    active: Bound[],
+  ): void {
+    if (!eligible(id)) return;
+    const idAtom = linAtom(id);
+    const selfSet = new Set([id]);
+    const recordUpperFromExpr = (expr: IrExpr): void => {
+      // `id <= x >> s` / `id <= x >>> s` with `0 <= s <= 30` and `x >= 0`:
+      // For every integer `x >= 0`, `ToInt32(x) <= x` and `ToUint32(x) <= x`, so
+      // `(1 << s) * (x >> s) <= x` and `(1 << s) * (x >>> s) <= x` unconditionally.
+      if (expr.kind === "bin" && (expr.op === ">>" || expr.op === ">>>")) {
+        const s = safeShiftAmount(expr.right);
+        if (s !== null) {
+          const xLin = linFromExpr(expr.left);
+          if (xLin !== null && !linTouchesAny(xLin, selfSet)) {
+            const facts = collectActiveLinFacts(active);
+            if (proveNonNegative(expr.left, xLin, facts)) {
+              const scaled = linScale(idAtom, 2 ** s);
+              const upper = scaled ? linAdd(scaled, xLin, -1) : null;
+              if (upper !== null) linScope.push(upper);
+            }
+          }
+        }
+        return;
+      }
+      const quotient = floorPowerOfTwoQuotient(expr);
+      if (quotient !== null && quotient.shift <= 30) {
+        const xLin = linFromExpr(quotient.dividend);
+        if (xLin !== null && !linTouchesAny(xLin, selfSet)) {
+          const scaled = linScale(idAtom, 2 ** quotient.shift);
+          const upper = scaled ? linAdd(scaled, xLin, -1) : null;
+          if (upper !== null) linScope.push(upper);
+        }
+        return;
+      }
+      const aLin = linFromExpr(expr);
+      if (aLin !== null && !linTouchesAny(aLin, selfSet)) {
+        const upper = linAdd(idAtom, aLin, -1);
+        if (upper !== null) linScope.push(upper);
+      }
+    };
+    if (init.kind === "libCall" && init.fn === "math.min") {
+      for (const arg of init.args) recordUpperFromExpr(arg);
+    } else {
+      recordUpperFromExpr(init);
+    }
+    const r = ranges.get(init);
+    if (r != null && Number.isSafeInteger(r.min) && Number.isSafeInteger(r.max)) {
+      const lower = linShiftConst(linNeg(idAtom)!, r.min);
+      const upper = linShiftConst(idAtom, -r.max);
+      if (lower !== null) linScope.push(lower);
+      if (upper !== null) linScope.push(upper);
+    }
+  }
+
+  function linFactsFromCond(
+    cond: IrExpr,
+    assumeIntegerOnTrue?: ReadonlySet<string>,
+  ): { thenFacts: LinExpr[]; elseFacts: LinExpr[] } {
     if (cond.kind === "logical" && cond.op === "&&") {
-      const l = linFactsFromCond(cond.left);
-      const r = linFactsFromCond(cond.right);
+      const l = linFactsFromCond(cond.left, assumeIntegerOnTrue);
+      const r = linFactsFromCond(cond.right, assumeIntegerOnTrue);
       return { thenFacts: [...l.thenFacts, ...r.thenFacts], elseFacts: [] };
     }
     if (cond.kind === "logical" && cond.op === "||") {
@@ -606,27 +1034,51 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       return { thenFacts: inner.elseFacts, elseFacts: inner.thenFacts };
     }
     if (cond.kind !== "bin") return { thenFacts: [], elseFacts: [] };
-    const ll = linFromExpr(cond.left);
-    const lr = ll ? linFromExpr(cond.right) : null;
+    let ll = linFromExpr(cond.left);
+    let lr = ll ? linFromExpr(cond.right) : null;
+    let thenOnly = false;
+    if ((!ll || !lr) && assumeIntegerOnTrue !== undefined && assumeIntegerOnTrue.size > 0) {
+      ll = linFromExpr(cond.left, assumeIntegerOnTrue);
+      lr = ll ? linFromExpr(cond.right, assumeIntegerOnTrue) : null;
+      thenOnly = true;
+    }
     if (!ll || !lr) return { thenFacts: [], elseFacts: [] };
     const lMinusR = linAdd(ll, lr, -1);
     const rMinusL = linAdd(lr, ll, -1);
     if (!lMinusR || !rMinusL) return { thenFacts: [], elseFacts: [] };
     const lLtR = linShiftConst(lMinusR, 1);
     const rLtL = linShiftConst(rMinusL, 1);
+    const thenFacts: LinExpr[] = [];
+    const elseFacts: LinExpr[] = [];
     switch (cond.op) {
       case "<":
-        return { thenFacts: lLtR ? [lLtR] : [], elseFacts: [rMinusL] };
+        if (lLtR) {
+          thenFacts.push(lLtR);
+          addUnsignedInt32Facts(cond.left, cond.right, lLtR, true, thenFacts);
+        }
+        if (!thenOnly) elseFacts.push(rMinusL);
+        return { thenFacts, elseFacts };
       case "<=":
-        return { thenFacts: [lMinusR], elseFacts: rLtL ? [rLtL] : [] };
+        thenFacts.push(lMinusR);
+        addUnsignedInt32Facts(cond.left, cond.right, lMinusR, false, thenFacts);
+        if (!thenOnly && rLtL) elseFacts.push(rLtL);
+        return { thenFacts, elseFacts };
       case ">":
-        return { thenFacts: rLtL ? [rLtL] : [], elseFacts: [lMinusR] };
+        if (rLtL) {
+          thenFacts.push(rLtL);
+          addUnsignedInt32Facts(cond.right, cond.left, rLtL, true, thenFacts);
+        }
+        if (!thenOnly) elseFacts.push(lMinusR);
+        return { thenFacts, elseFacts };
       case ">=":
-        return { thenFacts: [rMinusL], elseFacts: lLtR ? [lLtR] : [] };
+        thenFacts.push(rMinusL);
+        addUnsignedInt32Facts(cond.right, cond.left, rMinusL, false, thenFacts);
+        if (!thenOnly && lLtR) elseFacts.push(lLtR);
+        return { thenFacts, elseFacts };
       case "===":
         return { thenFacts: [lMinusR, rMinusL], elseFacts: [] };
       case "!==":
-        return { thenFacts: [], elseFacts: [lMinusR, rMinusL] };
+        return { thenFacts: [], elseFacts: thenOnly ? [] : [lMinusR, rMinusL] };
       default:
         return { thenFacts: [], elseFacts: [] };
     }
@@ -706,31 +1158,78 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
     return facts;
   }
 
-  function proveNonPositive(target: LinExpr, facts: readonly LinExpr[]): boolean {
+  function proveNonPositiveDirect(target: LinExpr, facts: readonly LinExpr[]): boolean {
     if (target.terms.size === 0) return target.constant <= 0;
-    // Any typed-array length is non-negative: -len(r) + c <= 0 for c <= 0.
-    if (target.terms.size === 1) {
+    // Any typed-array length or `>>> 0` projection is non-negative.
+    if (target.constant <= 0) {
+      let allNonNeg = true;
       for (const [key, coeff] of target.terms) {
-        if (key.startsWith(LEN_PREFIX) && coeff < 0 && target.constant <= 0) return true;
+        if (!((key.startsWith(LEN_PREFIX) || key.startsWith(U32_PREFIX)) && coeff < 0)) {
+          allNonNeg = false;
+          break;
+        }
       }
+      if (allNonNeg) return true;
     }
     for (let i = 0; i < facts.length; i++) {
-      const f = facts[i]!;
-      if (linSameTerms(f, target) && target.constant <= f.constant) return true;
+      if (linImpliesWithNonNegAtoms(facts[i]!, target)) return true;
     }
-    // Single-step linear combination of two active facts (transitivity / cancellation).
+    // Single-step Fourier-Motzkin / positive-scaled combination of two facts.
     for (let i = 0; i < facts.length; i++) {
       const f1 = facts[i]!;
       for (let j = i + 1; j < facts.length; j++) {
-        const sum = linAdd(f1, facts[j]!, 1);
-        if (sum && linSameTerms(sum, target) && target.constant <= sum.constant) return true;
+        const f2 = facts[j]!;
+        const sum = linAdd(f1, f2, 1);
+        if (sum && linImpliesWithNonNegAtoms(sum, target)) return true;
+        // Positive-scaled elimination of any shared variable with opposite signs
+        // (e.g. `i + 4 <= n` combined with `8 * n <= len` => `8 * i + 32 <= len`,
+        // or `idx + 1 <= cap` combined with `64 * cap <= len` => `64 * idx + 64 <= len`).
+        for (const [key, c1] of f1.terms) {
+          const c2 = f2.terms.get(key);
+          if (c2 === undefined || c1 > 0 === c2 > 0) continue;
+          const a = Math.abs(c1);
+          const b = Math.abs(c2);
+          const g = linGcd(a, b);
+          const m1 = b / g;
+          const m2 = a / g;
+          if (m1 === 1 && m2 === 1) continue;
+          const s1 = linScale(f1, m1);
+          const s2 = s1 ? linScale(f2, m2) : null;
+          const comb = s1 && s2 ? linAdd(s1, s2, 1) : null;
+          if (comb && linImpliesWithNonNegAtoms(comb, target)) return true;
+        }
       }
-      // Also allow combining one fact with implicit `-len(r) <= 0`.
-      for (const [key, coeff] of f1.terms) {
-        if (!key.startsWith(LEN_PREFIX) || coeff <= 0) continue;
-        const reduced = linAdd(f1, { constant: 0, terms: new Map([[key, -1]]) }, 1);
-        if (reduced && linSameTerms(reduced, target) && target.constant <= reduced.constant)
+    }
+    return false;
+  }
+
+  function proveNonPositive(target: LinExpr, facts: readonly LinExpr[]): boolean {
+    if (proveNonPositiveDirect(target, facts)) return true;
+    // Also allow one elimination against any constant single-variable bound
+    // fact (e.g., `s - 63 <= 0` from `const s = slot & 63` in `64*idx + s + 1 <= len`).
+    for (let i = 0; i < facts.length; i++) {
+      const f = facts[i]!;
+      if (f.terms.size !== 1) continue;
+      for (const [key, fc] of f.terms) {
+        const tc = target.terms.get(key);
+        if (tc === undefined || tc > 0 !== fc > 0) continue;
+        // `fc * key + f.constant <= 0` => `tc * key <= -(tc / fc) * f.constant`
+        // Bound `target` by replacing `tc * key` with that constant upper bound.
+        const g = linGcd(tc, fc);
+        const p = Math.abs(tc) / g;
+        const q = Math.abs(fc) / g;
+        if (q !== 1) continue;
+        const delta = -f.constant * p;
+        if (!Number.isSafeInteger(delta)) continue;
+        const nextTerms = new Map<string, number>(target.terms);
+        nextTerms.delete(key);
+        const boundedConst = target.constant + delta;
+        if (
+          Number.isSafeInteger(boundedConst) &&
+          proveNonPositiveDirect({ constant: boundedConst, terms: nextTerms }, facts)
+        ) {
           return true;
+        }
       }
     }
     return false;
@@ -936,6 +1435,8 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
           invalidateLin(collectWrittenLocals([s]));
           if (initLin !== null && !linTouchesAny(initLin, new Set([s.localId]))) {
             defScope.set(s.localId, initLin);
+          } else {
+            recordInitInequalities(s.localId, s.init, linScope, current);
           }
         } else if (writes(s, bound.counter)) {
           stmt(s, active);
@@ -1011,6 +1512,8 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
           invalidateLin(collectWrittenLocals([s]));
           if (initLin !== null && !linTouchesAny(initLin, new Set([s.localId]))) {
             defScope.set(s.localId, initLin);
+          } else {
+            recordInitInequalities(s.localId, s.init, linScope, active);
           }
           continue;
         }
@@ -1024,13 +1527,112 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       nonEmptyStack.pop();
     }
   }
+  /** Locals in `written` that `stmts` (plus optional `update`) only ever modify
+   * via positive constant increments (`x = x + c` or `x++` with `c > 0`), and
+   * never inside `cond`. Lower bounds `-x + k <= 0` on such locals survive
+   * across loop iterations. */
+  function monotonicPositiveLocals(
+    written: ReadonlySet<string>,
+    stmts: IrStmt[],
+    cond?: IrExpr,
+    update?: IrStmt | null,
+  ): Set<string> {
+    const mono = new Set<string>();
+    const condWrites = cond ? collectWrittenLocals([], cond) : new Set<string>();
+    const all = update ? [...stmts, update] : stmts;
+    for (const id of written) {
+      if (!eligible(id) || condWrites.has(id)) continue;
+      const ok = everyStmtList(all, {
+        expr: (e) => {
+          if (e.kind === "assignExpr" && e.localId === id) return false;
+          if (e.kind === "incDec" && e.localId === id) return e.op === "+";
+          return true;
+        },
+        stmt: (child) => {
+          if (child.kind === "assign" && child.localId === id) return increment(child, id) !== null;
+          if (child.kind === "varDecl" || child.kind === "forOf") return child.localId !== id;
+          return child.kind !== "tryCatch" || child.catchLocalId !== id;
+        },
+      });
+      if (ok) mono.add(id);
+    }
+    return mono;
+  }
+
+  /** Like `invalidateLin`, but preserves single-variable lower-bound facts
+   * `-x + c <= 0` for locals in `monoPositive` that only increase in the loop. */
+  function invalidateLoopLin(
+    written: ReadonlySet<string>,
+    monoPositive: ReadonlySet<string>,
+  ): void {
+    if (written.size === 0) return;
+    for (let i = 0; i < linFactStack.length; i++) {
+      const list = linFactStack[i]!;
+      let write = 0;
+      for (let j = 0; j < list.length; j++) {
+        const f = list[j]!;
+        if (!linTouchesAny(f, written)) {
+          list[write++] = f;
+          continue;
+        }
+        // Preserve `-x + c <= 0` (i.e. `x >= c`) when `x` is monotonically increasing.
+        if (f.terms.size === 1) {
+          let keep = false;
+          for (const [key, coeff] of f.terms) {
+            if (!key.startsWith("\0") && coeff < 0 && monoPositive.has(key)) keep = true;
+          }
+          if (keep) list[write++] = f;
+        }
+      }
+      list.length = write;
+    }
+    for (let i = 0; i < linDefStack.length; i++) {
+      const map = linDefStack[i]!;
+      for (const [id, def] of map) {
+        if (written.has(id) || linTouchesAny(def, written)) map.delete(id);
+      }
+    }
+  }
+
   function stmt(s: IrStmt, active: Bound[]): boolean {
     if (s.kind === "bytesSet") access(s, s.arr, s.index, active, 1);
     if (s.kind === "while") {
       const loopWrites = collectWrittenLocals(s.body, s.cond);
-      invalidateLin(loopWrites);
+      const mono = monotonicPositiveLocals(loopWrites, s.body, s.cond);
+      invalidateLoopLin(loopWrites, mono);
       expr(s.cond, active);
-      const { thenFacts } = linFactsFromCond(s.cond);
+      // Locals proven exact integers by `integer-ranges.ts` on entry to `s.body`
+      // (before any statement in `s.body` writes them) are exact integers whenever
+      // `s.cond` evaluates to true (e.g. integer-or-NaN arena hop indices).
+      const bodyEntryIntegers = new Set<string>();
+      const writtenBeforeRead = new Set<string>();
+      for (const bodyStmt of s.body) {
+        const w = collectWrittenLocals([bodyStmt]);
+        const scanReads = (e: IrExpr): boolean => {
+          if (e.kind === "varRef" && !writtenBeforeRead.has(e.localId) && ranges.get(e) != null) {
+            bodyEntryIntegers.add(e.localId);
+          }
+          return true;
+        };
+        if (bodyStmt.kind === "varDecl" && bodyStmt.init !== null) {
+          everyExprChild(bodyStmt.init, scanReads, () => true);
+          scanReads(bodyStmt.init);
+        } else if (bodyStmt.kind === "assign") {
+          everyExprChild(bodyStmt.value, scanReads, () => true);
+          scanReads(bodyStmt.value);
+        } else if (bodyStmt.kind === "exprStmt") {
+          everyExprChild(bodyStmt.expr, scanReads, () => true);
+          scanReads(bodyStmt.expr);
+        }
+        for (const id of w) writtenBeforeRead.add(id);
+        if (
+          bodyStmt.kind !== "varDecl" &&
+          bodyStmt.kind !== "assign" &&
+          bodyStmt.kind !== "exprStmt"
+        )
+          break;
+      }
+      const { thenFacts } = linFactsFromCond(s.cond, bodyEntryIntegers);
       const bound = whileBound(s);
       linFactStack.push([...thenFacts]);
       try {
@@ -1042,18 +1644,38 @@ export function findBytesBounds(fn: IrFunction, ranges: IntegerRanges): Readonly
       }
     }
     if (s.kind === "for") {
-      if (s.init) stmt(s.init, active);
+      const initFacts: LinExpr[] = [];
+      if (s.init) {
+        stmt(s.init, active);
+        if (s.init.kind === "varDecl" && s.init.init !== null && eligible(s.init.localId)) {
+          const initRange = ranges.get(s.init.init);
+          if (initRange != null && Number.isSafeInteger(initRange.min)) {
+            const lower = linShiftConst(
+              { constant: 0, terms: new Map([[s.init.localId, -1]]) },
+              initRange.min,
+            );
+            if (lower !== null) initFacts.push(lower);
+          }
+        }
+      }
       const loopWrites = collectWrittenLocals(
         s.update ? [...s.body, s.update] : s.body,
         s.cond ?? undefined,
       );
-      invalidateLin(loopWrites);
+      const mono = monotonicPositiveLocals(loopWrites, s.body, s.cond ?? undefined, s.update);
+      invalidateLoopLin(loopWrites, mono);
       if (s.cond) expr(s.cond, active);
       if (s.update) stmt(s.update, active);
       const thenFacts: LinExpr[] = s.cond ? linFactsFromCond(s.cond).thenFacts : [];
+      const preservedInit = initFacts.filter((f) => {
+        for (const [key, coeff] of f.terms) {
+          if (!key.startsWith("\0") && coeff < 0 && mono.has(key)) return true;
+        }
+        return false;
+      });
       const bound = loopBound(s);
       const body = bound ? [...active, bound] : active;
-      linFactStack.push([...thenFacts]);
+      linFactStack.push([...preservedInit, ...thenFacts]);
       try {
         return stmtList(s.body, body);
       } finally {

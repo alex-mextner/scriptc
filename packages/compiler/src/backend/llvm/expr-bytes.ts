@@ -1360,9 +1360,24 @@ export function emitBytesIntrinsic(
     }
     const t = B.tmp();
     B.line(`${t} = call ${retTy} @${sym}(${argText})`);
-    const out = owned ? host.own({ name: t, type: e.type }) : { name: t, type: e.type };
-    if (fallible) host.emitPendingCheck();
-    return out;
+    if (fallible) {
+      if (owned && retTy === "ptr") {
+        if (
+          host.wasmFreestanding &&
+          ((!mayThrow && host.mod.bytesViewsRegistry !== true) || sym === "scr_bytes_new")
+        ) {
+          return host.ownFallible({ name: t, type: e.type });
+        }
+        if (!host.mod.workers) {
+          host.emitPendingCheck();
+          return host.own({ name: t, type: e.type });
+        }
+      }
+      const out = owned ? host.own({ name: t, type: e.type }) : { name: t, type: e.type };
+      host.emitPendingCheck();
+      return out;
+    }
+    return owned ? host.own({ name: t, type: e.type }) : { name: t, type: e.type };
   };
   if (
     e.method === "readNum" ||

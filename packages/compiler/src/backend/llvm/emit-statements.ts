@@ -310,13 +310,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
             : boxNewCall(emitter.shapeHost, b.type);
         const box = B.tmp();
         B.line(`${box} = ${boxNew} ; let ${b.local!.name} (boxed)`);
+        if (emitter.wasmFreestanding) emitter.emitNullCheck(box);
         B.line(`store ptr ${box}, ptr ${b.slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({
           slot: b.slot,
           type: b.type,
           boxed: true,
         });
-        if (emitter.wasmFreestanding) emitter.emitPendingCheck();
         if (s.init === null) {
           // An empty TDZ box whose payload can legitimately be NULL
           // starts at its distinct sentinel (tdzEmptySentinel).
@@ -2229,6 +2229,16 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
     }
   }
   const frame = emitter.frames.pop()!;
+  if (s.kind === "varDecl" && s.init !== null && !B.isTerminated()) {
+    const local = emitter.currentLocals.get(s.localId);
+    if (
+      local !== undefined &&
+      local.boxed !== true &&
+      (local.type.kind === "bytes" || local.type.kind === "object")
+    ) {
+      emitter.noteInitializedRefLocal(s.localId);
+    }
+  }
   // return/throw already released their frames on the jump path; the
   // fall-through releases after them would be dead double-release code.
   if (

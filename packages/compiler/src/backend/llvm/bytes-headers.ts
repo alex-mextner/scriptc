@@ -45,17 +45,18 @@ function hoistFieldHeaders(
   const rw = emitter.referenceWrites;
   if (fieldRefs.size === 0 || rw === null || emitter.inConstructor) return fields;
   const writes = typeof scope === "string" ? rw.summary(scope) : rw.stmt(scope);
+  const loopScope = typeof scope !== "string";
   for (const [key, ref] of fieldRefs) {
     if (ref.obj.kind !== "varRef") continue;
     const id = ref.obj.localId;
     if (rebound.has(id)) continue;
-    if (!emitter.currentCheckFree && !emitter.constructionOnlyField(ref)) continue;
+    if (!loopScope && !emitter.currentCheckFree && !emitter.constructionOnlyField(ref)) continue;
     if (rw.conflicts([rw.fieldKey(ref.className, ref.field)], writes)) continue;
     const objLocal = emitter.currentLocals.get(id);
     if (objLocal === undefined || objLocal.boxed === true || objLocal.type.kind !== "object") {
       continue;
     }
-    if (objLocal.mutable && !parameters.has(id)) continue;
+    if (objLocal.mutable && !parameters.has(id) && !emitter.isInitializedRefLocal(id)) continue;
     const B = emitter.B;
     const obj = B.tmp();
     B.line(`${obj} = load ptr, ptr ${emitter.binding(id).slot}${emitter.slotAlias(id)}`);
@@ -134,7 +135,7 @@ export function emitLoopBytesHeaders(
     const local = emitter.currentLocals.get(id);
     if (local !== undefined) {
       if (local.boxed === true || local.tdz === true || local.type.kind !== "bytes") continue;
-      if (local.mutable && !parameters.has(id)) continue;
+      if (local.mutable && !parameters.has(id) && !emitter.isInitializedRefLocal(id)) continue;
       if (emitter.integerLoopBindings.has(id) || emitter.int32Locals.has(id)) continue;
     } else {
       const global = emitter.mod.globals?.find((g) => g.id === id);

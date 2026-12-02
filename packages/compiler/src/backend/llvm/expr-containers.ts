@@ -151,6 +151,7 @@ export function emitArrayValues(
   values: LlValue[],
   prepend = false,
   sharedBuffer?: string,
+  preallocated = false,
 ): string {
   const B = host.B;
   if (acc === "ref") values.forEach((value) => host.toHeap(value));
@@ -204,7 +205,7 @@ export function emitArrayValues(
     B.line(
       `${result} = call double @${helper}(ptr ${arr}, ${host.sizeType} ${count}, ptr ${buffer})`,
     );
-    if (host.wasmFreestanding) host.emitPendingCheck();
+    if (host.wasmFreestanding && !(preallocated && !prepend)) host.emitPendingCheck();
   }
   return result;
 }
@@ -1571,8 +1572,7 @@ export function emitMapNew(host: LlvmEmitterContext, e: IrExpr & { kind: "mapNew
   const value = e.type.value;
   const kAcc = collectionKeyAccess(host.shapeHost, e.type.key);
   const m = newCollection(host, e.type.key, value);
-  const out = host.own({ name: m, type: e.type });
-  if (host.wasmFreestanding) host.emitPendingCheck();
+  const out = host.ownFallible({ name: m, type: e.type });
   // Seeded construction: set() each pair in source order — a repeated
   // key overwrites (the runtime releases the old value).
   const vAcc = elemAccess(value);
@@ -2059,8 +2059,7 @@ export function emitSetNew(host: LlvmEmitterContext, e: IrExpr & { kind: "setNew
     throw new InternalCompilerError("llvm emitter bug: setNew of non-set type");
   const B = host.B;
   const s = newCollection(host, e.type.elem, { kind: "f64" });
-  const out = host.own({ name: s, type: e.type });
-  if (host.wasmFreestanding) host.emitPendingCheck();
+  const out = host.ownFallible({ name: s, type: e.type });
   if (e.seed) {
     // Seeded construction (`new Set(values)`): one borrowed T[] whose
     // elements add() in order (duplicates keep first insertion position).

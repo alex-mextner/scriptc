@@ -1066,17 +1066,13 @@ export function emitStringExpr(
         host.declare(`declare ptr @scr_str_concat_f64(ptr, double)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${x.name})`);
-        const out = host.own({ name: t, type: e.type });
-        if (host.wasmFreestanding) host.emitPendingCheck();
-        return out;
+        return host.ownFallible({ name: t, type: e.type });
       }
       const [r] = emitStringInputs(host, [e.right]);
       host.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_str_concat(ptr ${l.name}, ptr ${r!.name})`);
-      const out = host.own({ name: t, type: e.type });
-      if (host.wasmFreestanding) host.emitPendingCheck();
-      return out;
+      return host.ownFallible({ name: t, type: e.type });
     }
     case "strEq": {
       // `s.charAt(i) === "c"` (and `s[i]`, which lowers to charAt) for a
@@ -1253,9 +1249,7 @@ export function emitStringExpr(
       } else {
         throw new LlvmUnsupportedError(`toString:${v.type.kind}`, e.loc);
       }
-      const out = host.own({ name: t, type: e.type });
-      if (host.wasmFreestanding) host.emitPendingCheck();
-      return out;
+      return host.ownFallible({ name: t, type: e.type });
     }
     case "strIntrinsic":
       return host.emitStrIntrinsic(e);
@@ -1266,9 +1260,7 @@ export function emitStringExpr(
       host.declare("declare ptr @scr_regex_literal(ptr)");
       const value = B.tmp();
       B.line(`${value} = call ptr @scr_regex_literal(ptr ${template})`);
-      const out = host.own({ name: value, type: e.type });
-      if (host.wasmFreestanding) host.emitPendingCheck();
-      return out;
+      return host.ownFallible({ name: value, type: e.type });
     }
     case "templateStrings": {
       // One immortal static string array per template SITE (the key);
@@ -1572,11 +1564,10 @@ export function emitContainerExpr(
             ? `${arr} = call ptr @scr_arr_new_small(i32 ${kind})`
             : `${arr} = call ptr @scr_arr_new(i32 ${kind}, ${host.sizeType} ${capacity})`,
         );
-        const out = host.own({ name: arr, type: e.type });
-        if (host.wasmFreestanding) host.emitPendingCheck();
-        return out;
+        return host.ownFallible({ name: arr, type: e.type });
       }
       const int32 = host.int32Allocations.has(e);
+      const hadReserved = host.reservedArrayLengths.has(e);
       if (int32) {
         host.declare(
           small
@@ -1621,8 +1612,9 @@ export function emitContainerExpr(
             `${arr} = ${arrNewCall(host.shapeHost, elem, String(capacity), small, host.arenaSite(e))}`,
           );
       }
-      const out = host.own({ name: arr, type: e.type });
-      if (host.wasmFreestanding) host.emitPendingCheck();
+      const out = host.ownFallible({ name: arr, type: e.type });
+      const preallocated =
+        spreadSet.size === 0 && !small && !hadReserved && capacity >= e.elems.length;
       const acc: ArrayAccess = int32 ? "i32" : elemAccess(elem);
       let pending: LlValue[] = [];
       let buffer: string | undefined;
@@ -1633,7 +1625,8 @@ export function emitContainerExpr(
             `${buffer} = alloca [${Math.min(e.elems.length, LITERAL_BATCH)} x i64]`,
           );
         }
-        if (pending.length > 0) emitArrayValues(host, arr, acc, elem, pending, false, buffer);
+        if (pending.length > 0)
+          emitArrayValues(host, arr, acc, elem, pending, false, buffer, preallocated);
         pending = [];
       };
       for (let i = 0; i < e.elems.length; i++) {
@@ -1665,7 +1658,7 @@ export function emitContainerExpr(
           B.line(
             `${B.tmp()} = call double @scr_arr_push_many(ptr ${arr}, ${host.sizeType} ${run.length}, ptr ${data})`,
           );
-          if (host.wasmFreestanding) host.emitPendingCheck();
+          if (host.wasmFreestanding && !preallocated) host.emitPendingCheck();
           i += run.length - 1;
           continue;
         }
@@ -1687,8 +1680,7 @@ export function emitContainerExpr(
       const n = host.emitExpr(e.length);
       const arr = B.tmp();
       B.line(`${arr} = ${arrNewCall(host.shapeHost, elem, "0")}`);
-      const out = host.own({ name: arr, type: e.type });
-      if (host.wasmFreestanding) host.emitPendingCheck();
+      const out = host.ownFallible({ name: arr, type: e.type });
       host.declare(`declare void @scr_arr_reserve_len(ptr, double)`);
       B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
       if (host.wasmFreestanding) host.emitPendingCheck();
@@ -1849,15 +1841,14 @@ export function emitContainerExpr(
         host.declare(`declare ptr @scr_bytes_new(i32, double)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_bytes_new(i32 ${kind}, double ${f64Lit(0)})`);
-        const out = host.own({ name: t, type: e.type });
-        if (host.wasmFreestanding) host.emitPendingCheck();
-        return out;
+        return host.ownFallible({ name: t, type: e.type });
       }
       const src = host.emitExpr(e.source);
       const t = B.tmp();
       if (e.source.type.kind === "f64") {
         host.declare(`declare ptr @scr_bytes_new(i32, double)`);
         B.line(`${t} = call ptr @scr_bytes_new(i32 ${kind}, double ${src.name})`);
+        if (host.wasmFreestanding) return host.ownFallible({ name: t, type: e.type });
         const out = host.own({ name: t, type: e.type });
         host.emitPendingCheck();
         return out;
@@ -1865,9 +1856,7 @@ export function emitContainerExpr(
       if (e.source.type.kind === "bytes") {
         host.declare(`declare ptr @scr_bytes_convert(i32, ptr)`);
         B.line(`${t} = call ptr @scr_bytes_convert(i32 ${kind}, ptr ${src.name})`);
-        const out = host.own({ name: t, type: e.type });
-        if (host.wasmFreestanding) host.emitPendingCheck();
-        return out;
+        return host.ownFallible({ name: t, type: e.type });
       }
       if (e.source.type.kind === "dyn") {
         host.declare(`declare ptr @scr_bytes_from_dyn(i32, ptr, i1 zeroext)`);
@@ -1881,9 +1870,7 @@ export function emitContainerExpr(
       if (e.source.type.kind === "array") {
         host.declare(`declare ptr @scr_bytes_from_arr(i32, ptr)`);
         B.line(`${t} = call ptr @scr_bytes_from_arr(i32 ${kind}, ptr ${src.name})`);
-        const out = host.own({ name: t, type: e.type });
-        if (host.wasmFreestanding) host.emitPendingCheck();
-        return out;
+        return host.ownFallible({ name: t, type: e.type });
       }
       throw new InternalCompilerError(
         `llvm emitter bug: bytesNew source of kind ${e.source.type.kind}`,
@@ -1992,10 +1979,15 @@ export function emitRecordExpr(
       const shapeId = e.type.shapeId;
       const rec = B.tmp();
       B.line(`${rec} = call ptr @${host.allocSym(mangleRecordNew(shapeId), e)}()`);
-      const out = host.own({ name: rec, type: e.type });
       // A full step region ends the step (lent-region.ts); freestanding wasm32
       // raises a catchable out-of-memory error when allocation returns NULL.
-      if (host.lentSite(e) || host.wasmFreestanding) host.emitPendingCheck();
+      let out: LlValue;
+      if (host.lentSite(e)) {
+        out = host.own({ name: rec, type: e.type });
+        host.emitPendingCheck();
+      } else {
+        out = host.ownFallible({ name: rec, type: e.type });
+      }
       // A null-prototype record: SCR_MAP_NULL_PROTO on the fresh map.
       if (e.nullProto) B.line(`store i8 1, ptr ${host.recordMapFlagsPtr(rec, shapeId)}`);
       emitRecordLitFields(host, e, rec);
@@ -2008,8 +2000,7 @@ export function emitRecordExpr(
       const source = host.emitExpr(e.source);
       const rec = B.tmp();
       B.line(`${rec} = call ptr @${mangleRecordClone(e.type.shapeId)}(ptr ${source.name})`);
-      const out = host.own({ name: rec, type: e.type });
-      if (host.wasmFreestanding) host.emitPendingCheck();
+      const out = host.ownFallible({ name: rec, type: e.type });
       for (const f of e.overrides) {
         const v = host.emitFieldValue(f.value, host.recordFieldInline(e.type.shapeId, f.name));
         const { ptr, type, inline } = host.recordFieldPtr(rec, e.type.shapeId, f.name);

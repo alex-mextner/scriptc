@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
+import { emitLlvmModule } from "../src/backend/llvm/emitter.js";
 import { runCli } from "../src/cli/command.js";
 import type { CliHost } from "../src/cli/host.js";
 import {
   analyzeCached,
   compile,
   compileLibrary,
+  deserializeModule,
   mergeProfiles,
   resolveProvenanceSources,
   sourceTargetPlatform,
@@ -1412,6 +1414,117 @@ export function sumWeighted(): NoThrow<Int32> {
       };
       expect(sumDirect()).toBe(26);
       expect(sumWeighted()).toBe(52);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("freestanding fallible OOM coalesces top-level cleanups, uses direct null checks, and releases prior locals cleanly on OOM", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-oom-ir-"));
+    try {
+      const entry = join(dir, "oom_cleanup.ts");
+      const outIr = join(dir, "oom_cleanup.ir.json");
+      const outWasm = join(dir, "oom_cleanup.wasm");
+      await writeFile(
+        entry,
+        `
+class Box {
+  a: string;
+  b: string[];
+  constructor(a: string, b: string[]) {
+    this.a = a;
+    this.b = b;
+  }
+}
+
+function allocateChain(n: number, huge: number): number {
+  const s1 = "prefix_" + String(n);
+  const s2 = "suffix_" + String(n + 1);
+  const s3 = "extra_" + String(n + 2);
+  const tags = [s1, s2, s3, "fixed"];
+  const box = new Box(s1, tags);
+  if (huge > 0) {
+    const nested = "nested_" + String(n + 3);
+    const big = new Uint8Array(huge);
+    return big.length + nested.length + box.a.length + box.b.length;
+  }
+  return box.a.length + box.b.length;
+}
+
+export function runOomRound(n: number, huge: number): number {
+  try {
+    return allocateChain(n, huge);
+  } catch (e) {
+    if (e instanceof RangeError) return -7;
+    return -99;
+  }
+}
+`,
+      );
+
+      const irRes = await compile(entry, {
+        target: "wasm32",
+        outputKind: "ir",
+        outDir: dir,
+        outPath: outIr,
+        keepExports: true,
+      });
+      expect(irRes.ok, irRes.ok ? "" : irRes.diagnostics.map((d) => d.message).join("\n")).toBe(
+        true,
+      );
+      const irMod = deserializeModule(await readFile(outIr, "utf8"));
+      const ll = emitLlvmModule(irMod, {
+        targetTriple: "wasm32-unknown-unknown",
+        pointerBits: 32,
+        wasi: true,
+        objectAudit: false,
+        wasmFreestanding: true,
+      });
+      const fnMatch = ll.match(/define [^\n]*@sc_f_allocateChain\([^\n]*\n[\s\S]*?\n\}/);
+      expect(fnMatch).not.toBeNull();
+      const body = fnMatch![0];
+      // Direct pointer null-checks branch straight to shared cleanup without @scr_exc_active loads
+      // or per-site exc.u trampolines for top-level allocations.
+      expect(body).toContain("icmp eq ptr");
+      expect(body).not.toContain("@scr_exc_active");
+      expect(body).not.toContain("exc.u");
+      // One shared function-level cleanup block covers all entry-null-initialized top-level locals
+      // (s1, s2, s3, tags), plus at most one for stack-allocated `box` and one for `nested`.
+      const cleanupLabels = body.match(/^exc\.cleanup\d*:/gm) ?? [];
+      expect(cleanupLabels.length).toBeLessThanOrEqual(3);
+
+      // Compile with imported memory and execute under a tight 8-page ceiling.
+      const wasmRes = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+        wasmImportMemory: true,
+        wasmMaxMemoryBytes: 8 * 65536,
+      });
+      expect(
+        wasmRes.ok,
+        wasmRes.ok ? "" : wasmRes.diagnostics.map((d) => d.message).join("\n"),
+      ).toBe(true);
+
+      const mod = new WebAssembly.Module(new Uint8Array(await readFile(outWasm)));
+      const mem = new WebAssembly.Memory({ initial: 4, maximum: 8 });
+      const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
+      const { runOomRound } = inst.exports as {
+        runOomRound: (n: number, huge: number) => number;
+      };
+
+      // Warm up once, then hit OOM 25 times in a row: prior locals (s1, s2, s3, tags, box, nested)
+      // must be released on every unwind so memory does not leak past the 8-page ceiling.
+      expect(runOomRound(1, 0)).toBe("prefix_1".length + 4);
+      const pagesBefore = mem.buffer.byteLength / 65536;
+      for (let i = 0; i < 25; i++) {
+        expect(runOomRound(i, 2 * 1024 * 1024)).toBe(-7);
+      }
+      const pagesAfter = mem.buffer.byteLength / 65536;
+      expect(pagesAfter - pagesBefore).toBeLessThanOrEqual(1);
+      // Normal allocation still succeeds cleanly after repeated OOMs.
+      expect(runOomRound(42, 64)).toBe(64 + "nested_45".length + "prefix_42".length + 4);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

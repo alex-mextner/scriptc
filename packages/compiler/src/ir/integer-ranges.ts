@@ -517,6 +517,7 @@ export function analyzeIntegerRangeFacts(
     nodes: (IrExpr | IrStmt)[],
     entry: Facts,
     invariant: ReadonlyMap<string, IntegerRange>,
+    allowInvalidNaN = false,
   ): Map<string, IntegerRange> {
     const { values, declared } = regionWrites(nodes);
     const result = new Map<string, IntegerRange>();
@@ -609,6 +610,24 @@ export function analyzeIntegerRangeFacts(
             if (closed.has(e.localId)) return bound;
             if (!values.has(e.localId) && entry.has(e.localId)) return entry.get(e.localId)!;
             return boxedRange(e.localId);
+          }
+          case "bytesIntrinsic": {
+            const numeric = byteNumberAccess(e);
+            if (numeric && !numeric.write) return byteNumberRange(numeric);
+            if (
+              e.method === "get" &&
+              (allowInvalidNaN || e.invalidNaN !== true) &&
+              e.receiver.type.kind === "bytes"
+            ) {
+              const elem = e.receiver.type.elem;
+              if (elem === "u8" || elem === "u8c") return { min: 0, max: 255 };
+              if (elem === "i8") return { min: -128, max: 127 };
+              if (elem === "u16") return { min: 0, max: 65535 };
+              if (elem === "i16") return { min: -32768, max: 32767 };
+              if (elem === "u32") return UNSIGNED;
+              if (elem === "i32") return SIGNED;
+            }
+            return null;
           }
           case "fieldGet":
           case "arrayGet":
@@ -1194,13 +1213,22 @@ export function analyzeIntegerRangeFacts(
           // every read in the condition, the body and the update.
           const invariant = new Map<string, IntegerRange>();
           if (counter) invariant.set(counter.id, counter.range);
-          if (s.init?.kind === "varDecl") {
-            const id = s.init.localId,
-              range = bounded.get(id),
-              other = invariant.get(id);
+          const driverId =
+            s.init?.kind === "varDecl"
+              ? s.init.localId
+              : s.init === null && s.update?.kind === "assign"
+                ? s.update.localId
+                : s.init === null &&
+                    s.update?.kind === "exprStmt" &&
+                    s.update.expr.kind === "incDec"
+                  ? s.update.expr.localId
+                  : null;
+          if (driverId !== null) {
+            const range = bounded.get(driverId),
+              other = invariant.get(driverId);
             if (range)
               invariant.set(
-                id,
+                driverId,
                 other
                   ? {
                       min: Math.max(range.min, other.min),
@@ -1261,6 +1289,10 @@ export function analyzeIntegerRangeFacts(
             body([s.update], entry);
           }
           havoc(facts, [s], facts);
+          if (s.init === null && driverId !== null) {
+            const driverRange = bounded.get(driverId);
+            if (driverRange) set(facts, driverId, driverRange);
+          }
           if (assumed) {
             invalidate(facts, [s]);
             for (const id of assumed.keys()) facts.delete(id);
@@ -1297,6 +1329,33 @@ export function analyzeIntegerRangeFacts(
           if (guarded.size > 0) counterRanges = new Map([...counterRanges, ...guarded]);
           try {
             if (s.kind === "while") {
+              // Locals that are integer-or-NaN across the loop (e.g. arena hops
+              // reading an Int32Array with `invalidNaN: true`) cannot be NaN
+              // inside the body when a top-level `&&` conjunct of `s.cond`
+              // requires an ordered numeric comparison on them (`idx >= 0`, `idx < cap`).
+              const orderedInCond = new Set<string>();
+              const collectOrdered = (c: IrExpr): void => {
+                if (c.kind === "toBool") collectOrdered(c.operand);
+                else if (c.kind === "logical" && c.op === "&&") {
+                  collectOrdered(c.left);
+                  collectOrdered(c.right);
+                } else if (
+                  c.kind === "bin" &&
+                  (c.op === "<" || c.op === "<=" || c.op === ">" || c.op === ">=" || c.op === "===")
+                ) {
+                  const l = offsetRef(c.left);
+                  if (l !== null) orderedInCond.add(l.localId);
+                  const r = offsetRef(c.right);
+                  if (r !== null) orderedInCond.add(r.localId);
+                }
+              };
+              if (writes(s.cond).size === 0) collectOrdered(s.cond);
+              if (orderedInCond.size > 0) {
+                const orNaN = closedLocals([s], facts, guarded, true);
+                for (const [id, range] of orNaN) {
+                  if (orderedInCond.has(id) && !header.has(id)) set(header, id, range);
+                }
+              }
               refine(s.cond, true, header);
               body(s.body, header);
             } else body(s.body, new Map(loop));

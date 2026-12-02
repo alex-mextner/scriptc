@@ -163,6 +163,8 @@ export function computeMayThrow(
     /** Heap allocations raise a catchable out-of-memory RangeError instead of
      * trapping (freestanding wasm32). Non-allocating functions stay non-throwing. */
     fallibleAlloc?: boolean;
+    /** Target pointer width for target-dependent typed-array length bounds. */
+    pointerBits?: 32 | 64;
   } = {},
 ): {
   fns: Set<string>;
@@ -350,6 +352,7 @@ export function computeMayThrow(
         fnFacts !== null && options.facts !== undefined
           ? options.facts.attestedAccesses(fn, fnFacts)
           : undefined,
+        options.pointerBits ?? 64,
       ));
     const localBoundsProven = (node: IrExpr | IrStmt): boolean =>
       !mod.workers && !fnHeadersMutable && getStrictBounds().has(node);

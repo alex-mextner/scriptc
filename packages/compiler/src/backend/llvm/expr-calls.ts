@@ -349,6 +349,17 @@ export function emitCallExpr(
         // argument snapshots that keep it reachable are released.
         if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck();
         out = host.own({ name: host.retainFrame(t, e.type), type: e.type });
+      } else if (
+        !invoked &&
+        host.mayThrow.has(e.callee) &&
+        !host.mod.workers &&
+        isRefCounted(e.type)
+      ) {
+        // In non-worker programs a throwing callee returns NULL for a
+        // refcounted result, so check before `own` to avoid a dead
+        // release(null) and allow branching directly to the shared cleanup.
+        host.emitPendingCheck();
+        out = host.own({ name: t, type: e.type });
       } else {
         out = host.own({ name: t, type: e.type });
         if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck(out);
@@ -936,8 +947,7 @@ export function emitCallExpr(
           `${c} = call ptr @scr_closure_new_values(ptr @${host.callTarget(e.fnName)}, ${host.sizeType} ${layout.boxes}, ptr ${host.environmentValues(layout)}, ${host.sizeType} ptrtoint (ptr getelementptr (${type}, ptr null, i32 1) to ${host.sizeType}))`,
         );
       }
-      const out = host.own({ name: c, type: e.type });
-      if (host.wasmFreestanding) host.emitPendingCheck();
+      const out = host.ownFallible({ name: c, type: e.type });
       const functionKind =
         host.closureFunctionKind(target) | (layout === null ? 0 : CLOSURE_KIND.VALUES);
       if (functionKind) {
@@ -1412,10 +1422,15 @@ export function emitCallExpr(
       const o = B.tmp();
       B.line(`${o} = call ptr @${host.allocSym(mangleClassNew(e.className), e)}(${count})`);
       host.heapCensus?.countNew((line) => B.line(line), e.className);
-      const out = host.own({ name: o, type: e.type });
       // A full step region ends the step (lent-region.ts); freestanding wasm32
       // raises a catchable out-of-memory error when allocation returns NULL.
-      if (host.lentSite(e) || host.wasmFreestanding) host.emitPendingCheck();
+      let out: LlValue;
+      if (host.lentSite(e)) {
+        out = host.own({ name: o, type: e.type });
+        host.emitPendingCheck();
+      } else {
+        out = host.ownFallible({ name: o, type: e.type });
+      }
       emitConstruction(host, e, o, ctor);
       return out;
     }
@@ -1430,8 +1445,7 @@ export function emitCallExpr(
         B.line(
           `${value} = call ptr @scr_classobj_new(ptr @${sym}, ${host.sizeType} ${e.captures.length})`,
         );
-        const out = host.own({ name: value, type: e.type });
-        if (host.wasmFreestanding) host.emitPendingCheck();
+        const out = host.ownFallible({ name: value, type: e.type });
         e.captures.forEach((id, index) => {
           const box = host.captureBox(id);
           const owned = host.retainBox(box);
@@ -1671,8 +1685,14 @@ export function emitCallExpr(
         }
         const t = B.tmp();
         B.line(`${t} = phi ${ret} ${incoming.join(", ")}`);
-        const out = host.own({ name: t, type: e.type });
-        if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
+        let out: LlValue;
+        if (host.virtualCallMayThrow(e) && !host.mod.workers && isRefCounted(e.type)) {
+          host.emitPendingCheck();
+          out = host.own({ name: t, type: e.type });
+        } else {
+          out = host.own({ name: t, type: e.type });
+          if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
+        }
         if (borrowed.size > 0) {
           host.toFrame(out);
           host.releaseTemps(host.frames.pop()!);
@@ -1688,8 +1708,14 @@ export function emitCallExpr(
       }
       const t = B.tmp();
       B.line(`${t} = call ${host.llType(e.type)} ${fn}(${argList})`);
-      const out = host.own({ name: t, type: e.type });
-      if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
+      let out: LlValue;
+      if (host.virtualCallMayThrow(e) && !host.mod.workers && isRefCounted(e.type)) {
+        host.emitPendingCheck();
+        out = host.own({ name: t, type: e.type });
+      } else {
+        out = host.own({ name: t, type: e.type });
+        if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
+      }
       if (borrowed.size > 0) {
         host.toFrame(out);
         host.releaseTemps(host.frames.pop()!);

@@ -2300,14 +2300,49 @@ export class LlEmitter {
   B = new BlockBuilder();
   frames: LlValue[][] = [];
   scopes: LlScopeEntry[][] = [];
+  /** Non-nullable ref locals (`bytes` / `object`) initialized by a `varDecl`
+   * with a non-null initializer in each active lexical scope, so inner loops
+   * know the slot holds a non-null pointer before entry. */
+  private readonly scopeInitializedRefs = new WeakMap<LlScopeEntry[], Set<string>>();
+
+  noteInitializedRefLocal(localId: string): void {
+    const top = this.scopes[this.scopes.length - 1];
+    if (top === undefined) return;
+    let set = this.scopeInitializedRefs.get(top);
+    if (set === undefined) {
+      set = new Set();
+      this.scopeInitializedRefs.set(top, set);
+    }
+    set.add(localId);
+  }
+
+  isInitializedRefLocal(localId: string): boolean {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      if (this.scopeInitializedRefs.get(this.scopes[i]!)?.has(localId)) return true;
+    }
+    return false;
+  }
   /** Scope slots dominate every throw site. Share their exceptional cleanup
-   * for identical live bindings and handlers; statement temporaries stay at
-   * their own throw sites because their SSA values are path-dependent,
-   * unless a site holds many of them (unwindReleases). */
+   * via LIFO suffix-chained blocks (each releasing one scope entry and
+   * branching to the next) and one shared function-level cleanup block for
+   * entry-null-initialized top-level scope slots; statement temporaries stay
+   * at their own throw sites unless a site holds many of them (unwindReleases). */
   readonly unwindCleanups = new Map<
     string,
-    { label: string; entries: LlScopeEntry[]; terminator: string }
+    {
+      label: string;
+      entries: LlScopeEntry[];
+      next: string | null;
+      terminator: string | null;
+      directUses: number;
+    }
   >();
+  /** Shared function-level unwind cleanup blocks (keyed by terminator) that
+   * release all entry-null-initialized plain slots in `scopes[0]`. */
+  readonly fnCleanups = new Map<string, { label: string; terminator: string }>();
+  /** Local/param slots guaranteed initialized (to null or a valid owned ptr)
+   * in the function entry block before any throwable statement runs. */
+  readonly entryNullSlots = new Set<string>();
   /** The shared release blocks of throw sites that hold more than
    * UNWIND_CHAIN_MIN_VALUES statement values (emitUnwind), in creation
    * order: each releases one value and branches to `next`. */
@@ -2940,6 +2975,7 @@ export class LlEmitter {
       published: this.publishedTypes,
       nodes: this.nodeIndex,
       int32Slots: this.int32Slots,
+      pointerBits: this.sizeType === "i32" ? 32 : 64,
       ...(this.wasmFreestanding ? { fallibleAlloc: true } : {}),
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
       ...(this.requireProofs ? { requireProofs: true } : {}),
@@ -5373,6 +5409,204 @@ export class LlEmitter {
    * result of the function's own return type: with nothing to release, the
    * unwind returns it as the dummy, so a call in tail position keeps a single
    * return and stays eligible for tail-call and recursion elimination. */
+  private unwindTerminator(
+    target: { label: string; used: boolean } | undefined,
+    passThrough?: string,
+    allowPassThrough = false,
+  ): string {
+    if (target) {
+      target.used = true;
+      return `br label %${target.label}`;
+    }
+    if (this.currentCoro !== null) return `br label %${this.currentCoro.finalLabel}`;
+    if (this.currentUnwindAbi && this.inLandingPad) return UNWIND_RESUME;
+    if (this.currentUnwindAbi) {
+      this.declare(UNWIND_RAISE_DECLARATION);
+      return UNWIND_RAISE;
+    }
+    const t = this.llType(this.currentReturnType);
+    if (
+      allowPassThrough &&
+      passThrough !== undefined &&
+      !this.currentInt32Result &&
+      !this.currentUInt64Result &&
+      this.currentRecordUnionLayout === null &&
+      !this.currentUnionResult &&
+      (t === "double" || t === "i1")
+    ) {
+      return `ret ${t} ${passThrough}`;
+    }
+    return t === "void"
+      ? "ret void"
+      : this.currentInt32Result
+        ? "ret i32 0"
+        : this.currentUInt64Result
+          ? "ret i64 0"
+          : this.currentRecordUnionLayout !== null
+            ? `ret ${this.currentRecordUnionLayout.dummy}`
+            : this.currentUnionResult
+              ? `ret ${SCALAR_UNION_DUMMY}`
+              : t === "double"
+                ? `ret double ${f64Lit(0)}`
+                : t === "i1"
+                  ? "ret i1 false"
+                  : "ret ptr null";
+  }
+
+  isEntryNullPlainEntry(entry: LlScopeEntry): boolean {
+    return (
+      entry.arena !== true &&
+      entry.unboxedRecordUnion === undefined &&
+      entry.lazy !== true &&
+      this.entryNullSlots.has(entry.slot)
+    );
+  }
+
+  private scopeEntryKey(entry: LlScopeEntry): string {
+    const kind = entry.arena
+      ? "arena"
+      : entry.unboxedRecordUnion
+        ? `uru:${entry.unboxedRecordUnion.unionId}`
+        : entry.boxed
+          ? entry.lazy
+            ? "@scr_box_release:lazy"
+            : "@scr_box_release"
+          : releaseSym(this.shapeHost, entry.type);
+    return `${entry.slot}\0${kind}`;
+  }
+
+  private getFnCleanup(terminator: string): string {
+    let cleanup = this.fnCleanups.get(terminator);
+    if (!cleanup) {
+      cleanup = { label: this.B.newLabel("exc.cleanup"), terminator };
+      this.fnCleanups.set(terminator, cleanup);
+    }
+    return cleanup.label;
+  }
+
+  /** Resolves the shared unwind cleanup block label for `scopes[scopeDepth..]`
+   * ending in `terminator`. Uses a single shared function-level cleanup block
+   * for entry-null-initialized plain top-level slots and LIFO suffix-chained
+   * single-entry blocks for everything else (avoiding O(K^2) cleanup bloat). */
+  private resolveUnwindCleanup(scopeDepth: number, terminator: string): string {
+    const arenas: LlScopeEntry[] = [];
+    const regular: LlScopeEntry[] = [];
+    const canUseFnCleanup =
+      this.wasmFreestanding &&
+      scopeDepth === 0 &&
+      !this.currentUnwindAbi &&
+      this.currentCoro === null;
+    let hasScope0Arena = false;
+    if (canUseFnCleanup && this.scopes.length > 0) {
+      for (const entry of this.scopes[0]!) {
+        if (entry.arena === true) {
+          hasScope0Arena = true;
+          break;
+        }
+      }
+    }
+    const useFnCleanup = canUseFnCleanup && !hasScope0Arena;
+    // Collect entries from outermost (tail) to innermost (head), and oldest to
+    // newest within each scope, so suffix-chaining runs newest-first (LIFO).
+    for (let i = scopeDepth; i < this.scopes.length; i++) {
+      for (const entry of this.scopes[i]!) {
+        if (entry.arena === true) {
+          arenas.push(entry);
+        } else if (useFnCleanup && i === 0 && this.isEntryNullPlainEntry(entry)) {
+          // Released by the shared function-level cleanup block at the tail.
+          continue;
+        } else {
+          regular.push(entry);
+        }
+      }
+    }
+    let nextLabel: string;
+    if (useFnCleanup) {
+      nextLabel = this.getFnCleanup(terminator);
+    } else if (terminator.startsWith("br label %")) {
+      nextLabel = terminator.slice("br label %".length);
+    } else {
+      const termKey = `\0term\0${terminator}`;
+      let termBlock = this.unwindCleanups.get(termKey);
+      if (!termBlock) {
+        termBlock = {
+          label: this.B.newLabel("exc.cleanup"),
+          entries: [],
+          next: null,
+          terminator,
+          directUses: 0,
+        };
+        this.unwindCleanups.set(termKey, termBlock);
+      }
+      nextLabel = termBlock.label;
+    }
+    // Arenas run last (closest to the tail), regular entries run before them.
+    let headBlock: { directUses: number } | null = null;
+    const chainOne = (entry: LlScopeEntry): void => {
+      const key = `${this.scopeEntryKey(entry)}\0->${nextLabel}`;
+      let block = this.unwindCleanups.get(key);
+      if (!block) {
+        block = {
+          label: this.B.newLabel("exc.cleanup"),
+          entries: [entry],
+          next: nextLabel,
+          terminator: null,
+          directUses: 0,
+        };
+        this.unwindCleanups.set(key, block);
+      }
+      nextLabel = block.label;
+      headBlock = block;
+    };
+    for (const arena of arenas) chainOne(arena);
+    for (const entry of regular) chainOne(entry);
+    if (headBlock !== null) (headBlock as { directUses: number }).directUses++;
+    else if (!useFnCleanup && !terminator.startsWith("br label %")) {
+      const termBlock = this.unwindCleanups.get(`\0term\0${terminator}`);
+      if (termBlock !== undefined) termBlock.directUses++;
+    }
+    return nextLabel;
+  }
+
+  /** If unwinding at the current point needs no per-site instructions (no
+   * worker/region preamble, no inline frame temp releases, and no scalar
+   * tail-call passThrough), returns the shared label to branch directly to. */
+  private directUnwindTarget(passThrough?: string): string | null {
+    if (this.scopes.length === 0 || this.mod.workers || this.shapeHost.lentShapes !== undefined)
+      return null;
+    const target = this.tryStack[this.tryStack.length - 1];
+    const frameDepth = target?.frameDepth ?? 0;
+    const scopeDepth = target?.scopeDepth ?? 0;
+    let held = 0;
+    for (let i = this.frames.length - 1; i >= frameDepth; i--) held += this.frames[i]!.length;
+    const chained = held > UNWIND_CHAIN_MIN_VALUES;
+    if (held > 0 && !chained) return null;
+    // Preserve scalar tail-call pass-through when there is nothing to release.
+    if (
+      passThrough !== undefined &&
+      !chained &&
+      !target &&
+      this.currentCoro === null &&
+      !this.currentUnwindAbi &&
+      !this.currentInt32Result &&
+      !this.currentUInt64Result &&
+      this.currentRecordUnionLayout === null &&
+      !this.currentUnionResult
+    ) {
+      let hasScopeEntries = false;
+      for (let i = scopeDepth; i < this.scopes.length; i++) {
+        if (this.scopes[i]!.length > 0) {
+          hasScopeEntries = true;
+          break;
+        }
+      }
+      if (!hasScopeEntries) return null;
+    }
+    const terminator = this.unwindTerminator(target);
+    const cleanupLabel = this.resolveUnwindCleanup(scopeDepth, terminator);
+    return chained ? this.unwindReleaseChain(frameDepth, cleanupLabel) : cleanupLabel;
+  }
+
   emitUnwind(passThrough?: string): void {
     // A step region that runs out ends the step (lent-region.ts): its
     // termination skips the program's handlers like a worker's stop does.
@@ -5439,72 +5673,20 @@ export class LlEmitter {
     const chained = held > UNWIND_CHAIN_MIN_VALUES;
     if (!chained)
       for (let i = this.frames.length - 1; i >= frameDepth; i--) this.releaseTemps(this.frames[i]!);
-    let terminator: string;
-    if (target) {
-      target.used = true;
-      terminator = `br label %${target.label}`;
-    } else if (this.currentCoro !== null) {
-      terminator = `br label %${this.currentCoro.finalLabel}`;
-    } else if (this.currentUnwindAbi && this.inLandingPad) {
-      // The unwind that entered the landing pad goes on to the caller's.
-      terminator = UNWIND_RESUME;
-    } else if (this.currentUnwindAbi) {
-      // The caller's invoke takes the exception at its landing pad.
-      this.declare(UNWIND_RAISE_DECLARATION);
-      terminator = UNWIND_RAISE;
-    } else {
-      const t = this.llType(this.currentReturnType);
-      terminator =
-        t === "void"
-          ? "ret void"
-          : this.currentInt32Result
-            ? "ret i32 0"
-            : this.currentUInt64Result
-              ? "ret i64 0"
-              : this.currentRecordUnionLayout !== null
-                ? `ret ${this.currentRecordUnionLayout.dummy}`
-                : this.currentUnionResult
-                  ? `ret ${SCALAR_UNION_DUMMY}`
-                  : t === "double"
-                    ? `ret double ${f64Lit(0)}`
-                    : t === "i1"
-                      ? "ret i1 false"
-                      : "ret ptr null";
-    }
-    // Copy the entries now: later declarations extend these lexical scopes.
-    // Release order and the handler are part of the shared block's identity.
-    const entries: LlScopeEntry[] = [];
-    let key = terminator;
-    for (let i = this.scopes.length - 1; i >= scopeDepth; i--) {
-      for (const entry of this.scopes[i]!) {
-        entries.push(entry);
-        key += `\0${entry.slot}\0${entry.unboxedRecordUnion ? `uru:${entry.unboxedRecordUnion.unionId}` : entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
+    let hasScopeEntries = false;
+    for (let i = scopeDepth; i < this.scopes.length; i++) {
+      if (this.scopes[i]!.length > 0) {
+        hasScopeEntries = true;
+        break;
       }
     }
-    if (entries.length === 0 && !chained) {
-      if (
-        passThrough !== undefined &&
-        !target &&
-        this.currentCoro === null &&
-        !this.currentUnwindAbi &&
-        !this.currentInt32Result &&
-        !this.currentUInt64Result &&
-        this.currentRecordUnionLayout === null
-      ) {
-        const t = this.llType(this.currentReturnType);
-        if (t === "double" || t === "i1") terminator = `ret ${t} ${passThrough}`;
-      }
-      this.B.terminate(terminator);
+    if (!hasScopeEntries && !chained) {
+      this.B.terminate(this.unwindTerminator(target, passThrough, true));
       return;
     }
-    let cleanup = this.unwindCleanups.get(key);
-    if (!cleanup) {
-      cleanup = { label: this.B.newLabel("exc.cleanup"), entries, terminator };
-      this.unwindCleanups.set(key, cleanup);
-    }
-    // The shared blocks end in the cleanup, which is then the scope's
-    // releases (none for a function without bindings) and the terminator.
-    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanup.label) : cleanup.label);
+    const terminator = this.unwindTerminator(target);
+    const cleanupLabel = this.resolveUnwindCleanup(scopeDepth, terminator);
+    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanupLabel) : cleanupLabel);
   }
 
   /** The label of the shared blocks that release the statement frames from
@@ -5634,12 +5816,17 @@ export class LlEmitter {
       this.declare(`declare zeroext i1 @scr_exc_pending()`);
       const p = B.tmp();
       B.line(`${p} = call zeroext i1 @scr_exc_pending()`);
-      const lu = B.newLabel("exc.u");
       const lk = B.newLabel("exc.k");
-      B.condBr(p, lu, lk);
-      B.startBlock(lu);
-      onUnwind?.();
-      this.emitUnwind(through);
+      const direct = onUnwind === undefined ? this.directUnwindTarget(through) : null;
+      if (direct !== null) {
+        B.condBr(p, direct, lk);
+      } else {
+        const lu = B.newLabel("exc.u");
+        B.condBr(p, lu, lk);
+        B.startBlock(lu);
+        onUnwind?.();
+        this.emitUnwind(through);
+      }
       B.startBlock(lk);
       if (skip !== undefined) {
         B.br(skip);
@@ -5701,27 +5888,71 @@ export class LlEmitter {
     const cold = B.tmp();
     B.line(`${hit} = icmp ne i32 ${word}, 0`);
     B.line(`${cold} = call i1 @llvm.expect.i1(i1 ${hit}, i1 false)`);
-    const lu = B.newLabel("exc.u");
     const lk = B.newLabel("exc.k");
     if (!exact) {
       this.declare(`declare zeroext i1 @scr_exc_pending()`);
       const slow = B.newLabel("exc.s");
+      const lu = B.newLabel("exc.u");
       B.condBr(cold, slow, lk);
       B.startBlock(slow);
       const p = B.tmp();
       B.line(`${p} = call zeroext i1 @scr_exc_pending()`);
       B.condBr(p, lu, lk);
+      B.startBlock(lu);
+      onUnwind?.();
+      this.emitUnwind(through);
     } else {
-      B.condBr(cold, lu, lk);
+      const direct = onUnwind === undefined ? this.directUnwindTarget(through) : null;
+      if (direct !== null) {
+        B.condBr(cold, direct, lk);
+      } else {
+        const lu = B.newLabel("exc.u");
+        B.condBr(cold, lu, lk);
+        B.startBlock(lu);
+        onUnwind?.();
+        this.emitUnwind(through);
+      }
     }
-    B.startBlock(lu);
-    onUnwind?.();
-    this.emitUnwind(through);
     B.startBlock(lk);
     if (skip !== undefined) {
       B.br(skip);
       B.startBlock(skip);
     }
+  }
+
+  /** Freestanding wasm32 fallible-allocation check on a freshly returned `ptr`
+   * that is NULL iff allocation failed with a pending OOM/exception. Tests
+   * `icmp eq ptr` directly in a register (no `@scr_exc_active` load, no dead
+   * release of the NULL pointer) and branches straight to the shared unwind
+   * cleanup when no per-site temps need releasing. */
+  emitNullCheck(ptrName: string): void {
+    const B = this.B;
+    if (B.isTerminated()) return;
+    this.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
+    const isNull = B.tmp();
+    const cold = B.tmp();
+    B.line(`${isNull} = icmp eq ptr ${ptrName}, null`);
+    B.line(`${cold} = call i1 @llvm.expect.i1(i1 ${isNull}, i1 false)`);
+    const lk = B.newLabel("exc.k");
+    const direct = this.directUnwindTarget();
+    if (direct !== null) {
+      B.condBr(cold, direct, lk);
+      B.startBlock(lk);
+      return;
+    }
+    const lu = B.newLabel("exc.u");
+    B.condBr(cold, lu, lk);
+    B.startBlock(lu);
+    this.emitUnwind();
+    B.startBlock(lk);
+  }
+
+  /** Like `own(val)`, but in freestanding wasm32 verifies the freshly
+   * allocated pointer is non-null BEFORE pushing it onto the expression frame
+   * (avoiding a dead `release(null)` and `exc.u` trampoline on OOM). */
+  ownFallible(val: LlValue): LlValue {
+    if (this.wasmFreestanding) this.emitNullCheck(val.name);
+    return this.own(val);
   }
 
   /** After a runtime call that ALWAYS leaves an exception pending (the
@@ -6414,13 +6645,13 @@ export class LlEmitter {
     if (v.type.kind === "f64" || v.type.kind === "procStream") {
       this.declare(`declare ptr @scr_union_new_f64(i32, double)`);
       B.line(`${t} = call ptr @scr_union_new_f64(i32 ${tag}, double ${v.name})`);
-      if (this.wasmFreestanding) this.emitPendingCheck();
+      if (this.wasmFreestanding) this.emitNullCheck(t);
       return t;
     }
     if (v.type.kind === "bool") {
       this.declare(`declare ptr @scr_union_new_bool(i32, i1 zeroext)`);
       B.line(`${t} = call ptr @scr_union_new_bool(i32 ${tag}, i1 ${v.name})`);
-      if (this.wasmFreestanding) this.emitPendingCheck();
+      if (this.wasmFreestanding) this.emitNullCheck(t);
       return t;
     }
     const rc = vAdapters(this.shapeHost, v.type);
@@ -6428,7 +6659,7 @@ export class LlEmitter {
     B.line(
       `${t} = call ptr @scr_union_new_ref(i32 ${tag}, ptr ${v.name}, ptr ${rc.retain}, ptr ${rc.release}, ptr ${traceArg(this.shapeHost, v.type)})`,
     );
-    if (this.wasmFreestanding) this.emitPendingCheck();
+    if (this.wasmFreestanding) this.emitNullCheck(t);
     return t;
   }
 
