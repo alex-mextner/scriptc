@@ -15,7 +15,7 @@ class Triple;
 namespace scriptc {
 
 inline constexpr llvm::StringLiteral ProtocolVersion = "1";
-inline constexpr llvm::StringLiteral LlvmVersion = "22.1.8";
+inline constexpr llvm::StringLiteral LlvmVersion = "23.1.3";
 #ifndef SCRIPTC_DEFAULT_TARGET
 #define SCRIPTC_DEFAULT_TARGET "arm64-apple-macosx14.0.0"
 #endif

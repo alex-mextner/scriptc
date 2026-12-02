@@ -118,10 +118,10 @@ test("every download of a toolchain archive is checked against the pin file", ()
   // Every LLVM archive name a workflow can download has a pin.
   const pinned = read(pinFile);
   for (const name of [
-    "LLVM-22.1.8-Linux-X64.tar.xz",
-    "LLVM-22.1.8-Linux-ARM64.tar.xz",
-    "clang+llvm-22.1.8-x86_64-pc-windows-msvc.tar.xz",
-    "llvm-project-22.1.8.src.tar.xz",
+    "LLVM-23.1.3-Linux-X64.tar.xz",
+    "LLVM-23.1.3-Linux-ARM64.tar.xz",
+    "clang+llvm-23.1.3-x86_64-pc-windows-msvc.tar.xz",
+    "llvm-project-23.1.3.src.tar.xz",
   ]) {
     expect(pinned).toContain(`  ${name}\n`);
   }

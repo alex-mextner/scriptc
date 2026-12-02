@@ -15,7 +15,7 @@ if (process.platform !== "darwin" || process.arch !== "arm64") {
 
 const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
 const buildDir = join(repoRoot, "node_modules/.cache/scriptc-llvm-darwin-arm64");
-const llvmDir = process.env.LLVM_DIR ?? "/opt/homebrew/opt/llvm@22/lib/cmake/llvm";
+const llvmDir = process.env.LLVM_DIR ?? "/opt/homebrew/opt/llvm@23/lib/cmake/llvm";
 execFileSync(
   "cmake",
   [
@@ -50,7 +50,7 @@ const version = JSON.parse(
 if (
   version.protocol_version !== "1" ||
   version.scriptc_package_version !== manifest.version ||
-  version.llvm_version !== "22.1.8" ||
+  version.llvm_version !== "23.1.3" ||
   !Array.isArray(version.supported_targets) ||
   !version.supported_targets.includes("arm64-apple-macosx14.0.0")
 ) {

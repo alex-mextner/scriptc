@@ -95,7 +95,7 @@ test.skipIf(process.platform === "win32")(
   "Linux builds that link with a clang driver use the executable cache",
   () => {
     expect(fixture("linux", "clang").open()).not.toBeNull();
-    expect(fixture("linux", "clang-22").open()).not.toBeNull();
+    expect(fixture("linux", "clang-23").open()).not.toBeNull();
     expect(fixture("linux", "gcc").open()).toBeNull();
     expect(fixture("windows", "clang").open()).toBeNull();
     expect(fixture("wasi", "clang").open()).toBeNull();

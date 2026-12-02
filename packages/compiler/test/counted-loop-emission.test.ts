@@ -40,7 +40,7 @@ test("counted loops guard exact induction and preserve wide remainders on both p
       debugSources: new Map([[entry, await readFile(entry, "utf8")]]),
     });
     expect(debug).not.toContain("counted.fast");
-    expect(debug).toContain("@llvm.dbg.declare");
+    expect(debug).toContain("#dbg_declare(");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

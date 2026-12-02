@@ -15,7 +15,7 @@ import { validateLlvmHelperExports } from "./llvm-package-symbols.mjs";
 
 const tarball = process.argv[2];
 if (tarball === undefined) throw new Error("usage: verify-llvm-package.mjs <tarball>");
-// Homebrew's arm64 LLVM 22 bottles are not byte-identical across supported
+// Homebrew's arm64 LLVM 23 bottles are not byte-identical across supported
 // macOS runner images: clean builds have produced stripped helpers ranging
 // from roughly 26 MiB to 53 MiB despite identical protocol, LLVM version,
 // target set, and dynamic dependencies. Keep a hard package-size regression
@@ -61,7 +61,7 @@ try {
   if (
     version.protocol_version !== "1" ||
     version.scriptc_package_version !== manifest.version ||
-    version.llvm_version !== "22.1.8" ||
+    version.llvm_version !== "23.1.3" ||
     version.default_target !== "arm64-apple-macosx14.0.0" ||
     !Array.isArray(version.supported_targets) ||
     !version.supported_targets.includes(version.default_target)

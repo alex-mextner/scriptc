@@ -9,10 +9,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
-export const LLVM_VERSION = "22.1.8";
+export const LLVM_VERSION = "23.1.3";
 /** The release of this repository that holds the distribution archives. A
  * new profile or LLVM version gets a new tag. */
-export const LLVM_DIST_TAG = "llvm-22.1.8-pgo.1";
+export const LLVM_DIST_TAG = "llvm-23.1.3-pgo.1";
 export const llvmProfile = fileURLToPath(new URL("./llvm.profdata.gz", import.meta.url));
 
 /** The archive name for a Linux architecture (`x64` or `arm64`). */

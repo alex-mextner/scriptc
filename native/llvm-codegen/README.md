@@ -1,17 +1,17 @@
 # scriptc LLVM code-generation helper
 
 This out-of-process helper owns LLVM assembly and object emission for
-scriptc. It is built against exactly LLVM 22.1.8 and currently contains only
+scriptc. It is built against exactly LLVM 23.1.3 and currently contains only
 the AArch64 backend. The shipping `@scriptc/llvm-darwin-arm64` package builds
 and carries the executable; the compiler resolves that package directly and
 never searches `PATH` for this program.
 
 The ordinary workspace `pnpm -r build` does not rebuild this release artifact.
-On macOS arm64, install CMake, Ninja, and Homebrew `llvm@22`, then build it
+On macOS arm64, install CMake, Ninja, and Homebrew `llvm@23`, then build it
 explicitly when working on native emission or preparing a package:
 
 ```console
-$ brew install cmake ninja llvm@22
+$ brew install cmake ninja llvm@23
 $ pnpm --filter @scriptc/llvm-darwin-arm64 build:native
 ```
 
@@ -28,12 +28,12 @@ scriptc-llvm-codegen emit --input app.ll --output app.o --filetype obj \
   --relocation-model pic --diagnostic-format json --source-path app.ts
 ```
 
-Emission uses LLVM 22's default per-module O2 pipeline, including coroutine
+Emission uses LLVM 23's default per-module O2 pipeline, including coroutine
 lowering, verifies before and after optimization, and publishes through a
 private sibling file so a failed or interrupted request cannot truncate the
 requested output.
 
-The helper links its own copy of LLVM 22.1.8's memory dependence analysis (`src/llvm/MemoryDependenceAnalysis.cpp`) with one change from a later LLVM (llvm/llvm-project#223456): an `!invariant.group` load whose pointer is a constant gets no dependency from other loads of that pointer. A constant's uses span every function in the module, and in LLVM 22.1.8 GVN could replace such a load with a load from another function, which crashed the optimizer.
+The helper links its own copy of LLVM 23.1.3's memory dependence analysis (`src/llvm/MemoryDependenceAnalysis.cpp`) with one change from a later LLVM (llvm/llvm-project#223456): an `!invariant.group` load whose pointer is a constant gets no dependency from other loads of that pointer. A constant's uses span every function in the module, and in LLVM 23.1.3 GVN could replace such a load with a load from another function, which crashed the optimizer.
 
 Repeating `--output` divides the program into that many partitions, which are compiled concurrently and linked together. The helper splits the emitter's LLVM assembly text directly, so partitions also parse concurrently; input outside the emitter's narrow grammar is parsed whole and split with LLVM instead. Internal definitions that no other definition reaches are left out of every partition, and the others become hidden so partitions can reference each other. At opt-level 0 each partition is compiled independently. Optimized partitions follow the ThinLTO model: each is simplified and summarized on its own thread, a thin link decides which small functions every partition imports for inlining and which hidden definitions become internal again, and each partition is then optimized and compiled on its own thread. Partition placement depends only on the module and the partition count, so output never depends on the host.
 
@@ -71,12 +71,12 @@ Import bitcode keeps only what a program build can import: the importable bodies
 
 ## Linux release builds
 
-The Linux helper packages are released linked against LLVM 22.1.8 built from its release sources with ThinLTO and with `llvm.profdata.gz`, a profile of the helper's own code generation (`llvm-dist.mjs`). The helper's code generation is 5-9% faster with it than when the helper links LLVM's release archive, and its objects are identical. The release workflow downloads that build from the `LLVM_DIST_TAG` release of this repository; when the archive is missing, the helper links LLVM's release archive instead.
+The Linux helper packages are released linked against LLVM 23.1.3 built from its release sources with ThinLTO and with `llvm.profdata.gz`, a profile of the helper's own code generation (`llvm-dist.mjs`). The helper's code generation is 5-9% faster with it than when the helper links LLVM's release archive, and its objects are identical. The release workflow downloads that build from the `LLVM_DIST_TAG` release of this repository; when the archive is missing, the helper links LLVM's release archive instead.
 
-To build and use it locally, with clang, lld and llvm-profdata 22.1.8 on `PATH` (LLVM's release archive for the host has them):
+To build and use it locally, with clang, lld and llvm-profdata 23.1.3 on `PATH` (LLVM's release archive for the host has them):
 
 ```console
-$ node scripts/build-llvm-dist.mjs --source llvm-project-22.1.8.src --prefix <dir>
+$ node scripts/build-llvm-dist.mjs --source llvm-project-23.1.3.src --prefix <dir>
 $ LLVM_DIR=<dir>/lib/cmake/llvm SCRIPTC_LLVM_THINLTO=1 pnpm --filter @scriptc/llvm-linux-x64-gnu build:native
 ```
 

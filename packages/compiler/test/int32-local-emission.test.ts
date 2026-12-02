@@ -261,7 +261,7 @@ test("int32-closed locals are stored as i32 and keep doubles only for floating c
     const debug = emitLlvmModule(mod, { debugSources: new Map([[entry, source]]) });
     expect(debug).not.toMatch(/alloca i32 ; (?:s1|h|acc)\n/);
     expect(debug).toMatch(/alloca double ; s1\n/);
-    expect(debug).toContain("@llvm.dbg.declare");
+    expect(debug).toContain("#dbg_declare(");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

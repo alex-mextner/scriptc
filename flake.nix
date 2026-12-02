@@ -3,8 +3,8 @@
 
   inputs = {
     # Pinned to the same nixpkgs revision as its consumers (wraps NixOS/nixpkgs
-    # 8edc0c72e3a38faf5434e40d1f19431125fe4b30). Provides exact LLVM 22.1.8, which
-    # native/llvm-codegen/CMakeLists.txt (find_package(LLVM 22.1.8 EXACT)) and
+    # 8edc0c72e3a38faf5434e40d1f19431125fe4b30). Provides exact LLVM 23.1.3, which
+    # native/llvm-codegen/CMakeLists.txt (find_package(LLVM 23.1.3 EXACT)) and
     # packages/compiler/src/backend/native-codegen-core.ts (NATIVE_CODEGEN_LLVM_VERSION)
     # both require.
     nixpkgs.url = "github:cachix/devenv-nixpkgs/760b85220489f69855e6df78a6d1dad5873f8bf6";
@@ -34,6 +34,7 @@
       "aarch64-unknown-linux-musl"
       "x86_64-pc-windows-msvc"
       "wasm32-unknown-wasi"
+      "wasm32-unknown-unknown"
       "arm64-apple-ios15.0.0"
       "arm64-apple-ios15.0.0-simulator"
       "aarch64-unknown-linux-android26"
@@ -147,9 +148,9 @@
       lib = pkgs.lib;
       meta = platformMeta.${system};
 
-      # scriptc's codegen helper links LLVM 22.1.8 EXACT and validates
-      # version.llvm_version === "22.1.8" at startup.
-      llvmPackages = pkgs.llvmPackages_22;
+      # scriptc's codegen helper links LLVM 23.1.3 EXACT and validates
+      # version.llvm_version === "23.1.3" at startup.
+      llvmPackages = pkgs.llvmPackages_23;
       clangStdenv = llvmPackages.stdenv;
       node = pkgs.nodejs_24;
       pnpm = pkgs.pnpm_11;
@@ -158,7 +159,7 @@
         pkgs.apple-sdk_15
       ];
 
-      # 1. Native LLVM 22.1.8 codegen helper + QuickJS-ng comptime evaluator.
+      # 1. Native LLVM 23.1.3 codegen helper + QuickJS-ng comptime evaluator.
       llvmHelperSrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
@@ -239,7 +240,7 @@
           "$out/bin/scriptc-llvm-codegen" version --format=json | node --input-type=module -e '
             import { readFileSync } from "node:fs";
             const v = JSON.parse(readFileSync(0, "utf8"));
-            if (v.protocol_version !== "1" || v.llvm_version !== "22.1.8" || v.scriptc_package_version !== ${builtins.toJSON scriptcVersion}) {
+            if (v.protocol_version !== "1" || v.llvm_version !== "23.1.3" || v.scriptc_package_version !== ${builtins.toJSON scriptcVersion}) {
               throw new Error("unexpected helper identity: " + JSON.stringify(v));
             }
           '
@@ -248,7 +249,7 @@
       };
 
       # 2. Precompiled runtime pack for the host platform (built offline from
-      #    vendored C sources using pinned Nix clang 22.1.8 + llvm-helper).
+      #    vendored C sources using pinned Nix clang 23.1.3 + llvm-helper).
       runtimePackSrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
@@ -403,7 +404,7 @@
           # Remove pnpm workspace symlinks pointing to non-host optional platform packages.
           find "$dest" -type l ! -exec test -e {} \; -delete
 
-          # Wrap scriptc with pinned Node 24 and Nix LLVM 22.1.8 toolchain on PATH,
+          # Wrap scriptc with pinned Node 24 and Nix LLVM 23.1.3 toolchain on PATH,
           # while honoring explicit user overrides for SCRIPTC_CC and SCRIPTC_LINKER.
           cat > "$out/bin/scriptc" <<EOF
           #!${pkgs.runtimeShell}
@@ -435,7 +436,7 @@
 
     devShells = forAllSystems (system: let
       pkgs = nixpkgs.legacyPackages.${system};
-      llvmPackages = pkgs.llvmPackages_22;
+      llvmPackages = pkgs.llvmPackages_23;
     in {
       default = pkgs.mkShell {
         packages =

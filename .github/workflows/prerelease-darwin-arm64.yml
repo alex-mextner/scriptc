@@ -64,8 +64,8 @@ jobs:
 
       - name: Install toolchain (macOS)
         run: |
-          brew install llvm@22
-          llvm_prefix=$(brew --prefix llvm@22)
+          brew install llvm@23
+          llvm_prefix=$(brew --prefix llvm@23)
           echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
           echo "LLVM_DIR=$llvm_prefix/lib/cmake/llvm" >> "$GITHUB_ENV"
 

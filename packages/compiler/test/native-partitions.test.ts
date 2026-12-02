@@ -808,7 +808,7 @@ describe.runIf(helper !== null)("LLVM program partitions", () => {
     const dir = await mkdtemp(join(tmpdir(), "scriptc-partitions-invariant-group-"));
     dirs.push(dir);
     // After inlining, both reads load through `getelementptr (ptr null, 4)`,
-    // a constant whose uses include the other function's load. LLVM 22.1.8's
+    // a constant whose uses include the other function's load. Upstream LLVM's
     // memory dependence analysis gave each load the other function's load as
     // its value, and the optimizer crashed (MemoryDependenceAnalysis.cpp).
     const read = (name: string, type: "i32" | "i64") => [

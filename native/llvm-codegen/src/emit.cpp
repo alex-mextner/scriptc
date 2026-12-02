@@ -141,18 +141,39 @@ std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv) {
   return Options;
 }
 
-static OptimizationLevel optimizationLevel(StringRef Level) {
+struct OptimizationPolicy {
+  OptimizationLevel Level = OptimizationLevel::O2;
+  bool OptSize = false;
+  bool MinSize = false;
+};
+
+static OptimizationPolicy optimizationPolicy(StringRef Level) {
   if (Level == "0")
-    return OptimizationLevel::O0;
+    return {OptimizationLevel::O0, false, false};
   if (Level == "1")
-    return OptimizationLevel::O1;
+    return {OptimizationLevel::O1, false, false};
   if (Level == "3")
-    return OptimizationLevel::O3;
+    return {OptimizationLevel::O3, false, false};
   if (Level == "s")
-    return OptimizationLevel::Os;
+    return {OptimizationLevel::O2, true, false};
   if (Level == "z")
-    return OptimizationLevel::Oz;
-  return OptimizationLevel::O2;
+    return {OptimizationLevel::O2, true, true};
+  return {OptimizationLevel::O2, false, false};
+}
+
+// LLVM 23 removed OptimizationLevel::Os and OptimizationLevel::Oz; size
+// optimization is driven by optsize / minsize function attributes with O2.
+static void applySizeAttributes(Module &M, OptimizationPolicy Policy) {
+  if (!Policy.OptSize && !Policy.MinSize)
+    return;
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.hasFnAttribute(Attribute::OptimizeNone))
+      continue;
+    if (Policy.OptSize)
+      F.addFnAttr(Attribute::OptimizeForSize);
+    if (Policy.MinSize)
+      F.addFnAttr(Attribute::MinSize);
+  }
 }
 
 namespace {
@@ -165,9 +186,11 @@ struct EmitFailure {
 // Library defaults leave SLP vectorization disabled. Enable both
 // vectorizers for speed builds, without permitting floating-point
 // reassociation or changing the size/debug optimization policies.
-PipelineTuningOptions tuningFor(OptimizationLevel Level) {
+PipelineTuningOptions tuningFor(OptimizationPolicy Policy) {
   PipelineTuningOptions Tuning;
-  if (Level == OptimizationLevel::O2 || Level == OptimizationLevel::O3) {
+  if (!Policy.OptSize && !Policy.MinSize &&
+      (Policy.Level == OptimizationLevel::O2 ||
+       Policy.Level == OptimizationLevel::O3)) {
     Tuning.LoopVectorization = true;
     Tuning.SLPVectorization = true;
   }
@@ -416,8 +439,7 @@ bool hasHashMismatchTag(const Function &F) {
 
 // Whether F has counts from a profile.
 bool hasProfileCounts(const Function &F) {
-  std::optional<Function::ProfileCount> Entry = F.getEntryCount();
-  return Entry && !Entry->isSynthetic();
+  return F.getEntryCount().has_value();
 }
 
 // Runs right after the profile annotation, before inlining and dead code
@@ -648,9 +670,9 @@ struct Pipeline {
   ModuleAnalysisManager MAM;
   PassBuilder PB;
 
-  Pipeline(TargetMachine &Machine, OptimizationLevel Level,
+  Pipeline(TargetMachine &Machine, OptimizationPolicy Policy,
            std::optional<PGOOptions> Profile = std::nullopt)
-      : PB(&Machine, tuningFor(Level), std::move(Profile), &Callbacks) {
+      : PB(&Machine, tuningFor(Policy), std::move(Profile), &Callbacks) {
     PB.registerModuleAnalyses(MAM);
     PB.registerCGSCCAnalyses(CGAM);
     PB.registerFunctionAnalyses(FAM);
@@ -691,8 +713,7 @@ struct Pipeline {
           Done = true;
           if (const auto *M = llvm::any_cast<const Module *>(&IR))
             for (const Function &F : **M) {
-              std::optional<Function::ProfileCount> Entry = F.getEntryCount();
-              if (!F.isDeclaration() && Entry && !Entry->isSynthetic())
+              if (!F.isDeclaration() && F.getEntryCount().has_value())
                 Names.push_back(getIRPGOFuncName(F));
             }
         });
@@ -883,23 +904,24 @@ generateSingleOutputCode(const EmitOptions &Options, Module &M,
 
 std::optional<EmitFailure>
 emitModule(const EmitOptions &Options, Module &M, TargetMachine &Machine,
-           OptimizationLevel Level, std::optional<PGOOptions> Profile,
+           OptimizationPolicy Policy, std::optional<PGOOptions> Profile,
            CodeGenFileType Type, StringRef OutputPath,
            std::vector<SmallString<256>> &Temporaries, ProfileMatch &Match) {
+  applySizeAttributes(M, Policy);
   bool Annotating = Profile && Profile->Action == PGOOptions::IRUse;
   std::string ProfileUse = Annotating ? Profile->ProfileFile : "";
   MatchWeigher Weigher(M);
   if (Annotating)
     M.getContext().setDiagnosticHandler(
         std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
-  Pipeline P(Machine, Level, std::move(Profile));
+  Pipeline P(Machine, Policy, std::move(Profile));
   if (Annotating) {
     // Registered first, so it lists the functions the profile itself
     // annotated, before block counts recover any.
     P.collectAnnotated(Weigher.Annotated);
     P.afterProfileAnnotation(Match);
   }
-  P.PB.buildPerModuleDefaultPipeline(Level).run(M, P.MAM);
+  P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
   if (Annotating)
     Weigher.weigh(ProfileUse, Match);
   useBaselineBodies(M);
@@ -959,11 +981,12 @@ std::optional<EmitFailure> splitParsedModule(const EmitOptions &Options,
 // as long as the backend's optimization and code generation of that
 // partition. A build that uses a profile keeps the pre-link at Level: with
 // the O1 pre-link, profile-guided programs ran up to 3% slower.
-OptimizationLevel preLinkLevel(OptimizationLevel Level, bool UsingProfile) {
-  if (!UsingProfile &&
-      (Level == OptimizationLevel::O2 || Level == OptimizationLevel::O3))
+OptimizationLevel preLinkLevel(OptimizationPolicy Policy, bool UsingProfile) {
+  if (!UsingProfile && !Policy.OptSize && !Policy.MinSize &&
+      (Policy.Level == OptimizationLevel::O2 ||
+       Policy.Level == OptimizationLevel::O3))
     return OptimizationLevel::O1;
-  return Level;
+  return Policy.Level;
 }
 
 // Adds correlated value propagation, which the O2 simplification runs and
@@ -1126,7 +1149,8 @@ compileUnoptimizedPartitions(const EmitOptions &Options,
       return Failures.set({"partition_failed", toString(Mod.takeError())});
     identifyDebugUnits(**Mod, Identity);
     // The O0 pipeline still lowers coroutines and always-inline calls.
-    Pipeline P(*Machine, OptimizationLevel::O0, profileOptions(Options));
+    Pipeline P(*Machine, {OptimizationLevel::O0, false, false},
+               profileOptions(Options));
     P.PB.buildPerModuleDefaultPipeline(OptimizationLevel::O0)
         .run(**Mod, P.MAM);
     raw_svector_ostream Output(Objects[I]);
@@ -1150,8 +1174,9 @@ compileUnoptimizedPartitions(const EmitOptions &Options,
 // after importing, so an edit recompiles only the partitions it can affect.
 std::optional<EmitFailure>
 compileOptimizedPartitions(const EmitOptions &Options,
-                           const PartitionPlan &Plan, OptimizationLevel Level,
-                           StringRef Salt, const ArtifactCache &Cache,
+                           const PartitionPlan &Plan,
+                           OptimizationPolicy Policy, StringRef Salt,
+                           const ArtifactCache &Cache,
                            std::vector<SmallVector<char, 0>> &Objects,
                            ProfileMatch &Match) {
   size_t Count = Plan.Modules.size();
@@ -1201,12 +1226,13 @@ compileOptimizedPartitions(const EmitOptions &Options,
               verify(Mod, "runtime_import_verification_failed"))
         return Failures.set(std::move(*Failure));
     }
+    applySizeAttributes(Mod, Policy);
     SmallVector<char, 0> Bitcode;
     {
       raw_svector_ostream Stream(Bitcode);
       // Profile instrumentation or annotation happens here, before the thin
       // link; the post-link optimization reads the annotated weights.
-      Pipeline P(*Machine, Level, profileOptions(Options));
+      Pipeline P(*Machine, Policy, profileOptions(Options));
       if (Annotating) {
         // Registered first, so it lists the functions the profile itself
         // annotated, before block counts recover any.
@@ -1219,8 +1245,8 @@ compileOptimizedPartitions(const EmitOptions &Options,
       const char *PreLinkMode = std::getenv("SCRIPTC_PRELINK_LEVEL");
       bool OldPreLink = PreLinkMode && std::string(PreLinkMode) == "o1";
       OptimizationLevel PreLink =
-          OldPreLink ? preLinkLevel(Level, Annotating) : Level;
-      if (PreLink != Level)
+          OldPreLink ? preLinkLevel(Policy, Annotating) : Policy.Level;
+      if (PreLink != Policy.Level)
         addPreLinkValuePropagation(P.PB);
       ModulePassManager MPM =
           P.PB.buildThinLTOPreLinkDefaultPipeline(PreLink);
@@ -1266,10 +1292,10 @@ compileOptimizedPartitions(const EmitOptions &Options,
   Config.RelocModel = Reloc::PIC_;
   Config.CodeModel = CodeModel::Small;
   Config.CGOptLevel = codeGenLevel(Options.OptLevel);
-  Config.OptLevel = Level == OptimizationLevel::O1   ? 1
-                    : Level == OptimizationLevel::O3 ? 3
-                                                     : 2;
-  Config.PTO = tuningFor(Level);
+  Config.OptLevel = Policy.Level == OptimizationLevel::O1   ? 1
+                    : Policy.Level == OptimizationLevel::O3 ? 3
+                                                            : 2;
+  Config.PTO = tuningFor(Policy);
   // The thin backend instruments or annotates context-sensitive counts after
   // its inlining (see profileOptions).
   if (!Options.ProfileGenerate.empty() && !Options.ProfileUse.empty()) {
@@ -1488,7 +1514,7 @@ compilePartitions(const EmitOptions &Options, const PartitionPlan &Plan,
   if (Options.OptLevel == "0")
     return compileUnoptimizedPartitions(Options, Plan, Salt, Cache, Objects);
   return compileOptimizedPartitions(Options, Plan,
-                                    optimizationLevel(Options.OptLevel), Salt,
+                                    optimizationPolicy(Options.OptLevel), Salt,
                                     Cache, Objects, Match);
 }
 
@@ -1777,7 +1803,7 @@ void keepCodegenPart(Module &P, const StringMap<size_t> &PartOf, size_t I) {
       GV.setLinkage(GlobalValue::ExternalLinkage);
     }
   if (I != 0)
-    P.setModuleInlineAsm("");
+    P.removeModuleInlineAsm();
   // Constant expressions that only the removed bodies used remain as users.
   for (GlobalVariable &GV : make_early_inc_range(P.globals()))
     if (GV.isDeclaration()) {
@@ -1803,21 +1829,22 @@ void keepCodegenPart(Module &P, const StringMap<size_t> &PartOf, size_t I) {
 // the module whole, the other outputs are empty objects.
 std::optional<EmitFailure>
 emitSplitCodegen(const EmitOptions &Options, Module &M, TargetMachine &Machine,
-                 OptimizationLevel Level, ProfileMatch &Match) {
+                 OptimizationPolicy Policy, ProfileMatch &Match) {
+  applySizeAttributes(M, Policy);
   bool Annotating = !Options.ProfileUse.empty();
   MatchWeigher Weigher(M);
   if (Annotating)
     M.getContext().setDiagnosticHandler(
         std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
   {
-    Pipeline P(Machine, Level, profileOptions(Options));
+    Pipeline P(Machine, Policy, profileOptions(Options));
     if (Annotating) {
       // Registered first, so it lists the functions the profile itself
       // annotated, before block counts recover any.
       P.collectAnnotated(Weigher.Annotated);
       P.afterProfileAnnotation(Match);
     }
-    P.PB.buildPerModuleDefaultPipeline(Level).run(M, P.MAM);
+    P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
   }
   if (Annotating)
     Weigher.weigh(Options.ProfileUse, Match);
@@ -2118,7 +2145,8 @@ std::optional<std::string> optimizeModule(Module &M, TargetMachine &Machine,
                                           const std::string &ProfileGenerate,
                                           const std::string &ProfileUse,
                                           ModuleProfileMatch &Result) {
-  OptimizationLevel Level = optimizationLevel(OptLevel);
+  OptimizationPolicy Policy = optimizationPolicy(OptLevel);
+  applySizeAttributes(M, Policy);
   std::optional<PGOOptions> Profile;
   if (Instrument) {
     Profile = PGOOptions(ProfileGenerate, "", "", "", PGOOptions::IRInstr);
@@ -2145,12 +2173,12 @@ std::optional<std::string> optimizeModule(Module &M, TargetMachine &Machine,
         std::make_unique<ProfileMatchHandler>(Match, &MismatchedNames));
   }
   {
-    Pipeline P(Machine, Level, std::move(Profile));
+    Pipeline P(Machine, Policy, std::move(Profile));
     if (Annotating) {
       P.afterProfileAnnotation(Match);
       P.collectAnnotated(AnnotatedNames);
     }
-    P.PB.buildPerModuleDefaultPipeline(Level).run(M, P.MAM);
+    P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
   }
   Result.Annotated = Match.Annotated.load();
   Result.Mismatched = Match.Mismatched.load();
@@ -2278,14 +2306,14 @@ int emit(const EmitOptions &Options) {
                          ImportStream.str(), Options.DiagnosticFormat);
   }
 
-  OptimizationLevel Level = optimizationLevel(Options.OptLevel);
+  OptimizationPolicy Policy = optimizationPolicy(Options.OptLevel);
   CodeGenFileType Type = Options.FileType == "obj"
                              ? CodeGenFileType::ObjectFile
                              : CodeGenFileType::AssemblyFile;
   if (Options.SplitCodegen) {
     ProfileMatch Match;
     std::optional<EmitFailure> Failure =
-        emitSplitCodegen(Options, *Mod, *Machine, Level, Match);
+        emitSplitCodegen(Options, *Mod, *Machine, Policy, Match);
     if (!Failure)
       Failure = writeRecordedBlocks(Options);
     if (Failure)
@@ -2298,7 +2326,7 @@ int emit(const EmitOptions &Options) {
   std::vector<SmallString<256>> Temporaries;
   ProfileMatch Match;
   std::optional<EmitFailure> Failure =
-      emitModule(Options, *Mod, *Machine, Level, profileOptions(Options), Type,
+      emitModule(Options, *Mod, *Machine, Policy, profileOptions(Options), Type,
                  Options.Outputs[0], Temporaries, Match);
   if (!Failure)
     Failure = publish(Temporaries[0], Options.Outputs[0]);

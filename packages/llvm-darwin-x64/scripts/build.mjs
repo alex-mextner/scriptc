@@ -23,7 +23,7 @@ execFileSync(
     build,
     "-G",
     "Ninja",
-    `-DLLVM_DIR=${process.env.LLVM_DIR ?? "/usr/local/opt/llvm@22/lib/cmake/llvm"}`,
+    `-DLLVM_DIR=${process.env.LLVM_DIR ?? "/usr/local/opt/llvm@23/lib/cmake/llvm"}`,
     `-DSCRIPTC_PACKAGE_VERSION=${manifest.version}`,
     "-DSCRIPTC_HELPER_ARCH=x86_64",
     "-DSCRIPTC_DEFAULT_TARGET=x86_64-apple-macosx14.0.0",

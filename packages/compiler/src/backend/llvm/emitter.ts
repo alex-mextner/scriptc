@@ -7493,9 +7493,8 @@ export class LlEmitter {
   emitDebugLocal(local: IrLocal, slot: string, arg = 0, captured = false): void {
     const debug = this.debug?.local(local, this.debugScope, arg, captured);
     if (!debug) return;
-    this.declare("declare void @llvm.dbg.declare(metadata, metadata, metadata)");
     this.B.entryAllocas.push(
-      `call void @llvm.dbg.declare(metadata ptr ${slot}, metadata ${debug.variable}, metadata ${debug.expression}), !dbg ${debug.location}`,
+      `#dbg_declare(ptr ${slot}, ${debug.variable}, ${debug.expression}, ${debug.location})`,
     );
   }
 

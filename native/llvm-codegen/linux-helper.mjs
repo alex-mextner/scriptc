@@ -56,7 +56,7 @@ export function buildLinuxHelper({ arch, libc, version, build, output }) {
             `-DCMAKE_CXX_COMPILER=${process.env.CXX ?? "c++"}`,
           ]
         : []),
-      `-DLLVM_DIR=${process.env.LLVM_DIR ?? "/usr/lib/llvm-22/lib/cmake/llvm"}`,
+      `-DLLVM_DIR=${process.env.LLVM_DIR ?? "/usr/lib/llvm-23/lib/cmake/llvm"}`,
       `-DSCRIPTC_PACKAGE_VERSION=${version}`,
       `-DSCRIPTC_DEFAULT_TARGET=${triple}`,
       `-DSCRIPTC_DEFAULT_DATA_LAYOUT=${DATA_LAYOUTS[arch]}`,

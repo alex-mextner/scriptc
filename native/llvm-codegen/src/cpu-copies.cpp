@@ -135,11 +135,11 @@ bool countsExecutions(const Module &M) {
 // collected where the executable ran its x86-64-v3 copies gives their
 // baseline copies no runs, and the optimizer treats those as cold code.
 bool ranLess(const Function &Base, const Function &Copy) {
-  std::optional<Function::ProfileCount> Runs = Copy.getEntryCount();
+  std::optional<uint64_t> Runs = Copy.getEntryCount();
   if (!Runs)
     return false;
-  std::optional<Function::ProfileCount> BaseRuns = Base.getEntryCount();
-  return !BaseRuns || BaseRuns->getCount() < Runs->getCount();
+  std::optional<uint64_t> BaseRuns = Base.getEntryCount();
+  return !BaseRuns || *BaseRuns < *Runs;
 }
 
 // Whether Base calls a function defined in the module for another CPU level,

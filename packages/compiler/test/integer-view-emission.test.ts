@@ -59,7 +59,7 @@ console.log(mix(-0, new Uint32Array(3)), floating(1.75, false), observedAfter(1.
     }
     const debug = emitLlvmModule(mod, { debugSources: new Map([[entry, source]]) });
     expect(debug).not.toContain("integer view state");
-    expect(debug).toContain("@llvm.dbg.declare");
+    expect(debug).toContain("#dbg_declare(");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

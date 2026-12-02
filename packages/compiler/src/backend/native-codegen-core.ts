@@ -4,7 +4,7 @@ import { availableParallelism } from "node:os";
 import type { NativeHelperSpec, NativeTargetSpec } from "./targets.js";
 
 export const NATIVE_CODEGEN_PROTOCOL_VERSION = "1";
-export const NATIVE_CODEGEN_LLVM_VERSION = "22.1.8";
+export const NATIVE_CODEGEN_LLVM_VERSION = "23.1.3";
 
 export type NativeCodegenOutputKind = "asm" | "obj";
 

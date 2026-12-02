@@ -109,7 +109,7 @@ for (const backend of ["llvm"] as const) {
         ok: true,
         protocol_version: "1",
         scriptc_package_version: manifest.version,
-        llvm_version: "22.1.8",
+        llvm_version: "23.1.3",
         host_triple: target.llvmTriple,
         targets: [target.llvmBackend],
         supported_targets: [target.llvmTriple],
@@ -161,7 +161,7 @@ for (const backend of ["llvm"] as const) {
       writeFileSync(toolchain, JSON.stringify({ ...config, compiler_version: "other" }));
       await check(1, "version mismatch");
       writeFileSync(toolchain, JSON.stringify(config));
-      await check(0, "1 1.2.3 22.1.8", "helper");
+      await check(0, "1 1.2.3 23.1.3", "helper");
       for (const [field, value] of Object.entries({
         protocol_version: "2",
         llvm_version: "0",

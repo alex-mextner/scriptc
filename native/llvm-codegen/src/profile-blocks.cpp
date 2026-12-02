@@ -281,7 +281,7 @@ std::unique_ptr<BlockCounts> readProfileBlocks(StringRef Path,
 void annotateFromBlocks(Function &F, const FunctionBlocks &Record,
                         const ProfileSummaryInfo &Summary) {
   if (Record.EntryCount == 0 || Record.Blocks.empty()) {
-    F.setEntryCount(Function::ProfileCount(0, Function::PCT_Real));
+    F.setEntryCount(0);
     if (Summary.hasProfileSummary() && !F.hasFnAttribute(Attribute::Hot))
       F.addFnAttr(Attribute::Cold);
     return;
@@ -401,7 +401,8 @@ void annotateFromBlocks(Function &F, const FunctionBlocks &Record,
       Instruction *Terminator = Block.getTerminator();
       if (Source == Node.end() || Flow.Blocks[Source->second].Flow == 0 ||
           Terminator->getNumSuccessors() < 2 ||
-          !(isa<BranchInst>(Terminator) || isa<SwitchInst>(Terminator) ||
+          !(isa<UncondBrInst, CondBrInst>(Terminator) ||
+            isa<SwitchInst>(Terminator) ||
             isa<IndirectBrInst>(Terminator) || isa<InvokeInst>(Terminator) ||
             isa<CallBrInst>(Terminator)))
         continue;
@@ -420,7 +421,7 @@ void annotateFromBlocks(Function &F, const FunctionBlocks &Record,
         setProfMetadata(Terminator, Counts, Max);
     }
   }
-  F.setEntryCount(Function::ProfileCount(EntryCount, Function::PCT_Real));
+  F.setEntryCount(EntryCount);
   markFrequency(F, EntryCount, MaxCount, Summary);
 }
 
@@ -435,17 +436,17 @@ void BlockRecorder::addNeverRan(const Function &F) {
 }
 
 void BlockRecorder::add(const Function &F) {
-  std::optional<Function::ProfileCount> Entry = F.getEntryCount();
-  if (!Entry || Entry->isSynthetic())
+  std::optional<uint64_t> Entry = F.getEntryCount();
+  if (!Entry)
     return;
   std::string Text;
   raw_string_ostream OS(Text);
   OS << "f ";
   writeEscaped(OS, F.getName());
-  if (Entry->getCount() == 0) {
+  if (*Entry == 0) {
     OS << " 0 0\n";
   } else {
-    OS << ' ' << Entry->getCount() << ' ' << F.size() << '\n';
+    OS << ' ' << *Entry << ' ' << F.size() << '\n';
     Function &Mutable = const_cast<Function &>(F);
     DominatorTree Dominators(Mutable);
     LoopInfo Loops(Dominators);

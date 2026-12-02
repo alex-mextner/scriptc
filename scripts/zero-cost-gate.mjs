@@ -591,7 +591,7 @@ const sha256 = (file) => createHash("sha256").update(readFileSync(file)).digest(
 
 /** llvm-objdump from PATH or the pinned LLVM install, or null. */
 function llvmObjdump() {
-  for (const candidate of ["llvm-objdump", "llvm-objdump-22", "/usr/lib/llvm-22/bin/llvm-objdump"])
+  for (const candidate of ["llvm-objdump", "llvm-objdump-23", "/usr/lib/llvm-23/bin/llvm-objdump"])
     if (spawnSync(candidate, ["--version"]).status === 0) return candidate;
   const config = spawnSync("llvm-config", ["--bindir"], { encoding: "utf8" });
   const fromConfig = config.status === 0 ? join(config.stdout.trim(), "llvm-objdump") : null;

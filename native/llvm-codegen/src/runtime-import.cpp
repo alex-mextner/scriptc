@@ -357,7 +357,7 @@ void prepareImport(Module &Runtime, const std::vector<std::string> &Roots) {
   // Module-level assembly defines symbols in the runtime object (musl's
   // getcontext/setcontext); the linker would otherwise copy it verbatim into
   // the program and define those symbols twice.
-  Runtime.setModuleInlineAsm("");
+  Runtime.removeModuleInlineAsm();
 
   // Module flags, identification, and autolink metadata describe the runtime
   // object, which is linked separately; none of it applies to program code.
@@ -460,7 +460,7 @@ void pruneRuntimeImport(Module &Runtime) {
       Unused.push_back(&GV);
   for (GlobalValue *GV : Unused)
     GV->eraseFromParent();
-  Runtime.setModuleInlineAsm("");
+  Runtime.removeModuleInlineAsm();
 }
 
 std::optional<std::string>
