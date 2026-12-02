@@ -851,6 +851,9 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   // the out-of-line scr_exc_pending call; per-call checks inline the
   // test (pendingTestLines).
   if (entryMayThrow || runsLoop) emitter.declare(`declare zeroext i1 @scr_exc_pending()`);
+  if (emitter.wasmFreestanding && emitter.omitMain && entryMayThrow) {
+    emitter.declare(`declare void @scr_exc_clear()`);
+  }
   // An artifact that carries its support closure owns the runtime's
   // exception state, internal to it: when its initializer or a kept export
   // may throw, its host reads and clears a throw through the initializer's
@@ -1520,22 +1523,67 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
         `@__scriptc_wasm_inited = internal global i8 0`,
         `declare void @__wasm_call_ctors()`,
         ``,
-        `define internal void @__scriptc_wasm_ensure_init() ${FN_ATTRS} {`,
-        `entry:`,
-        `  %done = load i8, ptr @__scriptc_wasm_inited`,
-        `  %ok = icmp ne i8 %done, 0`,
-        `  br i1 %ok, label %ready, label %run`,
-        `run:`,
-        `  store i8 1, ptr @__scriptc_wasm_inited`,
-        `  call void @__wasm_call_ctors()`,
-        ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
-        ...stamps,
-        `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
-        `  br label %ready`,
-        `ready:`,
-        `  ret void`,
-        `}`,
-        ``,
+        ...(entryMayThrow && emitter.exportInit !== null
+          ? [
+              `define internal void @__scriptc_wasm_run_init() ${FN_ATTRS} {`,
+              `entry:`,
+              `  %done = load i8, ptr @__scriptc_wasm_inited`,
+              `  %ok = icmp ne i8 %done, 0`,
+              `  br i1 %ok, label %ready, label %run`,
+              `run:`,
+              `  store i8 1, ptr @__scriptc_wasm_inited`,
+              `  call void @__wasm_call_ctors()`,
+              ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+              ...stamps,
+              `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
+              `  br label %ready`,
+              `ready:`,
+              `  ret void`,
+              `}`,
+              ``,
+              `define internal void @__scriptc_wasm_ensure_init() ${FN_ATTRS} {`,
+              `entry:`,
+              `  %done = load i8, ptr @__scriptc_wasm_inited`,
+              `  %ok = icmp ne i8 %done, 0`,
+              `  br i1 %ok, label %ready, label %run`,
+              `run:`,
+              `  call void @__scriptc_wasm_run_init()`,
+              `  %exc = call zeroext i1 @scr_exc_pending()`,
+              `  br i1 %exc, label %uncaught, label %ready`,
+              `uncaught:`,
+              `  call void @scr_exc_clear() cold`,
+              `  unreachable`,
+              `ready:`,
+              `  ret void`,
+              `}`,
+              ``,
+            ]
+          : [
+              `define internal void @__scriptc_wasm_ensure_init() ${FN_ATTRS} {`,
+              `entry:`,
+              `  %done = load i8, ptr @__scriptc_wasm_inited`,
+              `  %ok = icmp ne i8 %done, 0`,
+              `  br i1 %ok, label %ready, label %run`,
+              `run:`,
+              `  store i8 1, ptr @__scriptc_wasm_inited`,
+              `  call void @__wasm_call_ctors()`,
+              ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+              ...stamps,
+              `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
+              ...(entryMayThrow
+                ? [
+                    `  %exc = call zeroext i1 @scr_exc_pending()`,
+                    `  br i1 %exc, label %uncaught, label %ready`,
+                    `uncaught:`,
+                    `  call void @scr_exc_clear() cold`,
+                    `  unreachable`,
+                  ]
+                : [`  br label %ready`]),
+              `ready:`,
+              `  ret void`,
+              `}`,
+              ``,
+            ]),
       );
     }
     if (emitter.exportInit !== null) {
@@ -1549,7 +1597,9 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       // through it every imported module's; each returns at once when its
       // module is loaded, so a repeat call changes nothing. The host learns
       // of a top-level throw from the result; the exception stays pending
-      // for it to read. The error-class interval stamps stay main's: every
+      // for it to read (except on freestanding wasm32, which has no host
+      // exception-clear accessor and therefore clears the pending exception
+      // before returning 1). The error-class interval stamps stay main's: every
       // kept-exports object of a host shares the runtime's one table, which
       // no object may renumber for the others, and an object that names no
       // runtime symbol links without the runtime. An object that emits stack
@@ -1559,7 +1609,9 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       // instance instead, so its initializer also stamps the intervals first,
       // as main does; both are stores a repeat call makes again unchanged.
       const owned = emitter.wasmFreestanding
-        ? [`  call void @__scriptc_wasm_ensure_init()`]
+        ? [
+            `  call void @${entryMayThrow ? "__scriptc_wasm_run_init" : "__scriptc_wasm_ensure_init"}()`,
+          ]
         : [
             ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
             ...(emitter.supportClosure ? stamps : []),
@@ -1572,10 +1624,23 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
         `define i32 @${exportInitSymbol(emitter.mod, emitter.exportInit)}() ${FN_ATTRS}${exportInitAttr} {`,
         `entry:`,
         ...owned,
-        ...(entryMayThrow
-          ? [`  %exc = call zeroext i1 @scr_exc_pending()`, `  %threw = zext i1 %exc to i32`]
-          : []),
-        `  ret i32 ${entryMayThrow ? "%threw" : "0"}`,
+        ...(entryMayThrow && emitter.wasmFreestanding
+          ? [
+              `  %exc = call zeroext i1 @scr_exc_pending()`,
+              `  br i1 %exc, label %threw, label %ok`,
+              `threw:`,
+              `  call void @scr_exc_clear() cold`,
+              `  ret i32 1`,
+              `ok:`,
+              `  ret i32 0`,
+            ]
+          : entryMayThrow
+            ? [
+                `  %exc = call zeroext i1 @scr_exc_pending()`,
+                `  %threw = zext i1 %exc to i32`,
+                `  ret i32 %threw`,
+              ]
+            : [`  ret i32 0`]),
         `}`,
         ``,
       );

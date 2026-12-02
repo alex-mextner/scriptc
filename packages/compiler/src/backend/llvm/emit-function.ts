@@ -1353,6 +1353,20 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     };
     const wasmExportAttr = (exportName: string): string =>
       emitter.wasmFreestanding ? ` "wasm-export-name"="${exportName.replaceAll('"', '\\"')}"` : "";
+    // A freestanding wasm32 export has no host exception channel: an uncaught
+    // exception escaping a top-level export must clear the pending exception
+    // (so it never leaks or poisons subsequent calls into the instance) and
+    // trap cleanly rather than silently returning 0/null/void.
+    const wasmUncaughtCheck = emitter.wasmFreestanding && emitter.mayThrow.has(fn.name);
+    if (wasmUncaughtCheck) emitter.declare(`declare void @scr_exc_clear()`);
+    const wasmUncaughtTrap = (okLabel: string): string[] => [
+      ...emitter.pendingTestLines("%exc.pend"),
+      `  br i1 %exc.pend, label %exc.uncaught, label %${okLabel}`,
+      `exc.uncaught:`,
+      `  call void @scr_exc_clear() cold`,
+      `  unreachable`,
+      `${okLabel}:`,
+    ];
     if (int32Abi?.recordUnion !== undefined) {
       // Exported boundaries keep the boxed `ptr` ABI by forwarding through the
       // boxed wrapper rather than exposing the internal register struct.
@@ -1364,10 +1378,18 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         (p, index) => `${p.byRef !== undefined ? "ptr" : emitter.llType(p.type)} %a${index}`,
       );
       const { lines } = lend(() => false);
-      lines.push(
-        `  %r = tail call ${extRet} @${symbol}(${extArgs.join(", ")})`,
-        `  ret ${extRet} %r`,
-      );
+      if (wasmUncaughtCheck) {
+        lines.push(
+          `  %r = call ${extRet} @${symbol}(${extArgs.join(", ")})`,
+          ...wasmUncaughtTrap("exc.ok"),
+          `  ret ${extRet} %r`,
+        );
+      } else {
+        lines.push(
+          `  %r = tail call ${extRet} @${symbol}(${extArgs.join(", ")})`,
+          `  ret ${extRet} %r`,
+        );
+      }
       entry = (sym) =>
         `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
     } else {
@@ -1397,25 +1419,42 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       // is borrowed from an argument (receivers.ts borrowedReturns) returns
       // +0, so the wrapper takes the caller's reference, as the owning
       // adapter does for program callers.
-      if (ret === "void")
-        lines.push(`  tail call void @${targetSym}(${extArgs.join(", ")})`, `  ret void`);
-      else if (emitter.borrowedReturns.has(fn.name) && isRefCounted(fn.returnType))
+      if (ret === "void") {
+        if (wasmUncaughtCheck) {
+          lines.push(
+            `  call void @${targetSym}(${extArgs.join(", ")})`,
+            ...wasmUncaughtTrap("exc.ok"),
+            `  ret void`,
+          );
+        } else {
+          lines.push(`  tail call void @${targetSym}(${extArgs.join(", ")})`, `  ret void`);
+        }
+      } else if (emitter.borrowedReturns.has(fn.name) && isRefCounted(fn.returnType)) {
+        const nullPred = wasmUncaughtCheck ? "exc.ok" : block;
         lines.push(
           `  %r = call ptr @${targetSym}(${extArgs.join(", ")})`,
+          ...(wasmUncaughtCheck ? wasmUncaughtTrap("exc.ok") : []),
           `  %some = icmp ne ptr %r, null`,
           `  br i1 %some, label %own, label %done`,
           `own:`,
           `  %owned = call ptr ${retainSym(emitter.shapeHost, fn.returnType)}(ptr %r)`,
           `  br label %done`,
           `done:`,
-          `  %v = phi ptr [ %owned, %own ], [ null, %${block} ]`,
+          `  %v = phi ptr [ %owned, %own ], [ null, %${nullPred} ]`,
           `  ret ptr %v`,
         );
-      else
+      } else if (wasmUncaughtCheck) {
+        lines.push(
+          `  %r = call ${ret} @${targetSym}(${extArgs.join(", ")})`,
+          ...wasmUncaughtTrap("exc.ok"),
+          `  ret ${ret} %r`,
+        );
+      } else {
         lines.push(
           `  %r = tail call ${ret} @${targetSym}(${extArgs.join(", ")})`,
           `  ret ${ret} %r`,
         );
+      }
       entry = (sym) =>
         `\ndefine ${ret} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
     }

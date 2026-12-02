@@ -1529,4 +1529,185 @@ export function runOomRound(n: number, huge: number): number {
       await rm(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test("freestanding wasm32 UTF-16 length cache stays within its 128-slot table alongside live heap graphs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-u16len-"));
+    try {
+      const entry = join(dir, "u16len_heap.ts");
+      const outWasm = join(dir, "u16len_heap.wasm");
+      await writeFile(
+        entry,
+        `
+class Holder {
+  peer: Holder | null = null;
+  items: Uint8Array[] = [];
+  tag: string = "";
+}
+
+function buildLongUtf8(seed: number): string {
+  // > 64 bytes and non-ASCII so scr_str_utf16_len populates scr_u16len_tab
+  // and scr_str_release calls scr_u16len_forget across distinct heap addresses.
+  const base = "long-prefix-for-utf16-length-cache-regression-test-with-accented-char-\\u00e9-";
+  return base + String(seed) + "-" + String(seed * 7) + "-\\u00e9-tail";
+}
+
+export function runStress(rounds: number): number {
+  let checksum = 0;
+  for (let r = 0; r < rounds; r = (r + 1) | 0) {
+    const keep: Holder[] = [];
+    const bufs: Uint8Array[] = [];
+    const strs: string[] = [];
+    for (let i = 0; i < 16; i = (i + 1) | 0) {
+      const s = buildLongUtf8(r * 31 + i);
+      const len = s.length;
+      if (len < 70 || len > 120) return -1;
+      checksum = (checksum + len) | 0;
+      strs.push(s);
+
+      const h = new Holder();
+      h.tag = s;
+      const b = new Uint8Array(64);
+      b[0] = (r + i) & 0xff;
+      b[63] = (r ^ i) & 0xff;
+      h.items.push(b);
+      if (keep.length > 0) {
+        const prev = keep[keep.length - 1]!;
+        h.peer = prev;
+        prev.peer = h;
+      }
+      keep.push(h);
+      bufs.push(b);
+    }
+    // Verify none of the live holders, arrays, or buffers were overwritten.
+    for (let i = 0; i < keep.length; i = (i + 1) | 0) {
+      const h = keep[i]!;
+      const b = bufs[i]!;
+      if (h.items.length !== 1) return -2;
+      if (h.items[0]!.length !== 64) return -3;
+      if (b[0] !== ((r + i) & 0xff) || b[63] !== ((r ^ i) & 0xff)) return -4;
+      if (h.tag.length !== strs[i]!.length) return -5;
+    }
+    // Break cycles on half the rounds and let the cycle collector reclaim the rest.
+    if ((r & 1) === 0) {
+      for (let i = 0; i < keep.length; i = (i + 1) | 0) {
+        keep[i]!.peer = null;
+      }
+    }
+  }
+  return checksum;
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+        wasmImportMemory: true,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const mod = new WebAssembly.Module(new Uint8Array(await readFile(outWasm)));
+      const mem = new WebAssembly.Memory({ initial: 16, maximum: 512 });
+      const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
+      const { runStress } = inst.exports as { runStress: (rounds: number) => number };
+
+      // Compute the exact expected checksum in JS.
+      let expected = 0;
+      for (let r = 0; r < 60; r++) {
+        for (let i = 0; i < 16; i++) {
+          const seed = r * 31 + i;
+          const s = `long-prefix-for-utf16-length-cache-regression-test-with-accented-char-\u00e9-${seed}-${seed * 7}-\u00e9-tail`;
+          expected = (expected + s.length) | 0;
+        }
+      }
+      expect(runStress(60)).toBe(expected);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("uncaught exception escaping a freestanding wasm32 export traps cleanly and clears scr_exc_active", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-uncaught-"));
+    try {
+      const entry = join(dir, "uncaught.ts");
+      const outWasm = join(dir, "uncaught.wasm");
+      await writeFile(
+        entry,
+        `
+function maybeFail(flag: number): number {
+  if (flag !== 0) {
+    throw new RangeError("bad flag " + String(flag));
+  }
+  return 42;
+}
+
+export function runThrowing(flag: number): number {
+  return maybeFail(flag);
+}
+
+export function runVoidThrowing(flag: number): void {
+  maybeFail(flag);
+}
+
+export function runCaught(flag: number): number {
+  try {
+    return maybeFail(flag);
+  } catch (e) {
+    if (e instanceof RangeError) return -7;
+    return -99;
+  }
+}
+
+export function runHealthy(x: number): number {
+  const s = "val:" + String(x);
+  return (s.length + maybeFail(0)) | 0;
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+        wasmImportMemory: true,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const mod = new WebAssembly.Module(new Uint8Array(await readFile(outWasm)));
+      const mem = new WebAssembly.Memory({ initial: 8, maximum: 64 });
+      const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
+      const { runThrowing, runVoidThrowing, runCaught, runHealthy } = inst.exports as {
+        runThrowing: (flag: number) => number;
+        runVoidThrowing: (flag: number) => void;
+        runCaught: (flag: number) => number;
+        runHealthy: (x: number) => number;
+      };
+
+      expect(runThrowing(0)).toBe(42);
+      expect(runCaught(1)).toBe(-7);
+
+      // Uncaught exception escaping a value-returning export traps instead of returning 0.
+      expect(() => runThrowing(1)).toThrow(WebAssembly.RuntimeError);
+      // scr_exc_active was cleared before trapping, so subsequent calls stay healthy!
+      expect(runHealthy(123)).toBe("val:123".length + 42);
+      expect(runThrowing(0)).toBe(42);
+      expect(runCaught(2)).toBe(-7);
+
+      // Uncaught exception escaping a void-returning export also traps and clears state.
+      expect(() => runVoidThrowing(3)).toThrow(WebAssembly.RuntimeError);
+      expect(runHealthy(9999)).toBe("val:9999".length + 42);
+      expect(runThrowing(0)).toBe(42);
+
+      // Repeated uncaught throws do not poison the instance or leak unboundedly.
+      for (let i = 1; i <= 20; i++) {
+        expect(() => runThrowing(i)).toThrow(WebAssembly.RuntimeError);
+        expect(runHealthy(i)).toBe(`val:${i}`.length + 42);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

@@ -124,11 +124,17 @@ static SCR_TL bool scr_sidx_cleanup_registered;
 static SCR_TL size_t scr_sidx_active;
 
 /* UTF-16 length table (scr_str_utf16_len below). */
+#ifndef SCR_U16LEN_BITS
 #if defined(__wasm__) && !defined(__wasi__)
-#define SCR_U16LEN_N 128
+#define SCR_U16LEN_BITS 7
 #else
-#define SCR_U16LEN_N 1024
+#define SCR_U16LEN_BITS 10
 #endif
+#endif
+#define SCR_U16LEN_N (1u << SCR_U16LEN_BITS)
+_Static_assert(SCR_U16LEN_BITS > 0 && SCR_U16LEN_BITS < 64 &&
+                   SCR_U16LEN_N == (1u << SCR_U16LEN_BITS),
+               "scr_u16len_slot shifts a 64-bit hash by (64 - SCR_U16LEN_BITS)");
 typedef struct {
   const ScrStr *s;
   size_t units;
@@ -225,7 +231,7 @@ static __attribute__((noinline)) void scr_sidx_purge_active(const ScrStr *s) {
 static inline ScrU16Len *scr_u16len_slot(const ScrStr *s) {
   if (!scr_u16len_tab) return NULL;
   uint64_t h = ((uint64_t)(uintptr_t)s >> 4) * UINT64_C(0x9E3779B97F4A7C15);
-  return &scr_u16len_tab[h >> 54];
+  return &scr_u16len_tab[h >> (64 - SCR_U16LEN_BITS)];
 }
 
 static inline void scr_u16len_forget(const ScrStr *s) {
