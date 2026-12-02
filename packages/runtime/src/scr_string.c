@@ -596,6 +596,23 @@ static __attribute__((noinline, cold)) ScrStr *scr_str_concat_joined(ScrStr *a, 
   return s;
 }
 
+/* Capacity threshold where geometric growth switches from 2x (floor 64) to
+ * 1.5x so small and medium append loops stay O(log L) allocations while
+ * multi-megabyte strings keep bounded slack and transition cleanly into
+ * page-run reallocs (scr_mem_realloc_ref, 128 KiB). */
+#define SCR_STR_GROW_OWNED_MIN ((size_t)128 << 10)
+
+static inline size_t scr_str_next_cap(size_t cap, size_t need) {
+  size_t grown;
+  if (cap < SCR_STR_GROW_OWNED_MIN) {
+    grown = cap < 32 ? 64 : (cap <= SCR_STR_MAX_CAP / 2 ? cap * 2 : SCR_STR_MAX_CAP);
+  } else {
+    size_t half = cap >> 1;
+    grown = (half + 16 > SCR_STR_MAX_CAP - cap) ? SCR_STR_MAX_CAP : cap + half + 16;
+  }
+  return grown > need ? grown : need;
+}
+
 ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   if (a->len == 0) return scr_str_retain(b);
   if (b->len == 0) return scr_str_retain(a);
@@ -639,14 +656,14 @@ ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
    * can still benefit from the spare-block cache above. */
   size_t newcap = newlen;
   if (a->rc == 1) {
-    size_t grown = (size_t)a->cap + (a->cap >> 1) + 16;
-    if (grown > newcap) newcap = grown;
+    newcap = scr_str_next_cap((size_t)a->cap, newlen);
   } else if (newlen >= 512 && newlen <= (SIZE_MAX - sizeof(ScrStr) - 1) / 2) {
     newcap = newlen + (newlen >> 1);
   }
   if (newcap > SCR_STR_MAX_CAP && newlen <= SCR_STR_MAX_CAP) newcap = SCR_STR_MAX_CAP;
-  ScrStr *s = scr_str_take_spare(newlen);
-  if (!s) s = scr_str_alloc(newlen, newcap);
+  ScrStr *s = scr_str_take_spare(newcap);
+  if (s) s->len = newlen;
+  else s = scr_str_alloc(newlen, newcap);
   if (!s) return NULL;
   scr_copy_bytes(s->data, a->data, a->len);
   scr_copy_bytes(s->data + a->len, b->data, b->len);
@@ -724,13 +741,12 @@ scr_str_concat_mixed_bytes(ScrStr *head, ScrStr *const *parts, const double *num
   } else {
     size_t newcap = newlen;
     if (head && head->rc == 1) {
-      size_t grown = (size_t)head->cap + (head->cap >> 1) + 16;
-      if (grown > newcap) newcap = grown;
+      newcap = scr_str_next_cap((size_t)head->cap, newlen);
     } else if (newlen >= 512 && newlen <= (SIZE_MAX - sizeof(ScrStr) - 1) / 2) {
       newcap = newlen + (newlen >> 1);
     }
     if (newcap > SCR_STR_MAX_CAP) newcap = SCR_STR_MAX_CAP;
-    out = scr_str_take_spare(newlen);
+    out = scr_str_take_spare(newcap);
     if (!out) out = scr_str_alloc(newlen, newcap);
     if (!out) return NULL;
     if (base) scr_copy_bytes(out->data, head->data, base);
@@ -878,28 +894,19 @@ static inline void scr_copy_piece(char *dst, const char *src, size_t n) {
   }
 }
 
-/* The capacity from which a full block that the caller owns alone grows
- * itself: grown by half it is past the size at which the allocator makes a
- * growing block a run of pages (scr_mem_realloc_ref, 128 KiB), which grows
- * in place up to its last chunk and by moving its pages beyond. A smaller
- * block's regrow is a copy into a second block, as scr_str_concat's is, with
- * a reallocation's bookkeeping on top, so a full small block stays
- * scr_str_concat's. */
-#define SCR_STR_GROW_OWNED_MIN ((size_t)128 << 10)
-
 /* Room for `more` further bytes in a string the caller owns alone and is
- * consuming: the block itself grows (in place where the allocator can
- * extend it, by moving its pages beyond) instead of being copied
- * into a second block, by the slack scr_str_concat gives a copy, so a text
- * holds no more memory than one built there. The bytes do not change, so a
- * proven-ASCII fact survives the regrow's reset. */
+ * consuming: the block itself grows geometrically (in place where the
+ * allocator can extend it, or moving pages beyond SCR_STR_GROW_OWNED_MIN)
+ * so repeated `out += piece` loops stay O(L) time with O(log L) growths at
+ * every size, while immutable strings that never enter consuming concat keep
+ * exact allocations. The bytes do not change, so a proven-ASCII fact
+ * survives the regrow's reset. */
 static ScrStr *scr_str_grow_owned(ScrStr *a, size_t more) {
-  if (more > SCR_STR_MAX_CAP - a->len) scr_oom();
+  if (more > SCR_STR_MAX_CAP - a->len) SCR_OOM_RET(NULL);
   size_t need = a->len + more;
-  size_t grown = (size_t)a->cap + (a->cap >> 1) + 16;
-  if (grown > SCR_STR_MAX_CAP) grown = SCR_STR_MAX_CAP;
+  size_t newcap = scr_str_next_cap((size_t)a->cap, need);
   bool ascii = a->ascii;
-  ScrStr *grown_a = scr_str_regrow(a, grown > need ? grown : need);
+  ScrStr *grown_a = scr_str_regrow(a, newcap);
   if (!grown_a) return NULL;
   if (ascii) grown_a->ascii = 1;
   return grown_a;
@@ -943,10 +950,11 @@ static __attribute__((noinline)) ScrStr *scr_str_concat_move_general(ScrStr *a, 
   return a;
 }
 
-/* A full block of at least SCR_STR_GROW_OWNED_MIN that only the moved
- * reference holds: it grows itself and takes the piece in place. */
+/* A full block that only the moved reference holds: it grows geometrically
+ * and takes the piece in place. */
 static __attribute__((noinline)) ScrStr *scr_str_concat_move_full(ScrStr *a, ScrStr *b) {
-  if (a == b || a->len - 1 >= (size_t)a->cap) return scr_str_concat_release(a, b);
+  if (a == b || a->len - 1 >= (size_t)a->cap || scr_str_seam_joins(a, b))
+    return scr_str_concat_release(a, b);
   ScrStr *grown = scr_str_grow_owned(a, b->len);
 #ifdef SCR_FALLIBLE_OOM
   if (!grown) return a;
@@ -955,15 +963,11 @@ static __attribute__((noinline)) ScrStr *scr_str_concat_move_full(ScrStr *a, Scr
 }
 
 ScrStr *scr_str_concat_move(ScrStr *a, ScrStr *b) {
-  /* A shared or immortal text is never appended to, and a full block
-   * below the size that grows itself is copied with slack: both are what
-   * this function was before the in-place paths, a test or two later. */
+  /* A shared or immortal text is never appended to; a uniquely-owned block
+   * that fills up grows geometrically in place regardless of size. */
   if (a->rc != 1) return scr_str_concat_release(a, b);
   size_t alen = a->len, blen = b->len, cap = (size_t)a->cap;
-  if (cap - alen < blen) {
-    if (cap >= SCR_STR_GROW_OWNED_MIN) return scr_str_concat_move_full(a, b);
-    return scr_str_concat_release(a, b);
-  }
+  if (cap - alen < blen) return scr_str_concat_move_full(a, b);
   if (a == b) return scr_str_concat_release(a, b); /* `s = s + s` */
   /* The step of an append loop as a leaf: a proven-ASCII piece of 1 to 64
    * bytes appended to a proven-ASCII text of more than four bytes (a
@@ -988,7 +992,14 @@ ScrStr *scr_str_concat_move(ScrStr *a, ScrStr *b) {
 
 ScrStr *scr_str_concat_move_char_code(ScrStr *a, double code) {
   uint32_t cp = scr_to_uint32(code) & 0xFFFFu;
-  if (cp < 0x80 && a->rc == 1 && a->cap > a->len) {
+  if (cp < 0x80 && a->rc == 1 && a->len != SIZE_MAX) {
+    if (a->cap <= a->len) {
+      ScrStr *grown = scr_str_grow_owned(a, 1);
+#ifdef SCR_FALLIBLE_OOM
+      if (!grown) return a;
+#endif
+      a = grown;
+    }
     /* scr_str_concat's in-place append of one ASCII byte: the string stays
      * ASCII if it was, and a non-ASCII string's index facts below the old
      * end stay valid (scr_sidx_concat_append). */

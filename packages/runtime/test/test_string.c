@@ -538,6 +538,53 @@ static void in_place_append_asserts(void) {
     scr_str_release(big);
   }
 
+  /* Building a 10,000-char string one byte at a time via scr_str_concat_move
+   * and scr_str_concat_move_char_code grows geometrically (O(log N) growths)
+   * below 128 KiB, while immutable scr_str_new strings keep exact capacity. */
+  {
+    ScrStr *exact = scr_str_new("immutable", 9);
+    APPEND_CHECK(exact->len == 9 && (size_t)exact->cap == 9, "immutable strings keep exact cap");
+    scr_str_release(exact);
+
+    ScrStr *ch = scr_str_new("x", 1);
+    ScrStr *out = scr_str_new("", 0);
+    size_t growths = 0, last_cap = (size_t)out->cap;
+    for (size_t i = 0; i < 10000; i++) {
+      out = scr_str_concat_move(out, ch);
+      if ((size_t)out->cap != last_cap) {
+        growths++;
+        last_cap = (size_t)out->cap;
+      }
+    }
+    APPEND_CHECK(out->len == 10000 && out->rc == 1 && out->data[10000] == '\0' &&
+                     scr_str_known_ascii(out) && growths <= 16,
+                 "10,000-char scr_str_concat_move loop grows in O(log N) steps");
+    bool ok = true;
+    for (size_t i = 0; i < 10000; i++)
+      if (out->data[i] != 'x') ok = false;
+    APPEND_CHECK(ok, "10,000-char scr_str_concat_move content");
+    scr_str_release(out);
+    scr_str_release(ch);
+
+    ScrStr *cc = scr_str_new("", 0);
+    size_t cc_growths = 0, cc_cap = (size_t)cc->cap;
+    for (size_t i = 0; i < 10000; i++) {
+      cc = scr_str_concat_move_char_code(cc, (double)('a' + (i % 26)));
+      if ((size_t)cc->cap != cc_cap) {
+        cc_growths++;
+        cc_cap = (size_t)cc->cap;
+      }
+    }
+    APPEND_CHECK(cc->len == 10000 && cc->rc == 1 && cc->data[10000] == '\0' &&
+                     scr_str_known_ascii(cc) && cc_growths <= 16,
+                 "10,000-char scr_str_concat_move_char_code loop grows in O(log N) steps");
+    bool cc_ok = true;
+    for (size_t i = 0; i < 10000; i++)
+      if (cc->data[i] != (char)('a' + (i % 26))) cc_ok = false;
+    APPEND_CHECK(cc_ok, "10,000-char scr_str_concat_move_char_code content");
+    scr_str_release(cc);
+  }
+
   /* A shared text is copied by both forms and keeps its bytes. */
   ScrStr *seed = scr_str_new("0123456789", 10);
   APPEND_CHECK(scr_str_utf16_len(seed) == 10.0 && scr_str_known_ascii(seed), "10 ASCII bytes");
