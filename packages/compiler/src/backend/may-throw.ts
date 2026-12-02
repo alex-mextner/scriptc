@@ -1,7 +1,12 @@
 /* Cheap whole-module may-throw analysis (see computeMayThrow). Pure function
  * of the IR module; the emitter consults the result to place unwind checks. */
 import type { IrExpr, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
-import { isFfiCallbackParam, MAY_THROW_ARR_METHODS, MAY_THROW_BYTES_METHODS } from "../ir/ir.js";
+import {
+  isFfiCallbackParam,
+  isRefCounted,
+  MAY_THROW_ARR_METHODS,
+  MAY_THROW_BYTES_METHODS,
+} from "../ir/ir.js";
 import { MAY_THROW_LIB_FNS } from "../ir/builtin-effects.js";
 import type { IrLibFn } from "../ir/builtin-signatures.js";
 import { byteNumberAccess, byteNumberRange, isDataViewNumberMethod } from "../ir/byte-numbers.js";
@@ -36,6 +41,70 @@ import type { FactsIndex } from "../contracts/facts-index.js";
  * there. The NoThrow check (contracts/check.ts) holds on every target, so a size is proven only
  * up to this. */
 const TYPED_ARRAY_MAX_LENGTH = 0x1fffffff;
+
+/** Methods whose runtime paths allocate heap storage and can therefore raise
+ * a catchable out-of-memory RangeError when `fallibleAlloc` is active. */
+const ALLOC_BYTES_METHODS: ReadonlySet<string> = new Set([
+  "slice",
+  "subarray",
+  "toReversed",
+  "with",
+  "join",
+  "toArray",
+  "toString",
+  "toStringVar",
+  "buffer",
+  "dataViewNew",
+  "bufferView",
+]);
+const ALLOC_ARR_METHODS: ReadonlySet<string> = new Set([
+  "push",
+  "pushSpread",
+  "concatSpread",
+  "unshift",
+  "unshiftSpread",
+  "pop",
+  "shift",
+  "join",
+  "slice",
+  "toReversed",
+  "sortPrimitive",
+  "toSortedPrimitive",
+  "sortValues",
+  "sortDense",
+  "toSpliced",
+  "with",
+  "withUndefined",
+  "splice",
+  "spliceInsert",
+  "flatCopy",
+  "flatOne",
+]);
+const ALLOC_STR_METHODS: ReadonlySet<string> = new Set([
+  "charAt",
+  "slice",
+  "substring",
+  "repeat",
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "split",
+  "padStart",
+  "padEnd",
+  "toLowerCase",
+  "toUpperCase",
+  "normalize",
+  "toWellFormed",
+  "cpAtByte",
+]);
+const ALLOC_MAP_METHODS: ReadonlySet<string> = new Set([
+  "set",
+  "get",
+  "clone",
+  "keySet",
+  "valueSet",
+]);
+const ALLOC_SET_METHODS: ReadonlySet<string> = new Set(["add", "clone", "toArray"]);
 
 /** Why a function may throw (computeMayThrow's `explain` option): its own
  * throwing operation, or the first call edge to a function that may throw. */
@@ -91,6 +160,9 @@ export function computeMayThrow(
      * construction and indirect edges, and no handler stops it. Nothing
      * else seeds the answer. */
     endsStep?: ReadonlySet<string>;
+    /** Heap allocations raise a catchable out-of-memory RangeError instead of
+     * trapping (freestanding wasm32). Non-allocating functions stay non-throwing. */
+    fallibleAlloc?: boolean;
   } = {},
 ): {
   fns: Set<string>;
@@ -128,6 +200,10 @@ export function computeMayThrow(
     callValueLoc?: SrcLoc;
   }
   const explain = options.explain === true;
+  const fallibleAlloc = options.fallibleAlloc === true;
+  const capturedFns = fallibleAlloc
+    ? new Set(mod.functions.filter((fn) => fn.captures !== undefined).map((fn) => fn.name))
+    : null;
   const facts = new Map<string, Facts>();
   const closureTargets = new Set<string>();
   // Whether a checked conversion into `type` can mint a function adapter: a
@@ -402,6 +478,9 @@ export function computeMayThrow(
     // shared by every function.
     const tdzLocals = new Set(fn.locals.filter((l) => l.tdz).map((l) => l.id));
     const mutableTdzLocals = new Set(fn.locals.filter((l) => l.tdz && l.mutable).map((l) => l.id));
+    const boxedLocals = fallibleAlloc
+      ? new Set(fn.locals.filter((l) => l.boxed).map((l) => l.id))
+      : null;
     // Traverse typed executable nodes without copying the IR into unknown.
     const visit = (rec: IrExpr | IrStmt): boolean => {
       const threw = f.throws;
@@ -452,8 +531,41 @@ export function computeMayThrow(
               : receiver.kind === "set" && receiver.elem.kind === "dyn";
           if (generic && ["get", "set", "add", "has", "delete"].includes(rec.method))
             f.throws = true;
+          else if (
+            fallibleAlloc &&
+            (rec.kind === "mapIntrinsic"
+              ? ALLOC_MAP_METHODS.has(rec.method)
+              : ALLOC_SET_METHODS.has(rec.method))
+          )
+            f.throws = true;
           break;
         }
+        case "varDecl":
+          if (boxedLocals !== null && boxedLocals.has(rec.localId)) f.throws = true;
+          break;
+        case "arrayLit":
+        case "arrayNewLen":
+        case "arraySet":
+        case "mapNew":
+        case "setNew":
+        case "recordLit":
+        case "recordClone":
+        case "strConcat":
+        case "regexLit":
+          if (fallibleAlloc) f.throws = true;
+          break;
+        case "classRef":
+          if (fallibleAlloc && rec.captures !== undefined) f.throws = true;
+          break;
+        case "unionWrap":
+          if (
+            fallibleAlloc &&
+            rec.value.type.kind !== "undefinedT" &&
+            rec.value.type.kind !== "nullT" &&
+            rec.value.type.kind !== "void"
+          )
+            f.throws = true;
+          break;
         case "fieldIncDec":
           // A checked-dynamic field's ++/-- validates the number out of
           // the box — that dynCheck throws catchably on non-numbers.
@@ -520,6 +632,10 @@ export function computeMayThrow(
           if (rec.mode !== "value") f.throws = true;
           break;
         case "recordKeySet": {
+          if (fallibleAlloc) {
+            f.throws = true;
+            break;
+          }
           // A dynamic-keyed write can collide with a DECLARED field, where
           // a dyn value validates against the field's type (dynCheck) —
           // that path throws the catchable TypeError. A SIGNATURE-FREE
@@ -536,6 +652,10 @@ export function computeMayThrow(
           break;
         }
         case "jsonStringify": {
+          if (fallibleAlloc) {
+            f.throws = true;
+            break;
+          }
           // Composite roots can throw: dyn (a runtime handle inside the
           // dyn), and record/array/union roots whose types are recursive
           // (the circular-structure TypeError). Kind-level conservatism —
@@ -550,11 +670,20 @@ export function computeMayThrow(
           if (
             rec.operand.type.kind === "dyn" ||
             rec.operand.type.kind === "union" ||
-            rec.operand.type.kind === "caught"
+            rec.operand.type.kind === "caught" ||
+            (fallibleAlloc && rec.operand.type.kind !== "record")
           )
             f.throws = true;
           break;
         case "libCall":
+          if (
+            fallibleAlloc &&
+            isRefCounted(rec.type) &&
+            !(rec.fn.startsWith("bigint.") && uint64Mode(rec, uint64Leaf) !== null)
+          ) {
+            f.throws = true;
+            break;
+          }
           // The may-throw seed hook: throwing library calls (fs.*,
           // json.parse) count exactly like a `throw` statement.
           if (rec.fn === "bigint.parse" && rec.args[0]?.kind === "strLit") {
@@ -665,6 +794,10 @@ export function computeMayThrow(
             f.throws = true;
           break;
         case "bytesNew": {
+          if (fallibleAlloc) {
+            f.throws = true;
+            break;
+          }
           // The size form (`new Uint8Array(n)`) throws a RangeError for a negative or infinite
           // size and for one above TYPED_ARRAY_MAX_LENGTH, the smallest limit across targets
           // (ToIndex truncates a fraction). A size the range analysis proves an integer in
@@ -720,13 +853,19 @@ export function computeMayThrow(
           ) {
             break;
           }
-          if (MAY_THROW_BYTES_METHODS.has(rec.method)) {
+          if (
+            MAY_THROW_BYTES_METHODS.has(rec.method) ||
+            (fallibleAlloc && ALLOC_BYTES_METHODS.has(rec.method))
+          ) {
             f.throws = true;
           }
           break;
         }
         case "arrIntrinsic":
-          if (MAY_THROW_ARR_METHODS.has(rec.method)) {
+          if (
+            MAY_THROW_ARR_METHODS.has(rec.method) ||
+            (fallibleAlloc && ALLOC_ARR_METHODS.has(rec.method))
+          ) {
             f.throws = true;
           }
           break;
@@ -734,7 +873,12 @@ export function computeMayThrow(
           f.throws = true;
           break;
         case "strIntrinsic":
-          if (rec.method === "normalize" || rec.method === "repeat") f.throws = true;
+          if (
+            rec.method === "normalize" ||
+            rec.method === "repeat" ||
+            (fallibleAlloc && ALLOC_STR_METHODS.has(rec.method))
+          )
+            f.throws = true;
           break;
         case "regexIntrinsic":
           // Keep the conservative exception check for these operations;
@@ -773,9 +917,11 @@ export function computeMayThrow(
           break;
         }
         case "new":
+          if (fallibleAlloc) f.throws = true;
           f.callees.push(`%${rec.className}.constructor`);
           break;
         case "newValue": {
+          if (fallibleAlloc) f.throws = true;
           // Construction through a class VALUE reaches the static class's
           // constructor or any strict descendant's — a sound (slightly
           // wide) cover is every constructor of the named class's
@@ -806,6 +952,7 @@ export function computeMayThrow(
           if (explain) f.callValueLoc ??= rec.loc;
           break;
         case "closure":
+          if (capturedFns !== null && capturedFns.has(rec.fnName)) f.throws = true;
           closureTargets.add(rec.fnName);
           break;
       }

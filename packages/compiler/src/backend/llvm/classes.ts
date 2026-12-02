@@ -2094,6 +2094,15 @@ export function emitClassObjDefs(
       `define internal ptr @${mangleCtorThunk(className)}(ptr %class${paramDecls ? ", " + paramDecls : ""}) ${FN_ATTRS} { ; construct thunk ${className}`,
       `entry:`,
       `  %o = call ptr @${mangleClassNew(className)}()`,
+      ...(host.fallibleAlloc === true
+        ? [
+            `  %thunk.null = icmp eq ptr %o, null`,
+            `  br i1 %thunk.null, label %thunk.oom, label %thunk.ok`,
+            `thunk.oom:`,
+            `  ret ptr null`,
+            `thunk.ok:`,
+          ]
+        : []),
       // Construction through a class value: the census counts it here.
       ...(host.heapCensus?.newLines(className) ?? []),
       ...(meta.def.localCaptures !== undefined

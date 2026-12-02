@@ -37,6 +37,9 @@ export interface AllocHost {
   readonly sizeType: "i32" | "i64";
   /** Inline the allocator fast paths (see the target rule above). */
   readonly inlineAlloc?: boolean;
+  /** Out-of-line object allocations return NULL after raising a catchable
+   * out-of-memory error instead of trapping (freestanding wasm32). */
+  readonly fallibleAlloc?: boolean;
   /** Emit the RC-audit object notes on the out-of-line paths (ShapeHost
    * objectAudit: only --sanitize builds count them). Absent means emit. */
   readonly objectAudit?: boolean;
@@ -339,12 +342,36 @@ function allocLines(
   if (host.inlineAlloc !== true) {
     if (cyc) {
       host.declare(`declare ptr @scr_cyc_alloc(${S}, ptr)`);
+      if (host.fallibleAlloc === true) {
+        return [
+          `  %o = call ptr @scr_cyc_alloc(${S} ${size}, ptr ${cyc.type})`,
+          `  %isnull = icmp eq ptr %o, null`,
+          `  br i1 %isnull, label %oom, label %ok`,
+          `oom:`,
+          `  ret ptr null`,
+          `ok:`,
+          `  call void @scr_obj_alloc_note()`,
+        ];
+      }
       return [
         `  %o = call ptr @scr_cyc_alloc(${S} ${size}, ptr ${cyc.type})`,
         `  call void @scr_obj_alloc_note()`,
       ];
     }
     host.declare(`declare ptr @scr_rt_calloc(${S})`);
+    if (host.fallibleAlloc === true) {
+      host.declare(`declare void @scr_throw_oom()`);
+      return [
+        `  %o = call ptr @scr_rt_calloc(${S} ${size})`,
+        `  %isnull = icmp eq ptr %o, null`,
+        `  br i1 %isnull, label %oom, label %ok`,
+        `oom:`,
+        `  call void @scr_throw_oom()`,
+        `  ret ptr null`,
+        `ok:`,
+        `  call void @scr_obj_alloc_note()`,
+      ];
+    }
     host.needOom();
     return [
       `  %o = call ptr @scr_rt_calloc(${S} ${size})`,

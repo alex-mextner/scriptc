@@ -48,7 +48,7 @@ static inline const ScrArrExt *scr_arr_ax(const ScrArr *a) {
 }
 #define SCR_AX(a) scr_arr_ax(a)
 
-static void scr_arr_move_inline(ScrArr *a, size_t cap);
+static bool scr_arr_move_inline(ScrArr *a, size_t cap);
 
 /* Bytes before the dense slots' allocation start: the ext pointer's word. */
 static size_t scr_arr_prefix(const ScrArr *a) {
@@ -78,15 +78,21 @@ ScrArrExt *scr_arr_ext(ScrArr *a) {
   ScrArrExt *x = scr_arr_ext_of(a);
   if (x) return x;
   x = scr_mem_calloc(sizeof(ScrArrExt));
-  if (!x) scr_arr_oom();
+  if (!x) SCR_OOM_RET(NULL);
   /* The pointer goes in the word before the dense allocation, which an
    * array with ext always has: inline slots move out, and an array without
    * storage gets an allocation of the word alone. */
-  if (a->spare & SCR_ARR_INLINE_SLOTS) scr_arr_move_inline(a, a->cap);
+  if ((a->spare & SCR_ARR_INLINE_SLOTS) && !scr_arr_move_inline(a, a->cap)) {
+    scr_mem_free(x);
+    return NULL;
+  }
   char *start;
   if (!a->data) {
     start = scr_mem_alloc(SCR_ARR_EXT_PREFIX);
-    if (!start) scr_arr_oom();
+    if (!start) {
+      scr_mem_free(x);
+      SCR_OOM_RET(NULL);
+    }
     a->data = (uint64_t *)(start + SCR_ARR_EXT_PREFIX);
     a->cap = 0;
   } else {
@@ -95,11 +101,17 @@ ScrArrExt *scr_arr_ext(ScrArr *a) {
     if (a->rc == SIZE_MAX) {
       /* An immortal array's storage may be static: copy it, never move it. */
       start = scr_mem_alloc(bytes + SCR_ARR_EXT_PREFIX);
-      if (!start) scr_arr_oom();
+      if (!start) {
+        scr_mem_free(x);
+        SCR_OOM_RET(NULL);
+      }
       memcpy(start + SCR_ARR_EXT_PREFIX, scr_arr_block(a), bytes);
     } else {
       start = scr_mem_realloc(scr_arr_block(a), bytes + SCR_ARR_EXT_PREFIX);
-      if (!start) scr_arr_oom();
+      if (!start) {
+        scr_mem_free(x);
+        SCR_OOM_RET(NULL);
+      }
       memmove(start + SCR_ARR_EXT_PREFIX, start, bytes);
     }
     a->data = (uint64_t *)(start + SCR_ARR_EXT_PREFIX) + head;
@@ -331,6 +343,10 @@ static void scr_arr_release_state_slot(const ScrArr *a, uint64_t slot, uint8_t s
   }
 }
 
+static void scr_arr_release_slot(const ScrArr *a, uint64_t slot) {
+  scr_arr_release_state_slot(a, slot, SCR_ARR_VALUE);
+}
+
 /* ── storage and lifecycle ─────────────────────────────────────────────── */
 
 typedef struct {
@@ -387,7 +403,7 @@ static void scr_arr_sparse_free(ScrArrSparseSlot *slots) {
 static size_t scr_arr_sparse_grow_cap(size_t have, size_t need) {
   size_t cap = have ? have : 4;
   while (cap < need) {
-    if (cap > SIZE_MAX / 4 / sizeof(ScrArrSparseSlot)) scr_arr_oom();
+    if (cap > SIZE_MAX / 4 / sizeof(ScrArrSparseSlot)) SCR_OOM_RET(0);
     cap *= 2;
   }
   return cap;
@@ -395,19 +411,20 @@ static size_t scr_arr_sparse_grow_cap(size_t have, size_t need) {
 
 /* Reallocate with `front` spare slots before the live entries and `back`
  * slots from the first live entry onward (back >= sparse_len). */
-static void scr_arr_sparse_realloc(ScrArr *a, size_t front, size_t back) {
+static bool scr_arr_sparse_realloc(ScrArr *a, size_t front, size_t back) {
   ScrArrExt *x = scr_arr_ext(a);
+  if (!x) return false;
   const size_t unit = sizeof(ScrArrSparseSlot);
-  if (front > SIZE_MAX / unit / 2 || back > SIZE_MAX / unit / 2) scr_arr_oom();
+  if (front > SIZE_MAX / unit / 2 || back > SIZE_MAX / unit / 2) SCR_OOM_RET(false);
   size_t total = (front + 1 + back) * unit;
   ScrArrSparseSlot *slots;
   if (x->sparse && front == scr_arr_sparse_front(x->sparse)) {
     ScrArrSparseSlot *base = realloc(x->sparse - 1 - front, total);
-    if (!base) scr_arr_oom();
+    if (!base) SCR_OOM_RET(false);
     slots = base + front + 1;
   } else {
     ScrArrSparseSlot *base = malloc(total);
-    if (!base) scr_arr_oom();
+    if (!base) SCR_OOM_RET(false);
     slots = base + front + 1;
     if (x->sparse_len) memcpy(slots, x->sparse, x->sparse_len * unit);
     scr_arr_sparse_free(x->sparse);
@@ -415,20 +432,23 @@ static void scr_arr_sparse_realloc(ScrArr *a, size_t front, size_t back) {
   slots[-1] = (ScrArrSparseSlot){front, 0, 0};
   x->sparse = slots;
   x->sparse_cap = back;
+  return true;
 }
 
-static void scr_arr_grow_sparse(ScrArr *a, size_t need) {
-  if (need <= SCR_AX(a)->sparse_cap) return;
-  scr_arr_sparse_realloc(a, scr_arr_sparse_front(SCR_AX(a)->sparse),
-                         scr_arr_sparse_grow_cap(SCR_AX(a)->sparse_cap, need));
+static bool scr_arr_grow_sparse(ScrArr *a, size_t need) {
+  if (need <= SCR_AX(a)->sparse_cap) return true;
+  size_t cap = scr_arr_sparse_grow_cap(SCR_AX(a)->sparse_cap, need);
+  if (!cap) return false;
+  return scr_arr_sparse_realloc(a, scr_arr_sparse_front(SCR_AX(a)->sparse), cap);
 }
 
-static void scr_arr_sparse_insert(ScrArr *a, size_t pos, ScrArrSparseSlot entry) {
+static bool scr_arr_sparse_insert(ScrArr *a, size_t pos, ScrArrSparseSlot entry) {
   ScrArrExt *x = scr_arr_ext(a);
+  if (!x) return false;
   size_t len = x->sparse_len;
   if (pos < len - pos) {
     if (scr_arr_sparse_front(x->sparse) == 0) {
-      scr_arr_sparse_realloc(a, len > 4 ? len : 4, x->sparse_cap);
+      if (!scr_arr_sparse_realloc(a, len > 4 ? len : 4, x->sparse_cap)) return false;
     }
     size_t front = scr_arr_sparse_front(x->sparse);
     ScrArrSparseSlot *slots = x->sparse - 1; /* the old header slot */
@@ -438,11 +458,12 @@ static void scr_arr_sparse_insert(ScrArr *a, size_t pos, ScrArrSparseSlot entry)
     x->sparse = slots;
     x->sparse_cap++;
   } else {
-    scr_arr_grow_sparse(a, len + 1);
+    if (!scr_arr_grow_sparse(a, len + 1)) return false;
     memmove(x->sparse + pos + 1, x->sparse + pos, (len - pos) * sizeof(*x->sparse));
     x->sparse[pos] = entry;
   }
   x->sparse_len = len + 1;
+  return true;
 }
 
 static void scr_arr_sparse_remove(ScrArr *a, size_t pos) {
@@ -636,10 +657,10 @@ static void scr_arr_use_inline(ScrArr *a, size_t cap, size_t unit) {
 
 /* Move inline slots to their own allocation of `cap` (>= a->cap) slots; the
  * array's block keeps the unused room until it is freed. */
-static void scr_arr_move_inline(ScrArr *a, size_t cap) {
+static bool scr_arr_move_inline(ScrArr *a, size_t cap) {
   size_t width = scr_arr_slot_width(a);
   uint64_t *data = scr_mem_alloc(cap * scr_arr_slot_unit(a));
-  if (!data) scr_arr_oom();
+  if (!data) SCR_OOM_RET(false);
   memcpy(data, a->data, a->cap * width);
   if (scr_arr_has_states(a)) {
     uint8_t *end = (uint8_t *)data + cap * (width + 1);
@@ -649,6 +670,7 @@ static void scr_arr_move_inline(ScrArr *a, size_t cap) {
   a->data = data;
   a->cap = cap;
   a->spare &= (uint16_t)~SCR_ARR_INLINE_SLOTS;
+  return true;
 }
 
 /* Widen an int32 array (SCR_ELEM_I32) to doubles in place, one way: its
@@ -666,9 +688,9 @@ void scr_arr_widen_i32(ScrArr *a) {
     bool states = scr_arr_has_states(a);
     size_t unit = sizeof(uint64_t) + (states ? 1 : 0);
     size_t prefix = inline_slots ? 0 : scr_arr_prefix(a);
-    if (cap > (SIZE_MAX - prefix) / unit) scr_arr_oom();
+    if (cap > (SIZE_MAX - prefix) / unit) SCR_OOM_RET_VOID();
     char *start = scr_mem_alloc(prefix + cap * unit);
-    if (!start) scr_arr_oom();
+    if (!start) SCR_OOM_RET_VOID();
     if (prefix) memcpy(start, scr_arr_alloc_start(a), prefix);
     uint64_t *data = (uint64_t *)(start + prefix);
     const int32_t *old = (const int32_t *)a->data;
@@ -716,18 +738,17 @@ static size_t scr_arr_block_cap(size_t cap, size_t unit) {
  * invariant every reader (including emitted code) relies on: indices below
  * cap live in dense storage and sparse entries all lie at or above cap. New
  * capacity always starts as holes; slot payloads past len stay unwritten. */
-static void scr_arr_grow_dense_slow(ScrArr *a, size_t need, ScrArrGrow mode);
+static bool scr_arr_grow_dense_slow(ScrArr *a, size_t need, ScrArrGrow mode);
 
 /* Arrays of 8-byte slots with their own storage block and no sparse entries,
  * growing below the cutoff, take a path with a constant slot size and no
  * sparse absorption; every other array takes scr_arr_grow_dense_slow. Both
  * paths pick the same capacity. */
-static inline void scr_arr_grow_dense_to(ScrArr *a, size_t need, ScrArrGrow mode) {
-  if (need <= a->cap) return;
+static inline bool scr_arr_grow_dense_to(ScrArr *a, size_t need, ScrArrGrow mode) {
+  if (need <= a->cap) return true;
   if (a->elem == SCR_ELEM_BOOL || a->elem == SCR_ELEM_CREF || a->elem == SCR_ELEM_I32 ||
       (a->spare & (SCR_ARR_INLINE_SLOTS | SCR_ARR_HEAD_ROOM | SCR_ARR_HAS_EXT)) || need > SCR_ARR_DENSE_LIMIT) {
-    scr_arr_grow_dense_slow(a, need, mode);
-    return;
+    return scr_arr_grow_dense_slow(a, need, mode);
   }
   bool states = scr_arr_has_states(a);
   size_t unit = sizeof(uint64_t) + (states ? 1 : 0);
@@ -741,7 +762,7 @@ static inline void scr_arr_grow_dense_to(ScrArr *a, size_t need, ScrArrGrow mode
   }
   size_t old = a->cap;
   uint64_t *data = a->data ? scr_mem_realloc(a->data, cap * unit) : scr_mem_alloc(cap * unit);
-  if (!data) scr_arr_oom();
+  if (!data) SCR_OOM_RET(false);
   if (states) {
     /* The states end the allocation: move them to its new end. */
     uint8_t *end = (uint8_t *)(data + cap) + cap;
@@ -750,6 +771,7 @@ static inline void scr_arr_grow_dense_to(ScrArr *a, size_t need, ScrArrGrow mode
   }
   a->data = data;
   a->cap = cap;
+  return true;
 }
 
 /* Sparse entries below a raised capacity move into the packed slots. */
@@ -763,8 +785,8 @@ static void scr_arr_absorb_sparse(ScrArr *a) {
   scr_arr_sparse_drop_prefix(a, moved);
 }
 
-static void scr_arr_grow_dense_slow(ScrArr *a, size_t need, ScrArrGrow mode) {
-  if (need > SCR_ARR_MAX_LENGTH) scr_arr_oom();
+static bool scr_arr_grow_dense_slow(ScrArr *a, size_t need, ScrArrGrow mode) {
+  if (need > SCR_ARR_MAX_LENGTH) SCR_OOM_RET(false);
   if (a->spare & SCR_ARR_HEAD_ROOM) {
     /* Reuse the head room when it leaves at least half the moved elements'
      * count free after this growth, so the move costs amortized O(1) per
@@ -773,7 +795,7 @@ static void scr_arr_grow_dense_slow(ScrArr *a, size_t need, ScrArrGrow mode) {
     scr_arr_drop_head(a);
     scr_arr_absorb_sparse(a);
     if (need <= a->cap) {
-      if ((a->cap - need) * 2 >= live) return;
+      if ((a->cap - need) * 2 >= live) return true;
       need = a->cap + 1;
       mode = SCR_ARR_GROW_APPEND;
     }
@@ -798,27 +820,27 @@ static void scr_arr_grow_dense_slow(ScrArr *a, size_t need, ScrArrGrow mode) {
      * appends benefit from geometric headroom. */
     if (mode == SCR_ARR_GROW_SPAN && need > SCR_ARR_DENSE_LIMIT) cap = need;
   }
-  if (cap > SIZE_MAX / (sizeof(uint64_t) + 1)) scr_arr_oom(); /* bounds every slot unit */
+  if (cap > SIZE_MAX / (sizeof(uint64_t) + 1)) SCR_OOM_RET(false); /* bounds every slot unit */
   if (scr_arr_inline(a)) {
-    scr_arr_move_inline(a, cap);
+    if (!scr_arr_move_inline(a, cap)) return false;
     scr_arr_absorb_sparse(a);
-    return;
+    return true;
   }
   if (!a->data && SCR_AX(a)->sparse_len == 0) {
     /* First storage: nothing to copy, move or absorb. */
     uint64_t *data = scr_mem_alloc(cap * unit);
-    if (!data) scr_arr_oom();
+    if (!data) SCR_OOM_RET(false);
     a->data = data;
     a->cap = (uint32_t)cap;
     if (states) memset(scr_arr_state_run(a, 0, cap), SCR_ARR_HOLE, cap);
-    return;
+    return true;
   }
   /* Values and states share one allocation. Move the old states to its new
    * end before publishing the larger capacity: their previous location is
    * now part of the value area. */
   size_t prefix = scr_arr_prefix(a);
   char *start = scr_mem_realloc((char *)a->data - prefix, prefix + cap * unit);
-  if (!start) scr_arr_oom();
+  if (!start) SCR_OOM_RET(false);
   uint64_t *data = (uint64_t *)(start + prefix);
   if (states) {
     uint8_t *end = (uint8_t *)data + cap * (width + 1);
@@ -828,10 +850,11 @@ static void scr_arr_grow_dense_slow(ScrArr *a, size_t need, ScrArrGrow mode) {
   a->data = data;
   a->cap = cap;
   scr_arr_absorb_sparse(a);
+  return true;
 }
 
-static void scr_arr_grow_dense(ScrArr *a, size_t need) {
-  scr_arr_grow_dense_to(a, need, SCR_ARR_GROW_APPEND);
+static bool scr_arr_grow_dense(ScrArr *a, size_t need) {
+  return scr_arr_grow_dense_to(a, need, SCR_ARR_GROW_APPEND);
 }
 
 /* States follow the value slots, and the capacity stays: inline slots
@@ -846,14 +869,14 @@ void scr_arr_add_states(ScrArr *a) {
   }
   if (scr_arr_inline(a)) {
     uint64_t *data = scr_mem_alloc(a->cap * (width + 1));
-    if (!data) scr_arr_oom();
+    if (!data) SCR_OOM_RET_VOID();
     memcpy(data, a->data, len * width);
     a->data = data;
     a->spare &= (uint16_t)~SCR_ARR_INLINE_SLOTS;
   } else if (a->rc == SIZE_MAX) {
     size_t prefix = scr_arr_prefix(a);
     char *start = scr_mem_alloc(prefix + a->cap * (width + 1));
-    if (!start) scr_arr_oom();
+    if (!start) SCR_OOM_RET_VOID();
     if (prefix) memcpy(start, scr_arr_alloc_start(a), prefix);
     memcpy(start + prefix, a->data, len * width);
     a->data = (uint64_t *)(start + prefix);
@@ -863,7 +886,7 @@ void scr_arr_add_states(ScrArr *a) {
     scr_arr_drop_head(a);
     size_t prefix = scr_arr_prefix(a);
     char *start = scr_mem_realloc(scr_arr_alloc_start(a), prefix + a->cap * (width + 1));
-    if (!start) scr_arr_oom();
+    if (!start) SCR_OOM_RET_VOID();
     a->data = (uint64_t *)(start + prefix);
   }
   a->spare |= SCR_ARR_STATES;
@@ -897,7 +920,7 @@ static bool scr_arr_open_head(ScrArr *a, size_t count) {
     size_t total = room + a->cap;
     size_t prefix = scr_arr_prefix(a);
     char *start = scr_mem_alloc(prefix + total * unit);
-    if (!start) scr_arr_oom();
+    if (!start) SCR_OOM_RET(false);
     /* The ext pointer's word moves with the allocation. */
     if (prefix) memcpy(start, scr_arr_alloc_start(a), prefix);
     uint64_t *block = (uint64_t *)(start + prefix);
@@ -946,24 +969,23 @@ static bool scr_arr_dense_ok(const ScrArr *a, size_t need, size_t added) {
   return populated * 16 >= span * 3;
 }
 
-static void scr_arr_grow_for_index(ScrArr *a, size_t index) {
-  if (index < a->cap) return;
+static bool scr_arr_grow_for_index(ScrArr *a, size_t index) {
+  if (index < a->cap) return true;
   if (index < SCR_ARR_DENSE_LIMIT) {
-    scr_arr_grow_dense(a, index + 1);
-    return;
+    return scr_arr_grow_dense(a, index + 1);
   }
   /* Contiguous extension: appends and forward indexed fills write just past
    * a populated dense prefix. */
   if (index - a->cap < SCR_ARR_DENSE_GAP && scr_arr_dense_tail_populated(a)) {
-    scr_arr_grow_dense(a, index + 1);
-    return;
+    return scr_arr_grow_dense(a, index + 1);
   }
   /* Densify the whole sparse tail once it is populated enough. */
   size_t need = index + 1;
   if (SCR_AX(a)->sparse_len > 0 && SCR_AX(a)->sparse[SCR_AX(a)->sparse_len - 1].index >= need) {
     need = SCR_AX(a)->sparse[SCR_AX(a)->sparse_len - 1].index + 1;
   }
-  if (scr_arr_dense_ok(a, need, 1)) scr_arr_grow_dense_to(a, need, SCR_ARR_GROW_SPAN);
+  if (scr_arr_dense_ok(a, need, 1)) return scr_arr_grow_dense_to(a, need, SCR_ARR_GROW_SPAN);
+  return true;
 }
 
 static uint8_t scr_arr_state_at_storage(const ScrArrStorage *s, size_t index,
@@ -1035,28 +1057,48 @@ static inline bool scr_arr_slot_at(const ScrArr *a, size_t index, uint64_t *out)
  * already; an array without states takes only a value at its length,
  * whose caller then raises the length, and gets states for any other
  * store. */
-static void scr_arr_store_state_owned(ScrArr *a, size_t index, uint64_t slot,
+static bool scr_arr_store_state_owned(ScrArr *a, size_t index, uint64_t slot,
                                       uint8_t state) {
   if (state != SCR_ARR_VALUE) scr_arr_cut(a, index);
-  if (state == SCR_ARR_FOREIGN) scr_arr_ext(a)->foreign = true;
-  if (!scr_arr_has_states(a) && (state != SCR_ARR_VALUE || index != a->len)) scr_arr_add_states(a);
-  scr_arr_grow_for_index(a, index);
+  if (state == SCR_ARR_FOREIGN) {
+    ScrArrExt *x = scr_arr_ext(a);
+    if (!x) {
+      scr_arr_release_state_slot(a, slot, state);
+      return false;
+    }
+    x->foreign = true;
+  }
+  if (!scr_arr_has_states(a) && (state != SCR_ARR_VALUE || index != a->len)) {
+    scr_arr_add_states(a);
+    if (!scr_arr_has_states(a)) {
+      scr_arr_release_state_slot(a, slot, state);
+      return false;
+    }
+  }
+  if (!scr_arr_grow_for_index(a, index)) {
+    scr_arr_release_state_slot(a, slot, state);
+    return false;
+  }
   if (index < a->cap) {
     scr_arr_dense_put(a, index, slot);
     if (scr_arr_has_states(a)) *scr_arr_state_ptr(a, index) = state;
-    return;
+    return true;
   }
   size_t pos = scr_arr_sparse_lower_bound(SCR_AX(a)->sparse, SCR_AX(a)->sparse_len, index);
   if (pos < SCR_AX(a)->sparse_len && SCR_AX(a)->sparse[pos].index == index) {
     SCR_AX(a)->sparse[pos].slot = slot;
     SCR_AX(a)->sparse[pos].state = state;
-    return;
+    return true;
   }
-  scr_arr_sparse_insert(a, pos, (ScrArrSparseSlot){index, slot, state});
+  if (!scr_arr_sparse_insert(a, pos, (ScrArrSparseSlot){index, slot, state})) {
+    scr_arr_release_state_slot(a, slot, state);
+    return false;
+  }
+  return true;
 }
 
-static void scr_arr_store_owned(ScrArr *a, size_t index, uint64_t slot) {
-  scr_arr_store_state_owned(a, index, slot, SCR_ARR_VALUE);
+static bool scr_arr_store_owned(ScrArr *a, size_t index, uint64_t slot) {
+  return scr_arr_store_state_owned(a, index, slot, SCR_ARR_VALUE);
 }
 
 /* Take the slot at `index`, leaving a hole: an array without states gets
@@ -1087,19 +1129,29 @@ static bool scr_arr_take_state(ScrArr *a, size_t index, uint64_t *out,
  * have uninitialized data and must not be read. An existing sparse entry is
  * updated where it sits, so rewriting a large sparse array costs one binary
  * search per write rather than a delete-and-reinsert of the sorted tail. */
-static void scr_arr_replace_state_owned(ScrArr *a, size_t index, uint64_t slot,
+static bool scr_arr_replace_state_owned(ScrArr *a, size_t index, uint64_t slot,
                                         uint8_t state) {
   uint8_t old_state;
   uint64_t old = 0;
   if (state != SCR_ARR_VALUE) scr_arr_cut(a, index);
-  if (state == SCR_ARR_FOREIGN) scr_arr_ext(a)->foreign = true;
+  if (state == SCR_ARR_FOREIGN) {
+    ScrArrExt *x = scr_arr_ext(a);
+    if (!x) {
+      scr_arr_release_state_slot(a, slot, state);
+      return false;
+    }
+    x->foreign = true;
+  }
   /* Without states, a value below the length replaces a value. */
   if (!scr_arr_has_states(a) && (state != SCR_ARR_VALUE || index >= a->len)) {
     if (state == SCR_ARR_VALUE && index == a->len) {
-      scr_arr_store_state_owned(a, index, slot, state);
-      return;
+      return scr_arr_store_state_owned(a, index, slot, state);
     }
     scr_arr_add_states(a);
+    if (!scr_arr_has_states(a)) {
+      scr_arr_release_state_slot(a, slot, state);
+      return false;
+    }
   }
   if (index < a->cap) {
     old_state = scr_arr_dense_state(a, index);
@@ -1109,8 +1161,7 @@ static void scr_arr_replace_state_owned(ScrArr *a, size_t index, uint64_t slot,
   } else {
     size_t pos = scr_arr_sparse_lower_bound(SCR_AX(a)->sparse, SCR_AX(a)->sparse_len, index);
     if (pos == SCR_AX(a)->sparse_len || SCR_AX(a)->sparse[pos].index != index) {
-      scr_arr_store_state_owned(a, index, slot, state);
-      return;
+      return scr_arr_store_state_owned(a, index, slot, state);
     }
     old_state = SCR_AX(a)->sparse[pos].state;
     old = SCR_AX(a)->sparse[pos].slot;
@@ -1118,10 +1169,11 @@ static void scr_arr_replace_state_owned(ScrArr *a, size_t index, uint64_t slot,
     SCR_AX(a)->sparse[pos].state = state;
   }
   scr_arr_release_state_slot(a, old, old_state);
+  return true;
 }
 
-static void scr_arr_replace_owned(ScrArr *a, size_t index, uint64_t slot) {
-  scr_arr_replace_state_owned(a, index, slot, SCR_ARR_VALUE);
+static bool scr_arr_replace_owned(ScrArr *a, size_t index, uint64_t slot) {
+  return scr_arr_replace_state_owned(a, index, slot, SCR_ARR_VALUE);
 }
 
 /* A value was just stored at `index` (with the length already covering it):
@@ -1481,7 +1533,7 @@ static inline __attribute__((always_inline)) ScrArr *scr_arr_make(ScrElemKind el
     a->rc = SCR_ARENA_RC;
   else {
     a = scr_mem_alloc_ref(size);
-    if (!a) scr_arr_oom();
+    if (!a) SCR_OOM_RET(NULL);
     a->rc = 1;
   }
   a->len = 0;
@@ -1492,7 +1544,10 @@ static inline __attribute__((always_inline)) ScrArr *scr_arr_make(ScrElemKind el
   a->filled = 0;
   a->data = NULL;
   if (inline_cap) scr_arr_use_inline(a, inline_cap, unit);
-  else if (initial_cap > 0) scr_arr_grow_dense_to(a, initial_cap, SCR_ARR_GROW_EXACT);
+  else if (initial_cap > 0 && !scr_arr_grow_dense_to(a, initial_cap, SCR_ARR_GROW_EXACT)) {
+    if (a->rc != SCR_ARENA_RC) scr_mem_free(a);
+    return NULL;
+  }
 #ifdef SCR_RC_AUDIT
   scr_live_arrays++;
 #endif
@@ -1519,13 +1574,13 @@ ScrArr *scr_arr_new_small_r(ScrElemKind elem) { return scr_arr_make(elem, 0, tru
 ScrArr *scr_arr_new_inline(ScrElemKind elem, size_t cap, bool states) {
   if (cap == 0) {
     ScrArr *a = scr_arr_make(elem, 0, false, false);
-    if (states) a->spare |= SCR_ARR_STATES;
+    if (a && states) a->spare |= SCR_ARR_STATES;
     return a;
   }
-  if (cap > SCR_ARR_MAX_LENGTH) scr_arr_oom();
+  if (cap > SCR_ARR_MAX_LENGTH) SCR_OOM_RET(NULL);
   size_t unit = scr_elem_slot_width(elem) + (states ? 1 : 0);
   ScrArr *a = scr_mem_alloc_ref(SCR_ARR_INLINE_OFFSET + cap * unit);
-  if (!a) scr_arr_oom();
+  if (!a) SCR_OOM_RET(NULL);
   a->rc = 1;
   a->len = 0;
   a->cap = 0;
@@ -1664,11 +1719,14 @@ static inline __attribute__((always_inline)) ScrArr *scr_arr_make_ops_kind(const
   if (a)
     a->rc = SCR_ARENA_RC;
   else {
-    if (cyc)
+    if (cyc) {
       a = scr_cyc_alloc_inline(size, &scr_arr_cyc_type);
-    else {
+#ifdef SCR_FALLIBLE_OOM
+      if (!a) return NULL;
+#endif
+    } else {
       a = scr_mem_alloc_ref(size);
-      if (!a) scr_arr_oom();
+      if (!a) SCR_OOM_RET(NULL);
     }
     a->rc = 1;
   }
@@ -1684,11 +1742,28 @@ static inline __attribute__((always_inline)) ScrArr *scr_arr_make_ops_kind(const
   a->filled = 0;
   a->data = NULL;
   if (inline_cap) scr_arr_use_inline(a, inline_cap, unit);
-  else if (initial_cap > 0) scr_arr_grow_dense_to(a, initial_cap, SCR_ARR_GROW_EXACT);
+  else if (initial_cap > 0 && !scr_arr_grow_dense_to(a, initial_cap, SCR_ARR_GROW_EXACT)) {
+    if (a->rc != SCR_ARENA_RC) {
+      if (cyc) scr_cyc_free_inline(a);
+      else scr_mem_free(a);
+    }
+    return NULL;
+  }
   /* After the storage: ops past the registry live in the ext, whose
    * pointer precedes the dense allocation, so inline slots move out first
    * (scr_arr_ext). */
-  if (id == SCR_ARR_OPS_OVERFLOW) scr_arr_ext(a)->ops = ops;
+  if (id == SCR_ARR_OPS_OVERFLOW) {
+    ScrArrExt *x = scr_arr_ext(a);
+    if (!x) {
+      if (a->rc != SCR_ARENA_RC) {
+        scr_arr_free_parts(a);
+        if (cyc) scr_cyc_free_inline(a);
+        else scr_mem_free(a);
+      }
+      return NULL;
+    }
+    x->ops = ops;
+  }
 #ifdef SCR_RC_AUDIT
   scr_live_arrays++;
 #endif
@@ -2949,17 +3024,21 @@ static void scr_arr_set_slot(ScrArr *a, double i, uint64_t slot) {
     /* An append keeps the array without states; a write past the length
      * leaves holes. */
     if (idx == a->len) {
-      scr_arr_store_owned(a, idx, slot);
+      if (!scr_arr_store_owned(a, idx, slot)) return;
       a->len = (uint32_t)(idx + 1);
       scr_arr_note_value(a, idx);
       return;
     }
     scr_arr_add_states(a);
+    if (!scr_arr_has_states(a)) {
+      scr_arr_release_slot(a, slot);
+      return;
+    }
   }
-  if (idx >= a->len) a->len = idx + 1;
   /* Unlink-then-release: a release can trigger a cycle collection, which
    * must never see a heap edge whose count was already given up. */
-  scr_arr_replace_owned(a, idx, slot);
+  if (!scr_arr_replace_owned(a, idx, slot)) return;
+  if (idx >= a->len) a->len = idx + 1;
   scr_arr_note_value(a, idx);
 }
 
@@ -3042,7 +3121,7 @@ static double scr_arr_push_slot(ScrArr *a, uint64_t slot) {
    * length is an integer, so only the upper bound can fail. */
   if (a->len > SCR_ARR_MAX_INDEX) scr_arr_trap_oob(SCR_ARR_LEN_F64(a->len), a->len);
   size_t idx = a->len;
-  scr_arr_store_owned(a, idx, slot);
+  if (!scr_arr_store_owned(a, idx, slot)) return SCR_ARR_LEN_F64(a->len);
   a->len++;
   scr_arr_note_value(a, idx);
   return SCR_ARR_LEN_F64(a->len);
@@ -3061,10 +3140,16 @@ double scr_arr_push_ref(ScrArr *a, void *v) {
 }
 
 double scr_arr_push_many(ScrArr *a, size_t count, const uint64_t *slots) {
-  if (count > SCR_ARR_MAX_LENGTH - a->len) scr_arr_oom();
+  if (count > SCR_ARR_MAX_LENGTH - a->len) {
+    for (size_t i = 0; i < count; i++) scr_arr_release_slot(a, slots[i]);
+    SCR_OOM_RET(SCR_ARR_LEN_F64(a->len));
+  }
   size_t from = a->len, next = from + count;
   if (scr_arr_dense_ok(a, next, count)) {
-    scr_arr_grow_dense(a, next);
+    if (!scr_arr_grow_dense(a, next)) {
+      for (size_t i = 0; i < count; i++) scr_arr_release_slot(a, slots[i]);
+      return (double)from;
+    }
     if (count) {
       scr_arr_put_slots(a, from, count, slots);
       if (scr_arr_has_states(a)) scr_arr_set_states(scr_arr_state_run(a, from, count), SCR_ARR_VALUE, count);
@@ -3077,7 +3162,18 @@ double scr_arr_push_many(ScrArr *a, size_t count, const uint64_t *slots) {
     return (double)next;
   }
   scr_arr_need_states(a);
-  for (size_t i = 0; i < count; i++) scr_arr_store_owned(a, from + i, slots[i]);
+  if (!scr_arr_has_states(a)) {
+    for (size_t i = 0; i < count; i++) scr_arr_release_slot(a, slots[i]);
+    return (double)from;
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (!scr_arr_store_owned(a, from + i, slots[i])) {
+      for (size_t j = i + 1; j < count; j++) scr_arr_release_slot(a, slots[j]);
+      a->len = (uint32_t)(from + i);
+      scr_arr_refill(a);
+      return (double)a->len;
+    }
+  }
   a->len = (uint32_t)next;
   scr_arr_refill(a);
   return (double)next;
@@ -3086,10 +3182,10 @@ double scr_arr_push_many(ScrArr *a, size_t count, const uint64_t *slots) {
 double scr_arr_push_spread(ScrArr *a, const ScrArr *src) {
   size_t old_len = a->len;
   size_t add = src->len;
-  if (add > SCR_ARR_MAX_LENGTH - old_len) scr_arr_oom();
+  if (add > SCR_ARR_MAX_LENGTH - old_len) SCR_OOM_RET(SCR_ARR_LEN_F64(old_len));
   if (scr_arr_is_dense(a) && scr_arr_is_dense(src) &&
       scr_arr_dense_ok(a, old_len + add, add)) {
-    scr_arr_grow_dense(a, old_len + add);
+    if (!scr_arr_grow_dense(a, old_len + add)) return SCR_ARR_LEN_F64(old_len);
     scr_arr_copy_dense(a, old_len, src, 0, add, false, true);
     a->len += add;
     scr_arr_refill(a);
@@ -3131,10 +3227,10 @@ double scr_arr_push_spread(ScrArr *a, const ScrArr *src) {
 double scr_arr_concat_copy(ScrArr *a, const ScrArr *src) {
   size_t old_len = a->len;
   size_t add = src->len;
-  if (add > SCR_ARR_MAX_LENGTH - old_len) scr_arr_oom();
+  if (add > SCR_ARR_MAX_LENGTH - old_len) SCR_OOM_RET(SCR_ARR_LEN_F64(old_len));
   if (scr_arr_is_dense(a) && scr_arr_is_dense(src) &&
       scr_arr_dense_ok(a, old_len + add, add)) {
-    scr_arr_grow_dense(a, old_len + add);
+    if (!scr_arr_grow_dense(a, old_len + add)) return SCR_ARR_LEN_F64(old_len);
     scr_arr_copy_dense(a, old_len, src, 0, add, false, false);
     a->len += add;
     scr_arr_refill(a);
@@ -3217,8 +3313,17 @@ static double scr_arr_unshift_slot(ScrArr *a, uint64_t slot) {
     a->filled = (uint32_t)(f + 1);
     return SCR_ARR_LEN_F64(a->len);
   }
+#ifdef SCR_FALLIBLE_OOM
+  if (scr_exc_pending()) {
+    scr_arr_release_slot(a, slot);
+    return SCR_ARR_LEN_F64(old_len);
+  }
+#endif
   if (scr_arr_is_dense(a) && scr_arr_dense_ok(a, old_len + 1, 1)) {
-    scr_arr_grow_dense(a, old_len + 1);
+    if (!scr_arr_grow_dense(a, old_len + 1)) {
+      scr_arr_release_slot(a, slot);
+      return SCR_ARR_LEN_F64(old_len);
+    }
     /* The prefix moves up behind the new first value. */
     size_t f = a->filled;
     scr_arr_move_dense(a, 1, 0, old_len);
@@ -3511,6 +3616,7 @@ ScrArr *scr_arr_splice(ScrArr *a, double start, double deleteCount) {
       scr_arr_has_ops(a)
           ? scr_arr_new_ops(scr_arr_ops(a), hint ? hint : 1)
           : scr_arr_new(a->elem, hint ? hint : 1);
+  if (!out) return NULL;
   size_t old_len = a->len;
   if (scr_arr_is_dense(a)) {
     if (n) {
@@ -3830,18 +3936,23 @@ static size_t scr_join_size(size_t len, size_t extra) {
 /* The builder owns the final string allocation throughout construction.
  * It has no aliases or index-cache entries, and no user callbacks run while
  * appending primitive array values. Finish by publishing the terminator. */
-static void scr_join_append(ScrStr **out, const char *bytes, size_t n) {
+static bool scr_join_append(ScrStr **out, const char *bytes, size_t n) {
   ScrStr *s = *out;
-  size_t need = scr_join_size(s->len, n);
+  if (!s) return false;
+  if (n > SIZE_MAX - sizeof(ScrStr) - 1 - s->len) SCR_OOM_RET(false);
+  size_t need = s->len + n;
   if (need > s->cap) {
     const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
     size_t cap = s->cap;
     while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
-    s = scr_str_regrow(s, cap);
+    ScrStr *grown = scr_str_regrow(s, cap);
+    if (!grown) return false;
+    s = grown;
     *out = s;
   }
   memcpy(s->data + s->len, bytes, n);
   s->len = need;
+  return true;
 }
 
 /* `a.slice(start?, end?)` — a fresh shallow copy of the index range,
@@ -3866,6 +3977,7 @@ ScrArr *scr_arr_slice(ScrArr *a, double start, double end) {
       scr_arr_has_ops(a)
           ? scr_arr_new_ops(scr_arr_ops(a), hint ? hint : 1)
           : scr_arr_new(a->elem, hint ? hint : 1);
+  if (!out) return NULL;
   if (to <= a->cap && to <= a->filled && scr_arr_slot_width(a) == sizeof(uint64_t) &&
       !scr_elem_is_ref(a->elem)) {
     /* Numbers below the source's hole-free prefix: values only. */

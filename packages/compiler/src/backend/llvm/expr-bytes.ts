@@ -1351,7 +1351,8 @@ export function emitBytesIntrinsic(
     // routes every view operation through its detached/out-of-bounds guard,
     // which reports Node's TypeError, so even an otherwise infallible
     // entry may leave an exception pending.
-    const fallible = mayThrow || host.mod.bytesViewsRegistry === true;
+    const fallible =
+      mayThrow || host.mod.bytesViewsRegistry === true || (host.wasmFreestanding && owned);
     if (retTy === "void") {
       B.line(`call void @${sym}(${argText})`);
       if (fallible) host.emitPendingCheck();

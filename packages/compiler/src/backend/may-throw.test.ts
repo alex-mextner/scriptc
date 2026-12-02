@@ -1035,3 +1035,25 @@ test("clone contract helpers extend contracts and strip stacked clone suffixes",
   ]);
   expect(extended.uint64Returns).toEqual(["scan", "scan.int32Params", "scan.int32Fallback"]);
 });
+
+test("fallibleAlloc marks allocating functions as throwing while keeping pure functions non-throwing", () => {
+  const bytesType: IrType = { kind: "bytes", elem: "u8" };
+  const allocFn = fn(
+    "allocBytes",
+    [exprStmt({ kind: "bytesNew", source: value, type: bytesType, loc })],
+    [],
+  );
+  const callerFn = fn(
+    "caller",
+    [exprStmt({ kind: "call", callee: "allocBytes", args: [], type: VOID, loc })],
+    [],
+  );
+  const pureFn = fn("pureMath", [{ kind: "return", value, loc }], []);
+  const mod = moduleWith(callerFn, allocFn, pureFn);
+
+  expect([...computeMayThrow(mod).fns]).toEqual([]);
+  expect([...computeMayThrow(mod, { fallibleAlloc: true }).fns].sort()).toEqual([
+    "allocBytes",
+    "caller",
+  ]);
+});

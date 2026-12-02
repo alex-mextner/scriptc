@@ -13,8 +13,45 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static void scr_error_oom(void) {
-  scr_trap("scriptc: out of memory\n");
+/* Pre-allocated immortal strings and RangeError singleton for zero-allocation
+ * OOM throwing (freestanding wasm32 fallible OOM recovery). */
+typedef struct {
+  size_t rc;
+  size_t len;
+#if SCR_STR_HASH_CACHE
+  uint32_t cap : 31;
+  uint32_t ascii : 1;
+  uint32_t hash;
+#else
+  size_t cap : 31;
+  size_t ascii : 1;
+#endif
+  char data[32];
+} ScrImmStr32;
+
+_Static_assert(offsetof(ScrImmStr32, data) == offsetof(ScrStr, data),
+               "immortal OOM string layout must match ScrStr");
+
+static const ScrImmStr32 scr_oom_name_str = {
+    .rc = SIZE_MAX, .len = 10, .cap = 10, .ascii = 1, .data = "RangeError"};
+static const ScrImmStr32 scr_oom_msg_str = {
+    .rc = SIZE_MAX, .len = 13, .cap = 13, .ascii = 1, .data = "out of memory"};
+static const ScrImmStr32 scr_oom_stack_str = {
+    .rc = SIZE_MAX, .len = 25, .cap = 25, .ascii = 1, .data = "RangeError: out of memory"};
+
+static SCR_TL ScrError scr_oom_error;
+
+const ScrError *scr_error_oom_singleton(void) { return &scr_oom_error; }
+
+void scr_throw_oom(void) {
+  memset(&scr_oom_error, 0, sizeof scr_oom_error);
+  scr_oom_error.rc = SIZE_MAX;
+  scr_oom_error.vt = &scr_error_vts[SCR_ERR_RANGE];
+  scr_oom_error.name = (ScrStr *)(const void *)&scr_oom_name_str;
+  scr_oom_error.message = (ScrStr *)(const void *)&scr_oom_msg_str;
+  scr_oom_error.message_present = true;
+  scr_oom_error.stack = (ScrStr *)(const void *)&scr_oom_stack_str;
+  scr_throw_obj(&scr_oom_error, &scr_error_retain_v, &scr_error_release_v, NULL);
 }
 
 static SCR_TL bool scr_error_traced = false;
@@ -243,9 +280,10 @@ static ScrError *scr_error_alloc(int kind) {
                             : kind == SCR_ERR_AGGREGATE  ? &aggregate_type
                             : kind == SCR_ERR_SUPPRESSED ? &suppressed_type
                                                          : &error_type);
+    if (!e) return NULL;
   } else {
     e = calloc(1, size);
-    if (!e) scr_error_oom();
+    if (!e) SCR_OOM_RET(NULL);
   }
   e->rc = 1;
   e->vt = &scr_error_vts[kind];
@@ -255,6 +293,7 @@ static ScrError *scr_error_alloc(int kind) {
 
 ScrError *scr_error_new(int kind, ScrStr *message) {
   ScrError *e = scr_error_alloc(kind);
+  if (!e) return NULL;
   scr_error_init(e, kind, message);
   return e;
 }
@@ -298,7 +337,7 @@ static ScrStr *scr_error_format(ScrError *e, ScrStr *name, ScrStr *message) {
   size_t codelen = assertion ? e->code->len + 3 : 0; /* " [" + code + "]" */
   size_t len = name->len + codelen + 2 + msglen;
   char *buf = malloc(len);
-  if (!buf) scr_error_oom();
+  if (!buf) SCR_OOM_RET(NULL);
   size_t n = 0;
   memcpy(buf + n, name->data, name->len);
   n += name->len;
@@ -319,6 +358,7 @@ static ScrStr *scr_error_format(ScrError *e, ScrStr *name, ScrStr *message) {
 }
 
 ScrStr *scr_error_to_string(ScrError *e) {
+  if (e->rc == SIZE_MAX && e->stack != NULL) return scr_str_retain(e->stack);
   // Diagnostic formatting can run with the original error still pending.
   // Accessors execute with a clear cell, and cannot replace that error.
   ScrCaught *pending = scr_exc_pending() ? scr_exc_take() : NULL;
@@ -364,6 +404,7 @@ void scr_error_report_frames(const ScrError *e) {
 }
 
 void scr_error_set_stack(ScrError *e, ScrStr *stack) {
+  if (e->rc == SIZE_MAX) return;
   ScrStr *replacement = scr_str_retain(stack);
   scr_str_release(e->stack);
   e->stack = replacement;
@@ -376,21 +417,31 @@ bool scr_error_is(const void *obj) {
 }
 
 void scr_throw_error(int kind, ScrStr *message) {
+  if (!message) {
+    scr_throw_oom();
+    return;
+  }
   ScrError *e = scr_error_new(kind, message);
   scr_str_release(message); /* scr_error_new retained a copy */
+  if (!e) return;
   scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v,
                  scr_error_traced ? &scr_error_trace : NULL);
 }
 
 void scr_throw_error_msg(int kind, const char *message, size_t len) {
-  scr_throw_error(kind, scr_str_new(message, len));
+  ScrStr *msg = scr_str_new(message, len);
+  if (!msg) return;
+  scr_throw_error(kind, msg);
 }
 
 /* ── the `code` slot (NodeJS.ErrnoException's .code) ─────────────────── */
 
 void scr_error_set_code(ScrError *e, const char *code) {
+  if (e->rc == SIZE_MAX) return;
+  ScrStr *s = scr_str_new(code, strlen(code));
+  if (!s) return;
   scr_str_release(e->code); /* NULL-safe; replace is Node's assignment */
-  e->code = scr_str_new(code, strlen(code));
+  e->code = s;
 }
 
 /* new AbortError(undefined, { cause: reason }) as Node's AbortController
@@ -498,8 +549,10 @@ ScrStr *scr_error_code(ScrError *e) {
 void scr_throw_error_msg_code(int kind, const char *message, size_t len,
                                const char *code) {
   ScrStr *msg = scr_str_new(message, len);
+  if (!msg) return;
   ScrError *e = scr_error_new(kind, msg);
   scr_str_release(msg); /* scr_error_new retained its copy */
+  if (!e) return;
   scr_error_set_code(e, code);
   scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v,
                  scr_error_traced ? &scr_error_trace : NULL);
@@ -512,6 +565,7 @@ void scr_throw_error_msg_code(int kind, const char *message, size_t len,
  * (catchably — call sites are compiler-emitted pending checks). */
 void scr_throw_node_coded(double kind, const ScrStr *code, const ScrStr *msg) {
   ScrError *e = scr_error_new((int)kind, (ScrStr *)msg); /* borrowed in */
+  if (!e) return;
   if (code->len > 0) {
     scr_str_release(e->code); /* NULL-safe */
     e->code = scr_str_retain((ScrStr *)code);
@@ -528,14 +582,18 @@ void scr_undef_global_read(ScrStr *name) {
   static const char suffix[] = " is not defined";
   size_t len = name->len + sizeof suffix - 1;
   char *msg = malloc(len + 1);
-  if (!msg) {
-    scr_trap("scriptc: out of memory\n");
-  }
+  if (!msg) SCR_OOM_RET_VOID();
   memcpy(msg, name->data, name->len);
   memcpy(msg + name->len, suffix, sizeof suffix);
   ScrStr *m = scr_str_new(msg, len);
   free(msg);
-  scr_throw_error_named(scr_str_new("ReferenceError", 14), m);
+  if (!m) return;
+  ScrStr *ref_name = scr_str_new("ReferenceError", 14);
+  if (!ref_name) {
+    scr_str_release(m);
+    return;
+  }
+  scr_throw_error_named(ref_name, m);
 }
 
 /* ── DOMException ─────────────────────────────────────────────────────
@@ -585,12 +643,27 @@ bool scr_domex_has_cause(ScrError *e) {
 }
 
 void scr_throw_domex(const char *name, const char *message) {
-  scr_throw_domex_str(name, scr_str_new(message, strlen(message)));
+  ScrStr *msg = scr_str_new(message, strlen(message));
+  if (!msg) return;
+  scr_throw_domex_str(name, msg);
 }
 
 void scr_throw_domex_str(const char *name, ScrStr *message) {
+  if (!message) {
+    scr_throw_oom();
+    return;
+  }
   ScrDomException *d = (ScrDomException *)scr_error_alloc(SCR_ERR_DOMEX);
+  if (!d) {
+    scr_str_release(message);
+    return;
+  }
   d->name = scr_str_new(name, strlen(name));
+  if (!d->name) {
+    scr_str_release(message);
+    scr_error_release((ScrError *)d);
+    return;
+  }
   d->message = message; /* ownership moves in */
   d->dom_code = scr_domex_code_of(d->name);
   scr_throw_obj(d, &scr_error_retain_v, &scr_error_release_v,
@@ -599,6 +672,12 @@ void scr_throw_domex_str(const char *name, ScrStr *message) {
 
 
 void scr_throw_error_named(ScrStr *name, ScrStr *message) {
+  if (!name || !message) {
+    scr_str_release(name);
+    scr_str_release(message);
+    scr_throw_oom();
+    return;
+  }
   int kind = SCR_ERR_ERROR;
   for (int i = 1; i < SCR_ERR_COUNT; i++) {
     if (i == SCR_ERR_DOMEX) continue;
@@ -609,6 +688,11 @@ void scr_throw_error_named(ScrStr *name, ScrStr *message) {
     }
   }
   ScrError *e = scr_error_alloc(kind);
+  if (!e) {
+    scr_str_release(name);
+    scr_str_release(message);
+    return;
+  }
   e->name = name;       /* ownership moves in (engine names may be custom) */
   e->message = message; /* ownership moves in */
   e->name_present = kind == SCR_ERR_ERROR && !(name->len == 5 && memcmp(name->data, "Error", 5) == 0);

@@ -862,6 +862,256 @@ static double scr_pow10_pos(int e) {
   return r;
 }
 
+/* Stack-allocated big unsigned integer for exact IEEE-754 decimal-to-binary
+ * rounding (subnormals, halfway ties, and long mantissas). Every binary64
+ * midpoint has <= 768 decimal digits, so 128 limbs (4096 bits) comfortably
+ * covers the worst-case scaled numerator and denominator with zero heap use. */
+#define SCR_STRTOD_BI_LIMBS 128
+
+typedef struct {
+  uint32_t d[SCR_STRTOD_BI_LIMBS];
+  int len;
+} ScrStrtodBi;
+
+static void scr_bi_set_u32(ScrStrtodBi *a, uint32_t v) {
+  if (v == 0) {
+    a->len = 0;
+  } else {
+    a->d[0] = v;
+    a->len = 1;
+  }
+}
+
+static void scr_bi_mul_add(ScrStrtodBi *a, uint32_t mul, uint32_t add) {
+  uint64_t carry = add;
+  for (int i = 0; i < a->len; i++) {
+    uint64_t p = (uint64_t)a->d[i] * (uint64_t)mul + carry;
+    a->d[i] = (uint32_t)p;
+    carry = p >> 32;
+  }
+  if (carry != 0 && a->len < SCR_STRTOD_BI_LIMBS) {
+    a->d[a->len++] = (uint32_t)carry;
+  }
+}
+
+static void scr_bi_mul_pow5(ScrStrtodBi *a, int p) {
+  static const uint32_t pow5_tbl[14] = {
+      1u,         5u,         25u,         125u,        625u,        3125u,       15625u,
+      78125u,     390625u,    1953125u,    9765625u,    48828125u,   244140625u,  1220703125u,
+  };
+  while (p >= 13) {
+    scr_bi_mul_add(a, pow5_tbl[13], 0);
+    p -= 13;
+  }
+  if (p > 0) scr_bi_mul_add(a, pow5_tbl[p], 0);
+}
+
+static void scr_bi_shl(ScrStrtodBi *a, int shift) {
+  if (a->len == 0 || shift <= 0) return;
+  int words = shift >> 5;
+  int bits = shift & 31;
+  if (bits == 0) {
+    for (int i = a->len - 1; i >= 0; i--) {
+      if (i + words < SCR_STRTOD_BI_LIMBS) a->d[i + words] = a->d[i];
+    }
+    for (int i = 0; i < words && i < SCR_STRTOD_BI_LIMBS; i++) a->d[i] = 0;
+    a->len = (a->len + words <= SCR_STRTOD_BI_LIMBS) ? (a->len + words) : SCR_STRTOD_BI_LIMBS;
+  } else {
+    uint32_t top = a->d[a->len - 1] >> (32 - bits);
+    int out_len = a->len + words + (top ? 1 : 0);
+    if (out_len > SCR_STRTOD_BI_LIMBS) out_len = SCR_STRTOD_BI_LIMBS;
+    if (top && a->len + words < SCR_STRTOD_BI_LIMBS) a->d[a->len + words] = top;
+    for (int i = a->len - 1; i > 0; i--) {
+      uint32_t v = (a->d[i] << bits) | (a->d[i - 1] >> (32 - bits));
+      if (i + words < SCR_STRTOD_BI_LIMBS) a->d[i + words] = v;
+    }
+    if (words < SCR_STRTOD_BI_LIMBS) a->d[words] = a->d[0] << bits;
+    for (int i = 0; i < words && i < SCR_STRTOD_BI_LIMBS; i++) a->d[i] = 0;
+    a->len = out_len;
+  }
+  while (a->len > 0 && a->d[a->len - 1] == 0) a->len--;
+}
+
+static void scr_bi_shr1(ScrStrtodBi *a) {
+  uint32_t carry = 0;
+  for (int i = a->len - 1; i >= 0; i--) {
+    uint32_t cur = a->d[i];
+    a->d[i] = (cur >> 1) | carry;
+    carry = cur << 31;
+  }
+  while (a->len > 0 && a->d[a->len - 1] == 0) a->len--;
+}
+
+static int scr_bi_bitlen(const ScrStrtodBi *a) {
+  if (a->len == 0) return 0;
+  uint32_t top = a->d[a->len - 1];
+  return (a->len - 1) * 32 + (32 - __builtin_clz(top));
+}
+
+static int scr_bi_cmp(const ScrStrtodBi *a, const ScrStrtodBi *b) {
+  if (a->len != b->len) return a->len < b->len ? -1 : 1;
+  for (int i = a->len - 1; i >= 0; i--) {
+    if (a->d[i] != b->d[i]) return a->d[i] < b->d[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/* Compare `a` against `b << shift` (shift >= 0) without mutating either. */
+static int scr_bi_cmp_shl(const ScrStrtodBi *a, const ScrStrtodBi *b, int shift) {
+  int alen = scr_bi_bitlen(a);
+  int blen = scr_bi_bitlen(b) + shift;
+  if (alen != blen) return alen < blen ? -1 : 1;
+  int words = shift >> 5;
+  int bits = shift & 31;
+  for (int i = a->len - 1; i >= 0; i--) {
+    uint32_t bv = 0;
+    int bi = i - words;
+    if (bits == 0) {
+      if (bi >= 0 && bi < b->len) bv = b->d[bi];
+    } else {
+      if (bi >= 0 && bi < b->len) bv |= b->d[bi] << bits;
+      if (bi - 1 >= 0 && bi - 1 < b->len) bv |= b->d[bi - 1] >> (32 - bits);
+    }
+    if (a->d[i] != bv) return a->d[i] < bv ? -1 : 1;
+  }
+  return 0;
+}
+
+static void scr_bi_sub(ScrStrtodBi *a, const ScrStrtodBi *b) {
+  uint64_t borrow = 0;
+  for (int i = 0; i < a->len; i++) {
+    uint64_t av = a->d[i];
+    uint64_t bv = (i < b->len) ? (uint64_t)b->d[i] : 0;
+    uint64_t sub = bv + borrow;
+    a->d[i] = (uint32_t)(av - sub);
+    borrow = av < sub ? 1 : 0;
+  }
+  while (a->len > 0 && a->d[a->len - 1] == 0) a->len--;
+}
+
+static double scr_strtod_exact(const char *dec_start, const char *dec_end, int explicit_exp) {
+  ScrStrtodBi num, den;
+  scr_bi_set_u32(&num, 0);
+  int sig_digits = 0;
+  int exp10 = explicit_exp;
+  bool seen_dot = false;
+  bool sticky = false;
+  uint32_t chunk = 0;
+  uint32_t chunk_mul = 1;
+  for (const char *q = dec_start; q < dec_end; q++) {
+    if (*q == '.') {
+      seen_dot = true;
+      continue;
+    }
+    int d = *q - '0';
+    if (sig_digits == 0 && d == 0) {
+      if (seen_dot) exp10--;
+      continue;
+    }
+    if (sig_digits < 768) {
+      chunk = chunk * 10u + (uint32_t)d;
+      chunk_mul *= 10u;
+      sig_digits++;
+      if (seen_dot) exp10--;
+      if (chunk_mul == 1000000000u) {
+        scr_bi_mul_add(&num, chunk_mul, chunk);
+        chunk = 0;
+        chunk_mul = 1;
+      }
+    } else {
+      if (d != 0) sticky = true;
+      if (!seen_dot) exp10++;
+    }
+  }
+  if (chunk_mul > 1) scr_bi_mul_add(&num, chunk_mul, chunk);
+  if (num.len == 0) return 0.0;
+  if (sticky) {
+    scr_bi_mul_add(&num, 10u, 1u);
+    exp10--;
+    sig_digits++;
+  }
+
+  int sci_exp = exp10 + sig_digits - 1;
+  if (sci_exp > 309) {
+    errno = ERANGE;
+    return HUGE_VAL;
+  }
+  if (sci_exp < -325) {
+    errno = ERANGE;
+    return 0.0;
+  }
+
+  scr_bi_set_u32(&den, 1u);
+  int exp2 = exp10;
+  if (exp10 > 0) {
+    scr_bi_mul_pow5(&num, exp10);
+  } else if (exp10 < 0) {
+    scr_bi_mul_pow5(&den, -exp10);
+  }
+
+  /* Find exact binary exponent b such that 2^b <= (num / den) * 2^exp2 < 2^(b+1). */
+  int diff = scr_bi_bitlen(&num) - scr_bi_bitlen(&den);
+  int cmp_top = (diff >= 0) ? scr_bi_cmp_shl(&num, &den, diff) : -scr_bi_cmp_shl(&den, &num, -diff);
+  int b = exp2 + diff - (cmp_top < 0 ? 1 : 0);
+  if (b > 1023) {
+    errno = ERANGE;
+    return HUGE_VAL;
+  }
+  if (b < -1075) {
+    errno = ERANGE;
+    return 0.0;
+  }
+
+  int lsb_exp = (b >= -1022) ? (b - 52) : -1074;
+  int shift = exp2 - lsb_exp;
+  if (shift > 0) {
+    scr_bi_shl(&num, shift);
+  } else if (shift < 0) {
+    scr_bi_shl(&den, -shift);
+  }
+
+  int hi = (b >= -1022) ? 52 : (b + 1074);
+  uint64_t q = 0;
+  if (hi >= 0) {
+    scr_bi_shl(&den, hi);
+    for (int bit = hi; bit >= 0; bit--) {
+      if (scr_bi_cmp(&num, &den) >= 0) {
+        scr_bi_sub(&num, &den);
+        q |= (UINT64_C(1) << bit);
+      }
+      if (bit > 0) scr_bi_shr1(&den);
+    }
+  }
+
+  /* Round to nearest, ties to even: compare 2 * rem vs den. */
+  scr_bi_shl(&num, 1);
+  int rcmp = scr_bi_cmp(&num, &den);
+  if (rcmp > 0 || (rcmp == 0 && (q & 1u))) q++;
+
+  uint64_t bits;
+  if (b >= -1022) {
+    if (q == (UINT64_C(1) << 53)) {
+      q >>= 1;
+      b++;
+    }
+    if (b > 1023) {
+      errno = ERANGE;
+      return HUGE_VAL;
+    }
+    bits = ((uint64_t)(b + 1023) << 52) | (q & ((UINT64_C(1) << 52) - 1));
+  } else {
+    if (q == (UINT64_C(1) << 52)) {
+      bits = UINT64_C(1) << 52;
+    } else {
+      bits = q;
+      if (bits == 0) errno = ERANGE;
+    }
+  }
+  double out = 0.0;
+  memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
 double strtod(const char *nptr, char **endptr) {
   const char *p = nptr;
   while (isspace((unsigned char)*p)) p++;
@@ -947,6 +1197,7 @@ double strtod(const char *nptr, char **endptr) {
   }
 
   /* Decimal float. */
+  const char *dec_start = p;
   uint64_t sig = 0;
   int sig_digits = 0;
   int total_digits = 0;
@@ -974,10 +1225,12 @@ double strtod(const char *nptr, char **endptr) {
     }
     p++;
   }
+  const char *dec_end = p;
   if (total_digits == 0) {
     if (endptr) *endptr = (char *)nptr;
     return 0.0;
   }
+  int explicit_exp = 0;
   if (*p == 'e' || *p == 'E') {
     const char *ep = p + 1;
     bool eneg = false;
@@ -993,40 +1246,22 @@ double strtod(const char *nptr, char **endptr) {
         if (e < 1000000) e = e * 10 + (*ep - '0');
         ep++;
       }
-      exp10 += eneg ? -(int)e : (int)e;
+      explicit_exp = eneg ? -(int)e : (int)e;
+      exp10 += explicit_exp;
       p = ep;
     }
   }
   if (endptr) *endptr = (char *)p;
   if (sig == 0) return neg ? -0.0 : 0.0;
-  if (exp10 > 310) {
-    errno = ERANGE;
-    return neg ? -HUGE_VAL : HUGE_VAL;
+  /* Exact Clinger fast path: sig < 2^53 and |exp10| <= 22 both represent
+   * exact IEEE-754 doubles, so a single multiply/divide rounds once. */
+  if (!truncated && sig < (UINT64_C(1) << 53) && exp10 >= -22 && exp10 <= 22) {
+    double val = (double)sig;
+    if (exp10 > 0) val *= scr_pow10_pos(exp10);
+    else if (exp10 < 0) val /= scr_pow10_pos(-exp10);
+    return neg ? -val : val;
   }
-  if (exp10 < -345) {
-    errno = ERANGE;
-    return neg ? -0.0 : 0.0;
-  }
-
-  (void)truncated;
-  double val = (double)sig;
-  if (exp10 > 0) {
-    if (exp10 > 300) {
-      val *= scr_pow10_pos(300);
-      val *= scr_pow10_pos(exp10 - 300);
-    } else {
-      val *= scr_pow10_pos(exp10);
-    }
-  } else if (exp10 < 0) {
-    int pe = -exp10;
-    if (pe > 300) {
-      val /= scr_pow10_pos(300);
-      val /= scr_pow10_pos(pe - 300);
-    } else {
-      val /= scr_pow10_pos(pe);
-    }
-  }
-  if (isinf(val)) errno = ERANGE;
+  double val = scr_strtod_exact(dec_start, dec_end, explicit_exp);
   return neg ? -val : val;
 }
 
@@ -2034,7 +2269,7 @@ ScrStr *scr_num_to_fixed0(double x) {
   double fl = floor(a);
   double n = (a - fl >= 0.5) ? fl + 1 : fl;
   ScrStr *digits = scr_f64_to_scrstr(n);
-  if (!(x < 0)) return digits;
+  if (!digits || !(x < 0)) return digits;
   size_t len = digits->len;
   char buf[64];
   buf[0] = '-';
@@ -2261,6 +2496,7 @@ static bool scr_wasm_set_to_arr_sparse(const ScrMap *s, ScrArr *out) {
 
 ScrArr *scr_set_to_arr_f64(const ScrMap *s) {
   ScrArr *out = scr_arr_new(SCR_ELEM_F64, s->nlive);
+  if (!out) return NULL;
   if (scr_wasm_set_to_arr_sparse(s, out)) return out;
   for (size_t i = 0; i < s->nentries; i++) {
     if (!scr_map_entry_live(s, i)) continue;
@@ -2272,6 +2508,7 @@ ScrArr *scr_set_to_arr_f64(const ScrMap *s) {
 
 ScrArr *scr_set_to_arr_bool(const ScrMap *s) {
   ScrArr *out = scr_arr_new(SCR_ELEM_BOOL, s->nlive);
+  if (!out) return NULL;
   if (scr_wasm_set_to_arr_sparse(s, out)) return out;
   for (size_t i = 0; i < s->nentries; i++) {
     if (!scr_map_entry_live(s, i)) continue;
@@ -2283,6 +2520,7 @@ ScrArr *scr_set_to_arr_bool(const ScrMap *s) {
 
 ScrArr *scr_set_to_arr_str(const ScrMap *s) {
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, s->nlive);
+  if (!out) return NULL;
   if (scr_wasm_set_to_arr_sparse(s, out)) return out;
   for (size_t i = 0; i < s->nentries; i++) {
     if (!scr_map_entry_live(s, i)) continue;
@@ -2295,6 +2533,7 @@ ScrArr *scr_set_to_arr_str(const ScrMap *s) {
 
 ScrArr *scr_set_to_arr_ref(const ScrMap *s, const ScrArrOps *ops) {
   ScrArr *out = scr_arr_new_ops(ops, s->nlive);
+  if (!out) return NULL;
   if (scr_wasm_set_to_arr_sparse(s, out)) return out;
   for (size_t i = 0; i < s->nentries; i++) {
     if (!scr_map_entry_live(s, i)) continue;
@@ -2312,7 +2551,7 @@ static ScrStr *scr_str_from_units(size_t n, uint32_t (*unit)(void *, size_t), vo
   if (n == 1) return scr_str_from_char_code_one((double)unit(src, 0));
   char small[64 * 3 + 1];
   char *out = n <= 64 ? small : malloc(n * 3 + 1);
-  if (!out) scr_trap("scriptc: out of memory\n");
+  if (!out) SCR_OOM_RET(NULL);
   size_t o = 0;
   for (size_t i = 0; i < n; i++) {
     uint32_t cp = unit(src, i);
@@ -2373,9 +2612,9 @@ static ScrStr *scr_str_from_points(size_t n, double (*value)(void *, size_t), vo
       return NULL;
     }
   }
-  if (n > (SIZE_MAX - 1) / 4) scr_trap("scriptc: out of memory\n");
+  if (n > (SIZE_MAX - 1) / 4) SCR_OOM_RET(NULL);
   char *out = malloc(n * 4 + 1);
-  if (!out) scr_trap("scriptc: out of memory\n");
+  if (!out) SCR_OOM_RET(NULL);
   size_t offset = 0;
   for (size_t i = 0; i < n; i++) {
     uint32_t point = (uint32_t)value(source, i);

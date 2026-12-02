@@ -309,7 +309,14 @@ static void scr_rc_destroy_defer(void *obj, void (*destroy)(void *)) {
     if (capacity < scr_destroy_capacity || capacity > SIZE_MAX / sizeof(ScrDestroyEntry))
       scr_cyc_oom();
     ScrDestroyEntry *entries = realloc(scr_destroy_pending, capacity * sizeof(*entries));
-    if (!entries) scr_cyc_oom();
+    if (!entries) {
+#ifdef SCR_FALLIBLE_OOM
+      destroy(obj);
+      return;
+#else
+      scr_cyc_oom();
+#endif
+    }
     scr_destroy_pending = entries;
     scr_destroy_capacity = capacity;
   }
@@ -404,7 +411,7 @@ uint32_t scr_cyc_register(ScrCycType *type) {
   ScrCycType *slab = __atomic_load_n(&scr_cyc_type_slabs[slab_idx], __ATOMIC_ACQUIRE);
   if (!slab) {
     ScrCycType *alloc = calloc(slab_len, sizeof *alloc);
-    if (!alloc) scr_cyc_oom();
+    if (!alloc) SCR_OOM_RET(0);
     ScrCycType *expected_slab = NULL;
     if (__atomic_compare_exchange_n(&scr_cyc_type_slabs[slab_idx], &expected_slab, alloc, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -431,6 +438,9 @@ uint32_t scr_cyc_register(ScrCycType *type) {
 
 void *scr_cyc_alloc(size_t size, ScrCycType *type) {
   void *obj = scr_cyc_alloc_inline(size, type);
+#ifdef SCR_FALLIBLE_OOM
+  if (!obj) return NULL;
+#endif
   if (type->trace == scr_cyc_no_children) scr_cyc_hdr(obj)->buf = SCR_CYC_ACYCLIC;
   return obj;
 }
@@ -443,17 +453,31 @@ void scr_cyc_no_children(void *obj, ScrTraceVisit visit, void *ctx) {
 
 void scr_cyc_free(void *obj) { scr_cyc_free_inline(obj); }
 
-static __attribute__((noinline, cold)) void scr_cyc_grow(ScrVec *vec) {
+static __attribute__((noinline, cold)) bool scr_cyc_grow(ScrVec *vec) {
   /* Candidate positions are 31-bit (ScrCycHdr.buf). */
-  if (vec->cap > (size_t)(SCR_CYC_BUFFERED_BIT - 1) / 2) scr_cyc_oom();
-  vec->cap = vec->cap ? vec->cap * 2 : 64;
-  void **grown = realloc(vec->v, vec->cap * sizeof *grown);
-  if (!grown) scr_cyc_oom();
+  if (vec->cap > (size_t)(SCR_CYC_BUFFERED_BIT - 1) / 2) {
+#ifdef SCR_FALLIBLE_OOM
+    return false;
+#else
+    scr_cyc_oom();
+#endif
+  }
+  size_t next_cap = vec->cap ? vec->cap * 2 : 64;
+  void **grown = realloc(vec->v, next_cap * sizeof *grown);
+  if (!grown) {
+#ifdef SCR_FALLIBLE_OOM
+    return false;
+#else
+    scr_cyc_oom();
+#endif
+  }
   vec->v = grown;
+  vec->cap = next_cap;
+  return true;
 }
 
 static __attribute__((noinline)) void scr_cyc_push(ScrVec *vec, void *obj) {
-  if (vec->n == vec->cap) scr_cyc_grow(vec);
+  if (vec->n == vec->cap && !scr_cyc_grow(vec)) return;
   vec->v[vec->n++] = obj;
 }
 
@@ -467,7 +491,7 @@ static inline void scr_cyc_push_work(ScrVec *vec, void *obj) {
 /* The same push inline, for the gray list markGray fills once per object;
  * the pass records the list's high-water mark itself (scr_cyc_note_used). */
 static inline void scr_cyc_push_gray(ScrVec *vec, void *obj) {
-  if (__builtin_expect(vec->n == vec->cap, 0)) scr_cyc_grow(vec);
+  if (__builtin_expect(vec->n == vec->cap, 0) && !scr_cyc_grow(vec)) return;
   vec->v[vec->n++] = obj;
 }
 static inline void scr_cyc_note_used(ScrVec *vec) {
@@ -1475,7 +1499,10 @@ static SCR_CYC_COMPACT void scr_cyc_route_bypassed(void) {
     if (last != obj) scr_cyc_set_buffered(scr_cyc_hdr(last), (uint32_t)i);
     scr_cyc_set_gen(h, gen);
     ScrVec *b = &scr_roots[gen];
-    if (b->n == b->cap) scr_cyc_grow(b);
+    if (b->n == b->cap && !scr_cyc_grow(b)) {
+      scr_cyc_clear_buffered(h);
+      continue;
+    }
     scr_cyc_set_buffered(h, (uint32_t)b->n);
     b->v[b->n++] = obj;
   }
@@ -1598,7 +1625,7 @@ void scr_cyc_on_release(void *obj) {
   unsigned gen = scr_cyc_gen(h);
   ScrVec *b = &scr_roots[gen];
   if (b->n == b->cap) {
-    scr_cyc_grow(b);
+    if (!scr_cyc_grow(b)) return;
     scr_cyc_window_update();
   }
   scr_cyc_set_buffered(h, (uint32_t)b->n);
@@ -2054,7 +2081,13 @@ void scr_yin_enter_slow(void *obj) {
   size_t size = scr_yin_size();
   if (!scr_yin_types) {
     scr_yin_types = calloc(SCR_CYC_MAX_TYPES, sizeof *scr_yin_types);
-    if (!scr_yin_types) scr_cyc_oom();
+    if (!scr_yin_types) {
+#ifdef SCR_FALLIBLE_OOM
+      return;
+#else
+      scr_cyc_oom();
+#endif
+    }
   }
   if (scr_yin.n >= size) {
     static SCR_TL bool stats_checked = false;
@@ -2069,7 +2102,13 @@ void scr_yin_enter_slow(void *obj) {
     /* Positions are 31-bit (ScrCycHdr.buf); the size is capped below. */
     size_t cap = scr_yin.cap ? scr_yin.cap * 2 : 1024;
     void **grown = realloc(scr_yin.v, cap * sizeof *grown);
-    if (!grown) scr_cyc_oom();
+    if (!grown) {
+#ifdef SCR_FALLIBLE_OOM
+      return;
+#else
+      scr_cyc_oom();
+#endif
+    }
     scr_yin.v = grown;
     scr_yin.cap = cap;
   }

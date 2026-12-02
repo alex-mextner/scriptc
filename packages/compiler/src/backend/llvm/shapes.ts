@@ -117,6 +117,9 @@ export interface ShapeHost {
   cstr(text: string): string;
   /** Inline the small-object allocator's fast paths (llvm/alloc.ts). */
   readonly inlineAlloc?: boolean;
+  /** Out-of-line object allocations return NULL after raising a catchable
+   * out-of-memory error instead of trapping (freestanding wasm32). */
+  readonly fallibleAlloc?: boolean;
   /** Record and class fields that store a scalar union's tag and bits
    * inline (inline-unions.ts): they own nothing. */
   readonly inlineUnions: InlineUnionFields;
@@ -2721,6 +2724,16 @@ export function emitRecordShapes(
       const trace = valKind === 2 ? traceArg(host, v) : "null";
       nw.push(
         `  %ovf = call ptr @scr_map_new(i32 1, i32 ${valKind}, ptr ${host.mapOps(["null", "null", "null", rc.retain, rc.release, trace, "null"])})`,
+        ...(host.fallibleAlloc === true
+          ? [
+              `  %ovf.null = icmp eq ptr %ovf, null`,
+              `  br i1 %ovf.null, label %ovf.oom, label %ovf.ok`,
+              `ovf.oom:`,
+              ...emitObjectFree(host, traced, "weak", null, sizeOf),
+              `  ret ptr null`,
+              `ovf.ok:`,
+            ]
+          : []),
         `  %ovfp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${shape.fields.length + base}`,
         `  store ptr %ovf, ptr %ovfp`,
       );
@@ -2804,7 +2817,17 @@ export function emitRecordShapes(
         `define internal ptr @${mangleRecordClone(shape.id)}(ptr %src) ${attrs} {`,
         `entry:`,
         `  %o = call ptr @${mangleRecordNew(shape.id)}()`,
+        ...(host.fallibleAlloc === true
+          ? [
+              `  %clone.null = icmp eq ptr %o, null`,
+              `  br i1 %clone.null, label %clone.oom, label %clone.ok`,
+              `clone.oom:`,
+              `  ret ptr null`,
+              `clone.ok:`,
+            ]
+          : []),
       ];
+      const cloneFirstBlock = host.fallibleAlloc === true ? "clone.ok" : "entry";
       let i = 0;
       for (const field of shape.fields) {
         const index = i + base;
@@ -2844,7 +2867,7 @@ export function emitRecordShapes(
               : `  %sw${i} = call ptr @scr_record_view_slot(ptr %src, ${host.sizeType} ${i})`,
             ...fromView,
             `sv${i}.join:`,
-            `  %sp${i} = phi ptr [ %so${i}, %${i === 0 ? "entry" : `sv${i - 1}.join`} ], [ %sw${i}, %sv${i}.view ]`,
+            `  %sp${i} = phi ptr [ %so${i}, %${i === 0 ? cloneFirstBlock : `sv${i - 1}.join`} ], [ %sw${i}, %sv${i}.view ]`,
             `  %sv${i} = load ${fieldTy}, ptr %sp${i}`,
           );
         } else

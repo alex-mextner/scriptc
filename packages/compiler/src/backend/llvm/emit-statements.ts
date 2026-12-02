@@ -316,6 +316,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           type: b.type,
           boxed: true,
         });
+        if (emitter.wasmFreestanding) emitter.emitPendingCheck();
         if (s.init === null) {
           // An empty TDZ box whose payload can legitimately be NULL
           // starts at its distinct sentinel (tdzEmptySentinel).
@@ -3655,6 +3656,21 @@ export function emitStringSelfConcatAssign(
     B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
   }
   const result = emitter.own({ name: raw, type: left.type });
+  if (emitter.wasmFreestanding) {
+    // Restore the pre-concat string into the binding on OOM unwind: the slot
+    // was cleared above to make `snapshot` unique for in-place growth, and on
+    // OOM the old string is still intact (`raw` for consuming char-code append,
+    // `snapshot.name` otherwise).
+    const restoreSrc = charCode !== null ? raw : snapshot.name;
+    emitter.emitPendingCheck(undefined, false, undefined, () => {
+      const restored =
+        b.kind === "local"
+          ? emitter.retainFrame(restoreSrc, left.type)
+          : emitter.retainHeap(restoreSrc, left.type);
+      if (b.kind === "boxed") emitter.boxSet(emitter.loadBox(b.slot), b.type, restored);
+      else B.line(`store ptr ${restored}, ptr ${b.slot}`);
+    });
+  }
   if (retainForYield) {
     const stored =
       b.kind === "local"

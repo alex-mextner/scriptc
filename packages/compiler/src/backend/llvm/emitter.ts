@@ -2935,6 +2935,7 @@ export class LlEmitter {
       published: this.publishedTypes,
       nodes: this.nodeIndex,
       int32Slots: this.int32Slots,
+      ...(this.wasmFreestanding ? { fallibleAlloc: true } : {}),
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
       ...(this.requireProofs ? { requireProofs: true } : {}),
     });
@@ -3191,6 +3192,7 @@ export class LlEmitter {
         targetTriple: options.targetTriple,
         threadInstances: mod.threadInstances === true,
       }),
+      ...(this.wasmFreestanding ? { fallibleAlloc: true } : {}),
       // Worker programs keep one allocator per script thread: the inline
       // paths address its thread-local state.
       threadLocalAlloc: mod.workers === true,
@@ -6407,11 +6409,13 @@ export class LlEmitter {
     if (v.type.kind === "f64" || v.type.kind === "procStream") {
       this.declare(`declare ptr @scr_union_new_f64(i32, double)`);
       B.line(`${t} = call ptr @scr_union_new_f64(i32 ${tag}, double ${v.name})`);
+      if (this.wasmFreestanding) this.emitPendingCheck();
       return t;
     }
     if (v.type.kind === "bool") {
       this.declare(`declare ptr @scr_union_new_bool(i32, i1 zeroext)`);
       B.line(`${t} = call ptr @scr_union_new_bool(i32 ${tag}, i1 ${v.name})`);
+      if (this.wasmFreestanding) this.emitPendingCheck();
       return t;
     }
     const rc = vAdapters(this.shapeHost, v.type);
@@ -6419,6 +6423,7 @@ export class LlEmitter {
     B.line(
       `${t} = call ptr @scr_union_new_ref(i32 ${tag}, ptr ${v.name}, ptr ${rc.retain}, ptr ${rc.release}, ptr ${traceArg(this.shapeHost, v.type)})`,
     );
+    if (this.wasmFreestanding) this.emitPendingCheck();
     return t;
   }
 
@@ -8170,10 +8175,34 @@ export class LlEmitter {
       // Box the register pair for every caller of the ordinary ABI.
       const B = new BlockBuilder();
       this.B = B;
-      for (const line of lines) B.line(line.trim());
-      const pair = B.tmp();
-      B.line(`${pair} = call ${SCALAR_UNION_RESULT} ${entry}`);
-      B.terminate(`ret ptr ${this.boxScalarUnion(pair, fn.returnType)}`);
+      const savedUnion = this.currentUnionResult;
+      const savedRecordUnion = this.currentRecordUnionLayout;
+      const savedInt32 = this.currentInt32Result;
+      const savedUInt64 = this.currentUInt64Result;
+      const savedTry = this.tryStack;
+      const savedScopes = this.scopes;
+      const savedFrames = this.frames;
+      this.currentUnionResult = false;
+      this.currentRecordUnionLayout = null;
+      this.currentInt32Result = false;
+      this.currentUInt64Result = false;
+      this.tryStack = [];
+      this.scopes = [];
+      this.frames = [];
+      try {
+        for (const line of lines) B.line(line.trim());
+        const pair = B.tmp();
+        B.line(`${pair} = call ${SCALAR_UNION_RESULT} ${entry}`);
+        B.terminate(`ret ptr ${this.boxScalarUnion(pair, fn.returnType)}`);
+      } finally {
+        this.currentUnionResult = savedUnion;
+        this.currentRecordUnionLayout = savedRecordUnion;
+        this.currentInt32Result = savedInt32;
+        this.currentUInt64Result = savedUInt64;
+        this.tryStack = savedTry;
+        this.scopes = savedScopes;
+        this.frames = savedFrames;
+      }
       return `define internal ptr @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
     }
     if (abi.recordUnion !== undefined) {
@@ -8181,10 +8210,34 @@ export class LlEmitter {
       const layout = abi.recordUnion;
       const B = new BlockBuilder();
       this.B = B;
-      for (const line of lines) B.line(line.trim());
-      const agg = B.tmp();
-      B.line(`${agg} = call ${layout.llType} ${entry}`);
-      B.terminate(`ret ptr ${boxRecordUnion(this, agg, layout)}`);
+      const savedUnion = this.currentUnionResult;
+      const savedRecordUnion = this.currentRecordUnionLayout;
+      const savedInt32 = this.currentInt32Result;
+      const savedUInt64 = this.currentUInt64Result;
+      const savedTry = this.tryStack;
+      const savedScopes = this.scopes;
+      const savedFrames = this.frames;
+      this.currentUnionResult = false;
+      this.currentRecordUnionLayout = null;
+      this.currentInt32Result = false;
+      this.currentUInt64Result = false;
+      this.tryStack = [];
+      this.scopes = [];
+      this.frames = [];
+      try {
+        for (const line of lines) B.line(line.trim());
+        const agg = B.tmp();
+        B.line(`${agg} = call ${layout.llType} ${entry}`);
+        B.terminate(`ret ptr ${boxRecordUnion(this, agg, layout)}`);
+      } finally {
+        this.currentUnionResult = savedUnion;
+        this.currentRecordUnionLayout = savedRecordUnion;
+        this.currentInt32Result = savedInt32;
+        this.currentUInt64Result = savedUInt64;
+        this.tryStack = savedTry;
+        this.scopes = savedScopes;
+        this.frames = savedFrames;
+      }
       return `define internal ptr @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
     }
     const callRet = abi.result ? "i32" : abi.uint64Result ? "i64" : ret;
@@ -9293,6 +9346,7 @@ export class LlEmitter {
       B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${head}, ptr ${right.name})`);
     }
     B.line(`store ptr ${raw}, ptr ${b.slot}`);
+    if (this.wasmFreestanding) this.emitPendingCheck();
     return { name: raw, type: left.type }; // moved into the binding
   }
 

@@ -1017,4 +1017,348 @@ b.next = null;
       await rm(dir, { recursive: true, force: true });
     }
   }, 120_000);
+
+  test("catches out-of-memory as RangeError under a tight WebAssembly.Memory ceiling without trapping and preserves instance health", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-oom-"));
+    try {
+      const entry = join(dir, "oom.ts");
+      const outWasm = join(dir, "oom.wasm");
+      const outLl = join(dir, "oom.ll");
+
+      await writeFile(
+        entry,
+        `
+class PlainBox {
+  v: number;
+  constructor(v: number) {
+    this.v = v;
+  }
+}
+
+class CycleNode {
+  next: CycleNode | null = null;
+  v: number;
+  constructor(v: number) {
+    this.v = v;
+  }
+}
+
+const persistent = new Uint32Array([11, 22, 33, 44]);
+const persistentDv = new DataView(persistent.buffer);
+let oomCount = 0;
+
+function verifyOomRangeError(e: RangeError): number {
+  if (!(e instanceof Error)) return -11;
+  if (e.name !== "RangeError") return -12;
+  if (e.message !== "out of memory") return -13;
+  if (String(e) !== "RangeError: out of memory") return -14;
+  oomCount = (oomCount + 1) | 0;
+  return 1;
+}
+
+function allocBigBytes(n: number): Uint8Array {
+  return new Uint8Array(n);
+}
+
+export function testBytesOom(): number {
+  try {
+    const buf = allocBigBytes(4 * 1024 * 1024);
+    return buf.length;
+  } catch (e) {
+    if (!(e instanceof RangeError)) return -10;
+    return verifyOomRangeError(e);
+  }
+}
+
+export function testArrayGrowOom(): number {
+  const arr: number[] = [];
+  let caught = 0;
+  try {
+    for (let i = 0; i < 1000000; i++) {
+      arr.push(i * 2 + 1);
+    }
+  } catch (e) {
+    if (!(e instanceof RangeError)) return -10;
+    caught = verifyOomRangeError(e);
+  }
+  if (caught !== 1) return caught - 100;
+  if (arr.length <= 0) return -201;
+  if (arr[0] !== 1) return -202;
+  const last = arr.length - 1;
+  if (arr[last] !== last * 2 + 1) return -203;
+  return 1;
+}
+
+export function testMapGrowOom(): number {
+  const map = new Map<number, number>();
+  let caught = 0;
+  try {
+    for (let i = 0; i < 200000; i++) {
+      map.set(i, i * 3 + 7);
+    }
+  } catch (e) {
+    if (!(e instanceof RangeError)) return -10;
+    caught = verifyOomRangeError(e);
+  }
+  if (caught !== 1) return caught - 300;
+  if (map.size <= 0) return -301;
+  if (map.get(0) !== 7) return -302;
+  const last = map.size - 1;
+  if (map.get(last) !== last * 3 + 7) return -303;
+  return 1;
+}
+
+export function testSetGrowOom(): number {
+  const set = new Set<number>();
+  let caught = 0;
+  try {
+    for (let i = 0; i < 200000; i++) {
+      set.add(i);
+    }
+  } catch (e) {
+    if (!(e instanceof RangeError)) return -10;
+    caught = verifyOomRangeError(e);
+  }
+  if (caught !== 1) return caught - 350;
+  if (set.size <= 0) return -351;
+  if (!set.has(0)) return -352;
+  if (!set.has(set.size - 1)) return -353;
+  return 1;
+}
+
+export function testClassOom(): number {
+  const kept: PlainBox[] = [];
+  let caught = 0;
+  try {
+    for (let i = 0; i < 500000; i++) {
+      kept.push(new PlainBox(i + 5));
+    }
+  } catch (e) {
+    if (!(e instanceof RangeError)) return -10;
+    caught = verifyOomRangeError(e);
+  }
+  if (caught !== 1) return caught - 400;
+  if (kept.length <= 0) return -401;
+  if (kept[0]!.v !== 5) return -402;
+  const last = kept.length - 1;
+  if (kept[last]!.v !== last + 5) return -403;
+  return 1;
+}
+
+export function testCycleClassOom(): number {
+  const kept: CycleNode[] = [];
+  let caught = 0;
+  try {
+    for (let i = 0; i < 500000; i++) {
+      const node = new CycleNode(i + 10);
+      kept.push(node);
+    }
+  } catch (e) {
+    if (!(e instanceof RangeError)) return -10;
+    caught = verifyOomRangeError(e);
+  }
+  if (caught !== 1) return caught - 450;
+  if (kept.length <= 0) return -451;
+  if (kept[0]!.v !== 10) return -452;
+  return 1;
+}
+
+export function testStringGrowOom(): number {
+  let s = "abcdefgh";
+  let caught = 0;
+  try {
+    for (let i = 0; i < 30; i++) {
+      s = s + s;
+    }
+  } catch (e) {
+    if (!(e instanceof RangeError)) return -10;
+    caught = verifyOomRangeError(e);
+  }
+  if (caught !== 1) return caught - 500;
+  if (s.length < 8 || s.charCodeAt(0) !== 97) return -501;
+  return 1;
+}
+
+export function testRecoverAfterOom(): number {
+  // Reclaimed memory from earlier caught OOMs must support ordinary allocations again.
+  const b = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) b[i] = i & 0xff;
+  const m = new Map<string, number>();
+  m.set("ok", 123);
+  const box = new PlainBox(b[10]! + b[20]! + (m.get("ok") ?? 0));
+  return box.v + persistent[2]! + oomCount;
+}
+
+export function pureNoAllocHotLoop(n: number): number {
+  let acc = 0;
+  const limit = n | 0;
+  for (let i = 0; i < limit; i++) {
+    acc = (acc + persistent[i & 3]!) | 0;
+  }
+  return acc;
+}
+
+export function pureGuardedDvRead(rawOff: number): number {
+  const dv = persistentDv;
+  const off = rawOff | 0;
+  if (off >= 0 && off + 4 <= dv.byteLength) {
+    return dv.getUint32(off, true) | 0;
+  }
+  return -1;
+}
+`,
+      );
+
+      // Verify non-allocating hot loop keeps zero exception checks in emitted IR.
+      const llRes = await compile(entry, {
+        target: "wasm32",
+        outputKind: "llvm",
+        outDir: dir,
+        outPath: outLl,
+        wasmImportMemory: true,
+        wasmMaxMemory: 40 * 65536,
+        keepExports: true,
+      });
+      expect(llRes.ok, llRes.ok ? "" : llRes.diagnostics.map((d) => d.message).join("\n")).toBe(
+        true,
+      );
+      const ir = await readFile(outLl, "utf8");
+      const hotMatch =
+        /^define internal [^\n]*@sc_f_pureNoAllocHotLoop\.i32[^\n]*\n[\s\S]*?^\}/m.exec(ir);
+      expect(hotMatch).not.toBeNull();
+      expect(hotMatch![0]).not.toContain("@scr_exc_active");
+      const dvMatch =
+        /^define internal [^\n]*@sc_f_pureGuardedDvRead\.i32[^\n]*\n[\s\S]*?^\}/m.exec(ir);
+      expect(dvMatch).not.toBeNull();
+      expect(dvMatch![0]).not.toContain("@scr_exc_active");
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+        wasmImportMemory: true,
+        wasmMaxMemory: 40 * 65536,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const mod = new WebAssembly.Module(new Uint8Array(await readFile(outWasm)));
+      const memory = new WebAssembly.Memory({ initial: 16, maximum: 40 });
+      const inst = new WebAssembly.Instance(mod, { env: { memory } });
+      const exp = inst.exports as {
+        testBytesOom: () => number;
+        testArrayGrowOom: () => number;
+        testMapGrowOom: () => number;
+        testSetGrowOom: () => number;
+        testClassOom: () => number;
+        testCycleClassOom: () => number;
+        testStringGrowOom: () => number;
+        testRecoverAfterOom: () => number;
+        pureNoAllocHotLoop: (n: number) => number;
+      };
+
+      expect(exp.testBytesOom()).toBe(1);
+      expect(exp.testArrayGrowOom()).toBe(1);
+      expect(exp.testMapGrowOom()).toBe(1);
+      expect(exp.testSetGrowOom()).toBe(1);
+      expect(exp.testClassOom()).toBe(1);
+      expect(exp.testCycleClassOom()).toBe(1);
+      expect(exp.testStringGrowOom()).toBe(1);
+      // Repeat OOM check to verify the immortal OOM singleton is reusable.
+      expect(exp.testBytesOom()).toBe(1);
+      // Verify full recovery and intact persistent state: 10 + 20 + 123 + 33 + 8 = 194.
+      expect(exp.testRecoverAfterOom()).toBe(194);
+      // Verify hot loop works cleanly alongside intact memory.
+      expect(exp.pureNoAllocHotLoop(8)).toBe((11 + 22 + 33 + 44) * 2);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("parses subnormal and boundary IEEE-754 f64 values bit-exact in freestanding strtod", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-strtod-"));
+    try {
+      const entry = join(dir, "strtod_exact.ts");
+      const outWasm = join(dir, "strtod_exact.wasm");
+      const cases = [
+        "4.685834425666153e-309",
+        "-4.685834425666153e-309",
+        "5e-324",
+        "-5e-324",
+        "2.4703282292062327e-324",
+        "2.4703282292062328e-324",
+        "9.881312916824931e-324",
+        "1e-323",
+        "1e-322",
+        "1e-315",
+        "1e-310",
+        "2.2250738585072009e-308",
+        "2.225073858507201e-308",
+        "2.2250738585072011e-308",
+        "2.2250738585072012e-308",
+        "2.2250738585072014e-308",
+        "1.7976931348623157e+308",
+        "1.7976931348623158e+308",
+        "1.7976931348623159e+308",
+        "0.1",
+        "0.3",
+        "9007199254740993",
+        "18014398509481984.5",
+        "1.00000000000000011102230246251565404236316680908203125",
+        "1.000000000000000111022302462515654042363166809082031251",
+        "1.00000000000000033306690738754696212708950042724609375",
+        "-0",
+        "0e-400",
+        "1e-400",
+        "1e400",
+      ];
+
+      await writeFile(
+        entry,
+        `
+const CASES: string[] = ${JSON.stringify(cases)};
+
+export function parseViaParseFloat(i: number): number {
+  return parseFloat(CASES[i | 0]!);
+}
+
+export function parseViaNumber(i: number): number {
+  return Number(CASES[i | 0]!);
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const mod = new WebAssembly.Module(new Uint8Array(await readFile(outWasm)));
+      const inst = new WebAssembly.Instance(mod);
+      const { parseViaParseFloat, parseViaNumber } = inst.exports as {
+        parseViaParseFloat: (i: number) => number;
+        parseViaNumber: (i: number) => number;
+      };
+
+      const f64 = new Float64Array(1);
+      const u64 = new BigUint64Array(f64.buffer);
+      const bitsOf = (x: number): string => {
+        f64[0] = x;
+        return `0x${u64[0]!.toString(16).padStart(16, "0")}`;
+      };
+
+      for (let i = 0; i < cases.length; i++) {
+        const s = cases[i]!;
+        const expectedPf = parseFloat(s);
+        const expectedNum = Number(s);
+        expect(bitsOf(parseViaParseFloat(i)), `parseFloat("${s}")`).toBe(bitsOf(expectedPf));
+        expect(bitsOf(parseViaNumber(i)), `Number("${s}")`).toBe(bitsOf(expectedNum));
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

@@ -464,11 +464,29 @@ int scr_worker_argc(void);
 char **scr_worker_argv(void);
 
 #if defined(__wasm__) && !defined(__wasi__)
+#define SCR_FALLIBLE_OOM 1
 #define scr_getenv(name) ((const char *)NULL)
 #elif defined(SCR_WORKERS)
 #define scr_getenv(name) scr_context_getenv(name)
 #else
 #define scr_getenv(name) getenv(name)
+#endif
+
+#ifdef SCR_FALLIBLE_OOM
+SCR_COLD void scr_throw_oom(void);
+#define SCR_OOM_RET(val) \
+  do {                   \
+    scr_throw_oom();     \
+    return (val);        \
+  } while (0)
+#define SCR_OOM_RET_VOID() \
+  do {                     \
+    scr_throw_oom();       \
+    return;                \
+  } while (0)
+#else
+#define SCR_OOM_RET(val) scr_trap("scriptc: out of memory\n")
+#define SCR_OOM_RET_VOID() scr_trap("scriptc: out of memory\n")
 #endif
 
 #endif /* SCR_CORE_H */

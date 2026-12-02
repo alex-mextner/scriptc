@@ -1737,7 +1737,9 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
       host.declare(`declare ptr @scr_str_from_char_code_one(double)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_str_from_char_code_one(double ${code.name})`);
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     if (
       e.fn === "string.fromCharCode" &&
@@ -1761,7 +1763,9 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
       B.line(
         `${t} = call ptr @scr_str_from_char_codes(ptr ${slot}, ${host.sizeType} ${codes.length})`,
       );
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     // One packed f64[] (the frontend built it) or one bytes value (the
     // spread-typed-array form); +1 string.
@@ -1773,7 +1777,7 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
     const t = B.tmp();
     B.line(`${t} = call ptr @${sym}(ptr ${v.name})`);
     const out = host.own({ name: t, type: e.type });
-    if (e.fn === "string.fromCodePoint") host.emitPendingCheck();
+    if (e.fn === "string.fromCodePoint" || host.wasmFreestanding) host.emitPendingCheck();
     return out;
   }
   return host.emitGenericLibCall(e);

@@ -16,7 +16,7 @@ import { InternalCompilerError } from "../../errors.js";
 import { nodeThrowExpr } from "../../ir/build.js";
 
 import { MAY_THROW_LIB_FNS } from "../../ir/builtin-effects.js";
-import { BYTES_ELEMENT_SIZE, F64, type IrExpr, type IrType } from "../../ir/ir.js";
+import { BYTES_ELEMENT_SIZE, F64, isRefCounted, type IrExpr, type IrType } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { emitJsLibCall } from "./jsval.js";
@@ -1410,7 +1410,12 @@ function emitSymbolLibCall(
   // The result joins its frame BEFORE the pending check so an unwind
   // releases the dummy (NULL for refcounted returns) harmlessly.
   const out = host.own({ name: t, type: e.type });
-  if (MAY_THROW_LIB_FNS.has(e.fn) && !provenNonThrowingLibCall(host, e)) host.emitPendingCheck();
+  if (
+    (MAY_THROW_LIB_FNS.has(e.fn) && !provenNonThrowingLibCall(host, e)) ||
+    (host.wasmFreestanding && isRefCounted(e.type))
+  ) {
+    host.emitPendingCheck();
+  }
   return out;
 }
 

@@ -757,10 +757,13 @@ extern SCR_TL size_t scr_cyc_old_freed;
 extern SCR_TL void (*scr_weak_dispose_hook)(void *);
 #endif
 static inline void *scr_cyc_alloc_inline(size_t size, ScrCycType *type) {
-  if (size > SIZE_MAX - sizeof(ScrCycHdr)) scr_trap("scriptc: out of memory\n");
+  if (size > SIZE_MAX - sizeof(ScrCycHdr)) SCR_OOM_RET(NULL);
   uint32_t id = scr_cyc_type_id(type);
+#ifdef SCR_FALLIBLE_OOM
+  if (!id) return NULL;
+#endif
   ScrCycHdr *h = (ScrCycHdr *)scr_mem_calloc_ref(sizeof(ScrCycHdr) + size);
-  if (!h) scr_trap("scriptc: out of memory\n");
+  if (!h) SCR_OOM_RET(NULL);
   h->id = (uint16_t)id;
   scr_cyc_live++;
   return h + 1;

@@ -937,6 +937,7 @@ export function emitCallExpr(
         );
       }
       const out = host.own({ name: c, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
       const functionKind =
         host.closureFunctionKind(target) | (layout === null ? 0 : CLOSURE_KIND.VALUES);
       if (functionKind) {
@@ -1412,8 +1413,9 @@ export function emitCallExpr(
       B.line(`${o} = call ptr @${host.allocSym(mangleClassNew(e.className), e)}(${count})`);
       host.heapCensus?.countNew((line) => B.line(line), e.className);
       const out = host.own({ name: o, type: e.type });
-      // A full step region ends the step (lent-region.ts).
-      if (host.lentSite(e)) host.emitPendingCheck();
+      // A full step region ends the step (lent-region.ts); freestanding wasm32
+      // raises a catchable out-of-memory error when allocation returns NULL.
+      if (host.lentSite(e) || host.wasmFreestanding) host.emitPendingCheck();
       emitConstruction(host, e, o, ctor);
       return out;
     }
@@ -1428,6 +1430,8 @@ export function emitCallExpr(
         B.line(
           `${value} = call ptr @scr_classobj_new(ptr @${sym}, ${host.sizeType} ${e.captures.length})`,
         );
+        const out = host.own({ name: value, type: e.type });
+        if (host.wasmFreestanding) host.emitPendingCheck();
         e.captures.forEach((id, index) => {
           const box = host.captureBox(id);
           const owned = host.retainBox(box);
@@ -1437,7 +1441,7 @@ export function emitCallExpr(
           B.line(`${slot} = getelementptr inbounds ptr, ptr ${caps}, ${host.sizeType} ${index}`);
           B.line(`store ptr ${owned}, ptr ${slot}`);
         });
-        return host.own({ name: value, type: e.type });
+        return out;
       }
       return host.own({ name: host.retainFrame(`@${sym}`, e.type), type: e.type });
     }
@@ -1467,7 +1471,8 @@ export function emitCallExpr(
       const t = B.tmp();
       B.line(`${t} = call ptr ${thunk}(ptr ${callee.name}${argList ? ", " + argList : ""})`);
       const out = host.own({ name: t, type: e.type });
-      if (newValueMayThrow(cls, host.classMeta.get(cls), host.mayThrow)) host.emitPendingCheck();
+      if (host.wasmFreestanding || newValueMayThrow(cls, host.classMeta.get(cls), host.mayThrow))
+        host.emitPendingCheck();
       return out;
     }
     case "instanceOfValue": {

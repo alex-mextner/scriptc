@@ -21,9 +21,12 @@ static void scr_classobj_gcfree(void *object) {
 
 ScrClassObj *scr_classobj_new(const ScrClassObj *tpl, size_t ncaps) {
   if (ncaps > (SIZE_MAX - sizeof(ScrClassObj)) / sizeof(ScrBox *))
-    scr_trap("scriptc: class capture allocation overflow\n");
+    SCR_OOM_RET(NULL);
   static ScrCycType cyc_type = { &scr_classobj_trace_v, &scr_classobj_gcfree, SCR_CYC_KIND_CLASS_OBJECT };
   ScrClassObj *c = scr_cyc_alloc(sizeof(ScrClassObj) + ncaps * sizeof(ScrBox *), &cyc_type);
+#ifdef SCR_FALLIBLE_OOM
+  if (!c) return NULL;
+#endif
   c->rc = 1;
   c->pre = tpl->pre;
   c->post = tpl->post;

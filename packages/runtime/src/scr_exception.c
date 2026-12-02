@@ -279,7 +279,13 @@ static ScrStr *scr_stack_capture_from(ScrStackFrame *first) {
   /* One spare byte lets a positioned line's snprintf write its terminator
    * in the last frame's exact-size room. */
   char *text = malloc(length + 1);
-  if (!text) scr_trap("scriptc: out of memory\n");
+  if (!text) {
+#ifdef SCR_FALLIBLE_OOM
+    return NULL;
+#else
+    scr_trap("scriptc: out of memory\n");
+#endif
+  }
   size_t offset = 0;
   count = 0;
   for (ScrStackFrame *frame = first; frame && (double)count++ < limit; frame = frame->previous) {
@@ -588,9 +594,41 @@ static void scr_caught_gcfree(void *object) {
   scr_cyc_free(c);
 }
 
+/* Static immortal catch box for the pre-allocated OOM error singleton so
+ * `catch (e)` succeeds with zero heap allocation even when memory is full. */
+static SCR_TL ScrCaught scr_oom_caught;
+
+static ScrCaught *scr_exc_take_oom_box(void) {
+  scr_oom_caught.rc = SIZE_MAX;
+  scr_oom_caught.kind = SCR_EXC_OBJ;
+  scr_oom_caught.f64 = 0;
+  scr_oom_caught.b = false;
+  scr_oom_caught.payload = (void *)(const void *)scr_error_oom_singleton();
+  scr_oom_caught.retain_fn = &scr_error_retain_v;
+  scr_oom_caught.release_fn = &scr_error_release_v;
+  scr_oom_caught.trace_fn = NULL;
+  scr_exc_kind = SCR_EXC_NONE;
+  scr_exc_payload = NULL;
+  scr_exc_retain_fn = NULL;
+  scr_exc_release_fn = NULL;
+  scr_exc_trace_fn = NULL;
+  scr_exc_cell_changed();
+  return &scr_oom_caught;
+}
+
 ScrCaught *scr_exc_take(void) {
+  if (scr_exc_kind == SCR_EXC_OBJ && scr_exc_payload == scr_error_oom_singleton()) {
+    return scr_exc_take_oom_box();
+  }
   static ScrCycType cyc_type = { &scr_caught_trace_v, &scr_caught_gcfree, SCR_CYC_KIND_CAUGHT };
   ScrCaught *c = scr_cyc_alloc(sizeof *c, &cyc_type);
+#ifdef SCR_FALLIBLE_OOM
+  if (!c) {
+    /* Cannot even allocate the catch box; replace with the immortal OOM box. */
+    scr_exc_reset();
+    return scr_exc_take_oom_box();
+  }
+#endif
   c->rc = 1;
   c->kind = scr_exc_kind;
   c->f64 = scr_exc_f64;
@@ -610,12 +648,12 @@ ScrCaught *scr_exc_take(void) {
 }
 
 ScrCaught *scr_caught_retain(ScrCaught *c) {
-  if (c) c->rc++;
+  if (c && c->rc != SIZE_MAX) c->rc++;
   return c;
 }
 
 void scr_caught_release(ScrCaught *c) {
-  if (!c) return;
+  if (!c || c->rc == SIZE_MAX) return;
   if (--c->rc == 0) {
     scr_cyc_dead(c);
     if (c->kind == SCR_EXC_STR) {

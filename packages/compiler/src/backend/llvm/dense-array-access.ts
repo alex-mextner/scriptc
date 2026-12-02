@@ -812,6 +812,7 @@ export function emitDenseArraySet(
   B.br(join);
   B.startBlock(slow);
   call(" cold");
+  if (host.wasmFreestanding) host.emitPendingCheck();
   B.br(join);
   B.startBlock(join);
 }
@@ -1017,9 +1018,11 @@ export function emitDenseArrayPush(
   B.startBlock(slow);
   const slowValue = B.tmp();
   B.line(`${slowValue} = call double @${pusher}(ptr ${array}, ${ty} ${value}) cold`);
+  if (host.wasmFreestanding) host.emitPendingCheck();
+  const slowEnd = B.currentLabel();
   B.br(join);
   B.startBlock(join);
   const result = B.tmp();
-  B.line(`${result} = phi double [ ${fastValue}, %${fastEnd} ], [ ${slowValue}, %${slow} ]`);
+  B.line(`${result} = phi double [ ${fastValue}, %${fastEnd} ], [ ${slowValue}, %${slowEnd} ]`);
   return result;
 }

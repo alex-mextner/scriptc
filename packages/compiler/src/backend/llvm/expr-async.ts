@@ -352,6 +352,8 @@ export function emitSerializationExpr(
             compact = host.own({ name: shown, type: e.type });
           }
           host.emitPendingCheck();
+        } else if (host.wasmFreestanding) {
+          host.emitPendingCheck();
         }
       }
       // A pretty-print form (`stringify(v, null, 2)`): the frontend
@@ -366,7 +368,9 @@ export function emitSerializationExpr(
       B.line(
         `${t2} = call ptr @${rewriter}(ptr ${compact.name}, ptr ${host.cstr(indent)}, ${host.sizeType} ${Buffer.byteLength(indent, "utf8")})`,
       );
-      return host.own({ name: t2, type: e.type });
+      const out = host.own({ name: t2, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "dynCheck": {
       // The dynamic boundary: validate the checked-dynamic tree against the target type

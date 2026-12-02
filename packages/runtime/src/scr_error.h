@@ -290,6 +290,10 @@ bool scr_error_is(const void *obj);
 SCR_COLD void scr_throw_error(int kind, ScrStr *message);
 SCR_COLD void scr_throw_error_msg(int kind, const char *message, size_t len);
 SCR_COLD void scr_throw_error_named(ScrStr *name, ScrStr *message);
+/* Pre-allocated immortal RangeError ("out of memory") thrown without heap
+ * allocation when fallible OOM recovery is active (freestanding wasm32). */
+SCR_COLD void scr_throw_oom(void);
+const ScrError *scr_error_oom_singleton(void);
 /* A read of a declare-d const nothing defines: throws Node's catchable
  * ReferenceError "<name> is not defined". Borrows name; always throws. */
 SCR_COLD void scr_undef_global_read(ScrStr *name);

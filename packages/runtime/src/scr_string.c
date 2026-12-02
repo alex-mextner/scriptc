@@ -406,9 +406,9 @@ static void scr_sidx_concat_append(const ScrStr *s, size_t oldlen) {
 /* ── allocation ─────────────────────────────────────────────────────── */
 
 static ScrStr *scr_str_alloc(size_t len, size_t cap) {
-  if (len > cap || cap > SCR_STR_MAX_CAP) scr_oom();
+  if (len > cap || cap > SCR_STR_MAX_CAP) SCR_OOM_RET(NULL);
   ScrStr *s = scr_mem_alloc_ref(sizeof(ScrStr) + cap + 1);
-  if (!s) scr_oom();
+  if (!s) SCR_OOM_RET(NULL);
   s->rc = 1;
   s->len = len;
   s->cap = cap;
@@ -455,6 +455,7 @@ static bool scr_copy_bytes_ascii(char *dst, const char *src, size_t n) {
 
 ScrStr *scr_str_new(const char *bytes, size_t len) {
   ScrStr *s = scr_str_alloc(len, len);
+  if (!s) return NULL;
   /* Proving ASCII while copying lets every later UTF-16 index, length and
    * slice skip the index cache. */
   bool ascii = scr_copy_bytes_ascii(s->data, bytes, len);
@@ -467,6 +468,7 @@ ScrStr *scr_str_new(const char *bytes, size_t len) {
  * string): no scan. */
 static ScrStr *scr_str_new_ascii(const char *bytes, size_t len) {
   ScrStr *s = scr_str_alloc(len, len);
+  if (!s) return NULL;
   scr_copy_bytes(s->data, bytes, len);
   s->data[len] = '\0';
   s->ascii = 1;
@@ -523,7 +525,7 @@ ScrStr *scr_str_alloc_raw(size_t len, size_t cap) {
  * caches all decline it (len far above the cache window, ascii proven). */
 ScrStr *scr_str_symbol_key(ScrSym *sym) {
   ScrStr *s = scr_mem_alloc(sizeof(ScrStr) + sizeof sym);
-  if (!s) scr_oom();
+  if (!s) SCR_OOM_RET(NULL);
   s->rc = 1;
   s->len = SIZE_MAX;
   s->cap = 0;
@@ -544,12 +546,12 @@ ScrStr *scr_str_symbol_key(ScrSym *sym) {
 const ScrSymEventOps *scr_sym_event_ops = NULL;
 
 ScrStr *scr_str_regrow(ScrStr *s, size_t newcap) {
-  if (newcap < s->len || newcap > SCR_STR_MAX_CAP) scr_oom();
+  if (newcap < s->len || newcap > SCR_STR_MAX_CAP) SCR_OOM_RET(NULL);
   scr_short_forget(s);
   scr_str_hash_forget(s);
   scr_sidx_purge(s); /* realloc may move; the old address may be recycled */
   ScrStr *r = scr_mem_realloc_ref(s, sizeof(ScrStr) + newcap + 1);
-  if (!r) scr_oom();
+  if (!r) SCR_OOM_RET(NULL);
   r->cap = newcap;
   return r;
 }
@@ -581,6 +583,7 @@ void scr_str_release(ScrStr *s) {
 static __attribute__((noinline, cold)) ScrStr *scr_str_concat_joined(ScrStr *a, ScrStr *b) {
   size_t newlen = a->len + b->len;
   ScrStr *s = scr_str_alloc(newlen, newlen);
+  if (!s) return NULL;
   memcpy(s->data, a->data, a->len);
   memcpy(s->data + a->len, b->data, b->len + 1);
   scr_str_fuse_from(s, a->len - 3);
@@ -590,7 +593,7 @@ static __attribute__((noinline, cold)) ScrStr *scr_str_concat_joined(ScrStr *a, 
 ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   if (a->len == 0) return scr_str_retain(b);
   if (b->len == 0) return scr_str_retain(a);
-  if (a->len > SIZE_MAX - b->len - sizeof(ScrStr) - 1) scr_oom();
+  if (a->len > SIZE_MAX - b->len - sizeof(ScrStr) - 1) SCR_OOM_RET(NULL);
   /* Only two strings that are not proven ASCII can complete a pair. */
   if (__builtin_expect(scr_wtf8_any(), 0) && !a->ascii && !b->ascii &&
       scr_wtf8_joins(a->data, a->len, b->data, b->len))
@@ -638,6 +641,7 @@ ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   if (newcap > SCR_STR_MAX_CAP && newlen <= SCR_STR_MAX_CAP) newcap = SCR_STR_MAX_CAP;
   ScrStr *s = scr_str_take_spare(newlen);
   if (!s) s = scr_str_alloc(newlen, newcap);
+  if (!s) return NULL;
   scr_copy_bytes(s->data, a->data, a->len);
   scr_copy_bytes(s->data + a->len, b->data, b->len);
   s->data[newlen] = '\0';
@@ -696,11 +700,11 @@ scr_str_concat_mixed_bytes(ScrStr *head, ScrStr *const *parts, const double *num
     } else {
       lens[i] = scr_f64_to_str(nums[i], text[i]);
     }
-    if (lens[i] > limit - extra) scr_oom();
+    if (lens[i] > limit - extra) SCR_OOM_RET(NULL);
     extra += lens[i];
   }
   size_t base = head ? head->len : 0;
-  if (extra > limit - base) scr_oom();
+  if (extra > limit - base) SCR_OOM_RET(NULL);
   size_t newlen = base + extra;
   if (head && extra == 0) return scr_str_retain(head);
   ScrStr *out;
@@ -722,6 +726,7 @@ scr_str_concat_mixed_bytes(ScrStr *head, ScrStr *const *parts, const double *num
     if (newcap > SCR_STR_MAX_CAP) newcap = SCR_STR_MAX_CAP;
     out = scr_str_take_spare(newlen);
     if (!out) out = scr_str_alloc(newlen, newcap);
+    if (!out) return NULL;
     if (base) scr_copy_bytes(out->data, head->data, base);
     at = base;
   }
@@ -807,11 +812,12 @@ static __attribute__((noinline)) ScrStr *scr_str_concat_fresh(ScrStr *const *par
       text_len[i] = n;
       used += n;
     }
-    if (n > SCR_STR_MAX_CAP - len) scr_oom();
+    if (n > SCR_STR_MAX_CAP - len) SCR_OOM_RET(NULL);
     len += n;
   }
   ScrStr *out = scr_str_take_spare(len);
   if (!out) out = scr_str_alloc(len, len);
+  if (!out) return NULL;
   char *w = out->data;
   const char *text = texts;
   for (size_t i = 0; i < count; i++) {
@@ -887,15 +893,19 @@ static ScrStr *scr_str_grow_owned(ScrStr *a, size_t more) {
   size_t grown = (size_t)a->cap + (a->cap >> 1) + 16;
   if (grown > SCR_STR_MAX_CAP) grown = SCR_STR_MAX_CAP;
   bool ascii = a->ascii;
-  a = scr_str_regrow(a, grown > need ? grown : need);
-  if (ascii) a->ascii = 1;
-  return a;
+  ScrStr *grown_a = scr_str_regrow(a, grown > need ? grown : need);
+  if (!grown_a) return NULL;
+  if (ascii) grown_a->ascii = 1;
+  return grown_a;
 }
 
 /* The concat of two live strings, then the moved reference's release: every
  * append that is not made in place. */
 static __attribute__((noinline)) ScrStr *scr_str_concat_release(ScrStr *a, ScrStr *b) {
   ScrStr *r = scr_str_concat(a, b);
+#ifdef SCR_FALLIBLE_OOM
+  if (!r) return a;
+#endif
   scr_str_release(a);
   return r;
 }
@@ -931,7 +941,11 @@ static __attribute__((noinline)) ScrStr *scr_str_concat_move_general(ScrStr *a, 
  * reference holds: it grows itself and takes the piece in place. */
 static __attribute__((noinline)) ScrStr *scr_str_concat_move_full(ScrStr *a, ScrStr *b) {
   if (a == b || a->len - 1 >= (size_t)a->cap) return scr_str_concat_release(a, b);
-  return scr_str_concat_move_general(scr_str_grow_owned(a, b->len), b);
+  ScrStr *grown = scr_str_grow_owned(a, b->len);
+#ifdef SCR_FALLIBLE_OOM
+  if (!grown) return a;
+#endif
+  return scr_str_concat_move_general(grown, b);
 }
 
 ScrStr *scr_str_concat_move(ScrStr *a, ScrStr *b) {
@@ -986,7 +1000,16 @@ ScrStr *scr_str_concat_move_char_code(ScrStr *a, double code) {
     return a;
   }
   ScrStr *c = scr_str_from_char_code_one(code);
+#ifdef SCR_FALLIBLE_OOM
+  if (!c) return a;
+#endif
   ScrStr *r = scr_str_concat(a, c);
+#ifdef SCR_FALLIBLE_OOM
+  if (!r) {
+    scr_str_release(c);
+    return a;
+  }
+#endif
   scr_str_release(a);
   scr_str_release(c);
   return r;
@@ -998,6 +1021,9 @@ ScrStr *scr_str_concat_mixed_move(ScrStr *head, ScrStr *const *parts, const doub
   ScrStr *r = head && !__builtin_expect(scr_wtf8_any(), 0)
                   ? scr_str_concat_mixed_bytes(head, parts, nums, count)
                   : scr_str_concat_mixed(head, parts, nums, count);
+#ifdef SCR_FALLIBLE_OOM
+  if (!r) return head;
+#endif
   scr_str_release(head);
   return r;
 }
@@ -1009,9 +1035,10 @@ ScrStr *scr_str_concat_f64(ScrStr *a, double x) {
   if (a->rc != 1) {
     char text[SCR_F64_TEXT_MAX];
     size_t n = scr_f64_to_str(x, text);
-    if (a->len > SCR_STR_MAX_CAP - n) scr_oom();
+    if (a->len > SCR_STR_MAX_CAP - n) SCR_OOM_RET(NULL);
     size_t len = a->len + n;
     ScrStr *out = scr_str_alloc(len, len);
+    if (!out) return NULL;
     scr_copy_bytes(out->data, a->data, a->len);
     scr_copy_bytes(out->data + a->len, text, n);
     out->data[len] = '\0';
@@ -1029,7 +1056,7 @@ ScrStr *scr_str_concat_parts(ScrStr *const *parts, size_t count) {
   size_t nonempty = 0;
   for (size_t i = 0; i < count; i++) {
     const size_t n = parts[i]->len;
-    if (n > limit - len) scr_oom();
+    if (n > limit - len) SCR_OOM_RET(NULL);
     len += n;
     if (n != 0) {
       only = parts[i];
@@ -1266,7 +1293,7 @@ static ScrStr *scr_str_from_span(const char *bytes, size_t len) {
     if (cached && cached->len == len && scr_short_word(cached->data, len) == word)
       return scr_str_retain(cached);
     ScrStr *s = scr_str_new(bytes, len);
-    scr_short_tab[h] = s;
+    if (s) scr_short_tab[h] = s;
     return s;
   }
   return scr_str_new(bytes, len);
@@ -2826,6 +2853,7 @@ static ScrStr *scr_str_slice_units(ScrStr *s, ScrSidx *e,
 
   if (!from_mid && !to_mid) {
     ScrStr *result = scr_str_from_span(s->data + from_b, content_len);
+    if (!result) return NULL;
     /* Unit boundaries already prove the exact output length. Preserve it
      * instead of decoding a potentially megabyte-sized copy on .length.
      * Index checkpoints remain lazy and owned by the result's cache slot;
@@ -2843,6 +2871,7 @@ static ScrStr *scr_str_slice_units(ScrStr *s, ScrSidx *e,
    * low half at the start, the high half at the end. */
   size_t total = content_len + (from_mid ? 3 : 0) + (to_mid ? 3 : 0);
   ScrStr *r = scr_str_alloc(total, total);
+  if (!r) return NULL;
   size_t o = 0, adv;
   if (from_mid) o += scr_wtf8_put(r->data, scr_cp_low(scr_utf8_decode(s->data + from_b, &adv)));
   memcpy(r->data + o, s->data + content_b, content_len);
@@ -2869,9 +2898,10 @@ ScrStr *scr_str_repeat(ScrStr *s, double count) {
   if (n == 0 || s->len == 0) return scr_str_empty();
   /* n is a finite non-negative integer here. Reject sizes malloc could not
    * satisfy anyway before the double→size_t conversion can overflow. */
-  if (n > (double)((SIZE_MAX - sizeof(ScrStr) - 1) / s->len)) scr_oom();
+  if (n > (double)((SIZE_MAX - sizeof(ScrStr) - 1) / s->len)) SCR_OOM_RET(NULL);
   size_t total = (size_t)n * s->len;
   ScrStr *r = scr_str_alloc(total, total);
+  if (!r) return NULL;
   memcpy(r->data, s->data, s->len);
   size_t filled = s->len;
   while (filled < total) { /* doubling fill */
@@ -3562,9 +3592,10 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
     prefix_units += w;
   }
   size_t pad_b = reps * fill->len + prefix_b + (prefix_half ? 3 : 0);
-  if (pad_b > SIZE_MAX - sizeof(ScrStr) - 1 - s->len) scr_oom();
+  if (pad_b > SIZE_MAX - sizeof(ScrStr) - 1 - s->len) SCR_OOM_RET(NULL);
   size_t total = s->len + pad_b;
   ScrStr *r = scr_str_alloc(total, total);
+  if (!r) return NULL;
   char *w = r->data + (at_start ? 0 : s->len);
   if (fill->len == 1) {
     memset(w, fill->data[0], reps);

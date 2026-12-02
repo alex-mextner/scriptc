@@ -660,11 +660,11 @@ bool scr_map_has_span(const ScrMap *m, const char *bytes, size_t length) {
 
 /* Rebuild the bucket table (size must be a power of two >= 2 * nentries):
  * only live entries are inserted, in dense order — dead markers vanish. */
-static void scr_map_rebuild_buckets(ScrMap *m, size_t nbuckets) {
+static bool scr_map_rebuild_buckets(ScrMap *m, size_t nbuckets) {
   bool compact = scr_map_compact_buckets(nbuckets);
   size_t bytes = nbuckets * (compact ? sizeof(uint32_t) : sizeof(size_t));
   void *buckets = scr_mem_alloc(bytes);
-  if (!buckets) scr_map_oom();
+  if (!buckets) SCR_OOM_RET(false);
   memset(buckets, compact ? 0 : 0xff, bytes);
   scr_mem_free(m->buckets);
   m->buckets = buckets;
@@ -677,6 +677,7 @@ static void scr_map_rebuild_buckets(ScrMap *m, size_t nbuckets) {
     while (scr_map_bucket(m, i) != SCR_MAP_EMPTY) i = (i + 1) & mask;
     scr_map_bucket_set(m, i, e, hash);
   }
+  return true;
 }
 
 /* Point every live entry's dense slot at it (the table is zeroed first). */
@@ -708,11 +709,12 @@ static size_t scr_map_dense_limit(size_t live) {
   return limit < SCR_MAP_DENSE_MAX ? limit : SCR_MAP_DENSE_MAX;
 }
 
-static void scr_map_dense_alloc(ScrMap *m, size_t n) {
+static bool scr_map_dense_alloc(ScrMap *m, size_t n) {
   uint32_t *dense = scr_mem_realloc(m->dense, n * sizeof *dense);
-  if (!dense) scr_map_oom();
+  if (!dense) SCR_OOM_RET(false);
   m->dense = dense;
   m->ndense = (uint32_t)n;
+  return true;
 }
 
 /* Called when a number-key map's linear scan or bucket table would grow to
@@ -727,10 +729,21 @@ static __attribute__((noinline)) void scr_map_enter_dense(ScrMap *m, double inco
     if (!scr_map_dense_slot(scr_map_slot_to_f64(scr_map_at(m, e)->key), limit, &i)) return;
     if (i > top) top = i;
   }
+  size_t n = scr_map_dense_size(top);
+  uint32_t *dense = scr_mem_alloc(n * sizeof *dense);
+  if (!dense) {
+#ifdef SCR_FALLIBLE_OOM
+    /* Keep the existing hash buckets intact and let the caller's path proceed or fail cleanly. */
+    return;
+#else
+    scr_map_oom();
+#endif
+  }
   scr_mem_free(m->buckets);
   m->buckets = NULL;
   m->nbuckets = 0;
-  scr_map_dense_alloc(m, scr_map_dense_size(top));
+  m->dense = dense;
+  m->ndense = (uint32_t)n;
   scr_map_fill_dense(m);
 }
 
@@ -743,24 +756,26 @@ static __attribute__((noinline)) bool scr_map_grow_dense(ScrMap *m, double k, si
   size_t old = m->ndense, step = old + old / 4;
   size_t n = scr_map_dense_size((step < limit ? step : limit) - 1);
   if (n <= i) n = scr_map_dense_size(i);
-  scr_map_dense_alloc(m, n);
+  if (!scr_map_dense_alloc(m, n)) return false;
   memset(m->dense + old, 0, (n - old) * sizeof *m->dense);
   *out = i;
   return true;
 }
 
 /* Switch to the bucket table; cached entry hashes are already complete. */
-static __attribute__((noinline)) void scr_map_leave_dense(ScrMap *m) {
+static __attribute__((noinline)) bool scr_map_leave_dense(ScrMap *m) {
+  if (m->nentries >= SCR_MAP_LINEAR_LIMIT) {
+    size_t nbuckets = 16;
+    while (nbuckets < 2 * (m->nentries + 1)) {
+      if (nbuckets > SIZE_MAX / 2 / sizeof(size_t)) SCR_OOM_RET(false);
+      nbuckets *= 2;
+    }
+    if (!scr_map_rebuild_buckets(m, nbuckets)) return false;
+  }
   scr_mem_free(m->dense);
   m->dense = NULL;
   m->ndense = 0;
-  if (m->nentries < SCR_MAP_LINEAR_LIMIT) return;
-  size_t nbuckets = 16;
-  while (nbuckets < 2 * (m->nentries + 1)) {
-    if (nbuckets > SIZE_MAX / 2 / sizeof(size_t)) scr_map_oom();
-    nbuckets *= 2;
-  }
-  scr_map_rebuild_buckets(m, nbuckets);
+  return true;
 }
 
 /* Drop tombstones, preserving insertion order. Only legal when no iteration
@@ -774,6 +789,21 @@ static __attribute__((noinline)) void scr_map_leave_dense(ScrMap *m) {
  * largest one, and keys that became sparse move back to hashing (at twice
  * the spread that admits them, so churn cannot flip modes). The append path
  * passes false: it holds a slot of the current direct index. */
+static void scr_map_rehash_in_place(ScrMap *m) {
+  size_t nbuckets = m->nbuckets;
+  bool compact = scr_map_compact_buckets(nbuckets);
+  size_t bytes = nbuckets * (compact ? sizeof(uint32_t) : sizeof(size_t));
+  memset(m->buckets, compact ? 0 : 0xff, bytes);
+  size_t mask = nbuckets - 1;
+  for (size_t e = 0; e < m->nentries; e++) {
+    uint64_t hash = scr_map_hash_at(m, e);
+    if (!hash) continue;
+    size_t i = hash & mask;
+    while (scr_map_bucket(m, i) != SCR_MAP_EMPTY) i = (i + 1) & mask;
+    scr_map_bucket_set(m, i, e, hash);
+  }
+}
+
 static void scr_map_compact(ScrMap *m, bool reindex) {
   size_t w = 0, top = 0;
   uint64_t filter = 0;
@@ -799,7 +829,15 @@ static void scr_map_compact(ScrMap *m, bool reindex) {
   if (m->nbuckets > 0) {
     size_t want = 16;
     while (want < 2 * (w + 1)) want *= 2;
-    scr_map_rebuild_buckets(m, m->nbuckets / 8 > want ? 2 * want : m->nbuckets);
+    size_t target = m->nbuckets / 8 > want ? 2 * want : m->nbuckets;
+    if (target == m->nbuckets) {
+      scr_map_rehash_in_place(m);
+    } else if (!scr_map_rebuild_buckets(m, target)) {
+#ifdef SCR_FALLIBLE_OOM
+      scr_exc_clear();
+#endif
+      scr_map_rehash_in_place(m);
+    }
     return;
   }
   if (!dense) return;
@@ -812,11 +850,21 @@ static void scr_map_compact(ScrMap *m, bool reindex) {
     }
     size_t limit = scr_map_dense_limit(w);
     if (top / 2 >= limit) {
-      scr_map_leave_dense(m);
+      if (scr_map_leave_dense(m)) return;
+#ifdef SCR_FALLIBLE_OOM
+      scr_exc_clear();
+#endif
+      scr_map_fill_dense(m);
       return;
     }
     size_t need = scr_map_dense_size(top);
-    if (need < m->ndense) scr_map_dense_alloc(m, need);
+    if (need < m->ndense) {
+      if (!scr_map_dense_alloc(m, need)) {
+#ifdef SCR_FALLIBLE_OOM
+        scr_exc_clear();
+#endif
+      }
+    }
   }
   scr_map_fill_dense(m);
 }
@@ -835,44 +883,49 @@ static size_t scr_map_next_ecap(size_t cap) {
   return cap * 2;
 }
 
-static void scr_map_grow_entries(ScrMap *m) {
+static bool scr_map_grow_entries(ScrMap *m) {
   size_t cap = scr_map_next_ecap(m->ecap);
   while (cap < m->nentries + 1) cap = scr_map_next_ecap(cap);
-  if (cap > SCR_MAP_MAX_ENTRIES) scr_map_oom();
+  if (cap > SCR_MAP_MAX_ENTRIES) SCR_OOM_RET(false);
   ScrMapEntry *entries = scr_mem_realloc(m->entries, cap * scr_map_entry_size(m));
-  if (!entries) scr_map_oom();
+  if (!entries) SCR_OOM_RET(false);
   m->entries = entries;
   m->ecap = (uint32_t)cap;
+  return true;
 }
 
 /* Make room to append one entry. Prefers compaction (tombstone-heavy maps
  * reuse their storage) and grows otherwise; while an iteration is active it
  * ONLY grows — indices must stay stable under callback mutation. */
-static void scr_map_reserve_append(ScrMap *m) {
+static bool scr_map_reserve_append(ScrMap *m) {
   if (m->ndense) {
     /* Directly indexed: the table is sized by keys, not entry count. */
-    if (m->nentries < m->ecap) return;
+    if (m->nentries < m->ecap) return true;
     if (m->iter_depth == 0 && m->nentries > 0 && m->nlive <= m->nentries / 2) scr_map_compact(m, false);
-    if (m->nentries == m->ecap) scr_map_grow_entries(m);
-    return;
+    if (m->nentries == m->ecap && !scr_map_grow_entries(m)) return false;
+    return true;
   }
   if (m->nentries < m->ecap &&
       ((m->nbuckets == 0 && m->nentries < SCR_MAP_LINEAR_LIMIT) ||
-       m->nbuckets >= 2 * (m->nentries + 1))) return;
+       m->nbuckets >= 2 * (m->nentries + 1))) return true;
   if (m->iter_depth == 0 && m->nentries > 0 &&
       (m->nbuckets == 0 ? m->nlive < m->nentries : m->nlive <= m->nentries / 2)) {
     scr_map_compact(m, false);
+#ifdef SCR_FALLIBLE_OOM
+    if (scr_exc_pending()) return false;
+#endif
   }
-  if (m->nentries == m->ecap) scr_map_grow_entries(m);
-  if (m->nbuckets == 0 && m->nentries < SCR_MAP_LINEAR_LIMIT) return;
+  if (m->nentries == m->ecap && !scr_map_grow_entries(m)) return false;
+  if (m->nbuckets == 0 && m->nentries < SCR_MAP_LINEAR_LIMIT) return true;
   if (m->nbuckets < 2 * (m->nentries + 1)) {
     size_t nbuckets = m->nbuckets ? m->nbuckets : 16;
     while (nbuckets < 2 * (m->nentries + 1)) {
-      if (nbuckets > SIZE_MAX / 2 / sizeof(size_t)) scr_map_oom();
+      if (nbuckets > SIZE_MAX / 2 / sizeof(size_t)) SCR_OOM_RET(false);
       nbuckets *= 2;
     }
-    scr_map_rebuild_buckets(m, nbuckets);
+    if (!scr_map_rebuild_buckets(m, nbuckets)) return false;
   }
+  return true;
 }
 
 /* ── entry release helpers ─────────────────────────────────────────────── */
@@ -945,9 +998,12 @@ ScrMap *scr_map_new(ScrMapKeyKind key_kind, ScrMapValKind val_kind, const ScrMap
     /* Either side can point back: collector header + trace. */
     static ScrCycType cyc_type = { &scr_map_trace, &scr_map_gcfree, SCR_CYC_KIND_MAP };
     m = scr_cyc_alloc(sizeof *m, &cyc_type);
+#ifdef SCR_FALLIBLE_OOM
+    if (!m) return NULL;
+#endif
   } else {
     m = scr_map_alloc_plain();
-    if (!m) scr_map_oom();
+    if (!m) SCR_OOM_RET(NULL);
   }
   m->rc = 1;
   m->key_kind = (uint8_t)key_kind;
@@ -1146,7 +1202,10 @@ bool scr_map_delete_ref(ScrMap *m, const void *key) {
  * probe (unused for linear storage). */
 static void scr_map_append(ScrMap *m, uint64_t hash, uint64_t key, uint64_t val, size_t slot) {
   size_t old_entries = m->nentries, old_buckets = m->nbuckets;
-  scr_map_reserve_append(m);
+  if (!scr_map_reserve_append(m)) {
+    scr_map_release_val(m, val);
+    return;
+  }
   /* Growth or compaction can move the insertion bucket. Otherwise keep the
    * empty slot from the first probe instead of walking the chain twice. */
   if (m->nbuckets && (m->nentries != old_entries || m->nbuckets != old_buckets)) {
@@ -1154,22 +1213,34 @@ static void scr_map_append(ScrMap *m, uint64_t hash, uint64_t key, uint64_t val,
     slot = hash & mask;
     while (scr_map_bucket(m, slot) != SCR_MAP_EMPTY) slot = (slot + 1) & mask;
   }
-  size_t idx = m->nentries++;
-  scr_map_put_at(m, idx, key, val, hash);
-  m->filter |= scr_map_filter_bits(hash);
-  m->nlive++;
+  uint64_t stored_key = key;
   if (m->key_kind == SCR_MAP_KEY_STR) {
     ScrStr *k = scr_map_slot_to_ptr(key); /* key is borrowed */
-    if (__builtin_expect(scr_str_is_scratch(k), 0))
-      scr_map_at(m, idx)->key = scr_map_slot_from_ptr(scr_str_scratch_keep(k));
-    else
+    if (__builtin_expect(scr_str_is_scratch(k), 0)) {
+      ScrStr *kept = scr_str_scratch_keep(k);
+#ifdef SCR_FALLIBLE_OOM
+      if (!kept) {
+        scr_map_release_val(m, val);
+        return;
+      }
+#endif
+      stored_key = scr_map_slot_from_ptr(kept);
+    } else {
       scr_str_retain(k);
+    }
   } else if (m->key_kind == SCR_MAP_KEY_DYN) {
     const ScrDyn *d = (ScrDyn *)scr_map_slot_to_ptr(key);
     if (d->kind == SCR_DYN_NUM && d->v.num == 0) {
       /* Iteration returns +0 even when the inserted key was -0. Never
        * mutate the caller's shared box while normalizing a stored key. */
-      scr_map_at(m, idx)->key = scr_map_slot_from_ptr(scr_dyn_new_num(0));
+      ScrDyn *zero = scr_dyn_new_num(0);
+#ifdef SCR_FALLIBLE_OOM
+      if (!zero) {
+        scr_map_release_val(m, val);
+        return;
+      }
+#endif
+      stored_key = scr_map_slot_from_ptr(zero);
     } else {
       m->ops->key_retain(scr_map_slot_to_ptr(key));
     }
@@ -1178,10 +1249,21 @@ static void scr_map_append(ScrMap *m, uint64_t hash, uint64_t key, uint64_t val,
              ((ScrUnion *)scr_map_slot_to_ptr(key))->slot == UINT64_C(0x8000000000000000)) {
     /* Normalize stored -0 without mutating the caller's immutable box. */
     ScrUnion *u = scr_map_slot_to_ptr(key);
-    scr_map_at(m, idx)->key = scr_map_slot_from_ptr(scr_union_new_f64(u->tag, 0));
+    ScrUnion *zero = scr_union_new_f64(u->tag, 0);
+#ifdef SCR_FALLIBLE_OOM
+    if (!zero) {
+      scr_map_release_val(m, val);
+      return;
+    }
+#endif
+    stored_key = scr_map_slot_from_ptr(zero);
   } else if (scr_map_ref_key(m->key_kind)) {
     m->ops->key_retain(scr_map_slot_to_ptr(key)); /* key is borrowed */
   }
+  size_t idx = m->nentries++;
+  scr_map_put_at(m, idx, stored_key, val, hash);
+  m->filter |= scr_map_filter_bits(hash);
+  m->nlive++;
   if (m->nbuckets) scr_map_bucket_set(m, slot, idx, hash);
 }
 
@@ -1290,7 +1372,10 @@ static void scr_map_set_f64_slot(ScrMap *m, uint64_t key, uint64_t val) {
         return;
       }
       if (m->nentries < UINT32_MAX - 1) {
-        scr_map_reserve_append(m); /* may compact, which refills the table */
+        if (!scr_map_reserve_append(m)) {
+          scr_map_release_val(m, val);
+          return;
+        }
         size_t idx = m->nentries++;
         uint64_t hash = scr_key_word_hash(key);
         hash = hash ? hash : 1;
@@ -1301,7 +1386,16 @@ static void scr_map_set_f64_slot(ScrMap *m, uint64_t key, uint64_t val) {
         return;
       }
     }
-    scr_map_leave_dense(m);
+#ifdef SCR_FALLIBLE_OOM
+    if (scr_exc_pending()) {
+      scr_map_release_val(m, val);
+      return;
+    }
+#endif
+    if (!scr_map_leave_dense(m)) {
+      scr_map_release_val(m, val);
+      return;
+    }
   }
   scr_map_set_num(m, scr_key_word_hash(key), key, val);
 }
@@ -1700,12 +1794,19 @@ ScrMap *scr_map_clone(const ScrMap *source, bool keys_only, const ScrMapOps *ops
   ScrMap *out = scr_map_new((ScrMapKeyKind)source->key_kind,
                             keys_only ? SCR_MAP_VAL_F64 : (ScrMapValKind)source->val_kind,
                             ops ? ops : source->ops);
+  if (!out) return NULL;
   size_t count = source->nlive;
   if (!count) return out;
   size_t entry_size = scr_map_entry_size(out);
-  if (count > SIZE_MAX / entry_size || count > SIZE_MAX / 2 / sizeof(size_t)) scr_map_oom();
+  if (count > SIZE_MAX / entry_size || count > SIZE_MAX / 2 / sizeof(size_t)) {
+    scr_map_release(out);
+    SCR_OOM_RET(NULL);
+  }
   out->entries = scr_mem_alloc(count * entry_size);
-  if (!out->entries) scr_map_oom();
+  if (!out->entries) {
+    scr_map_release(out);
+    SCR_OOM_RET(NULL);
+  }
   out->ecap = (uint32_t)count;
   size_t top = 0;
   /* A key-only copy of a SCR_MAP_VAL_CREF map has the 24-byte layout: its
@@ -1732,17 +1833,26 @@ ScrMap *scr_map_clone(const ScrMap *source, bool keys_only, const ScrMapOps *ops
   /* Size the copy's direct index for its own keys, not for the source's
    * peak; keys that are sparse for their count hash instead. */
   if (source->ndense && top / 2 < scr_map_dense_limit(count)) {
-    scr_map_dense_alloc(out, scr_map_dense_size(top));
+    if (!scr_map_dense_alloc(out, scr_map_dense_size(top))) {
+      scr_map_release(out);
+      return NULL;
+    }
     scr_map_fill_dense(out);
     return out;
   }
   if (count <= SCR_MAP_LINEAR_LIMIT) return out;
   size_t buckets = 16;
   while (buckets < 2 * count) {
-    if (buckets > SIZE_MAX / 2 / sizeof(size_t)) scr_map_oom();
+    if (buckets > SIZE_MAX / 2 / sizeof(size_t)) {
+      scr_map_release(out);
+      SCR_OOM_RET(NULL);
+    }
     buckets *= 2;
   }
-  scr_map_rebuild_buckets(out, buckets);
+  if (!scr_map_rebuild_buckets(out, buckets)) {
+    scr_map_release(out);
+    return NULL;
+  }
   return out;
 }
 
@@ -1855,8 +1965,12 @@ static bool scr_map_key_array_index(const ScrStr *key, uint32_t *out) {
  * order. Scratch entries refer to stable map indices, not copied strings. */
 ScrArr *scr_map_keys_js_order(const ScrMap *m) {
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, m->nlive);
+  if (!out) return NULL;
   size_t live = m->nlive;
-  if (live > SIZE_MAX / sizeof(ScrKeyIndex)) scr_map_oom();
+  if (live > SIZE_MAX / sizeof(ScrKeyIndex)) {
+    scr_arr_release(out);
+    SCR_OOM_RET(NULL);
+  }
   ScrKeyIndex *indices = NULL;
   size_t count = 0;
   for (size_t i = 0; i < m->nentries; i++) {
@@ -1866,7 +1980,10 @@ ScrArr *scr_map_keys_js_order(const ScrMap *m) {
     if (!scr_map_key_array_index(key, &index)) continue;
     if (!indices) {
       indices = malloc(m->nlive * sizeof *indices);
-      if (!indices) scr_map_oom();
+      if (!indices) {
+        scr_arr_release(out);
+        SCR_OOM_RET(NULL);
+      }
     }
     indices[count++] = (ScrKeyIndex){index, i};
   }

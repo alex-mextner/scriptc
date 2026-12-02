@@ -41,6 +41,9 @@ static void scr_union_gcfree(void *o) {
 static ScrUnion *scr_union_alloc(uint32_t tag) {
   static ScrCycType cyc_type = { &scr_union_trace, &scr_union_gcfree, SCR_CYC_KIND_UNION };
   ScrUnion *u = scr_cyc_alloc_inline(sizeof(ScrUnion), &cyc_type);
+#ifdef SCR_FALLIBLE_OOM
+  if (!u) return NULL;
+#endif
   u->rc = 1;
   u->tag = tag;
 #ifdef SCR_RC_AUDIT
@@ -51,6 +54,9 @@ static ScrUnion *scr_union_alloc(uint32_t tag) {
 
 ScrUnion *scr_union_new_f64(uint32_t tag, double v) {
   ScrUnion *u = scr_union_alloc(tag);
+#ifdef SCR_FALLIBLE_OOM
+  if (!u) return NULL;
+#endif
   memcpy(&u->slot, &v, sizeof v);
   return u;
 }
@@ -77,6 +83,9 @@ static ScrUnion scr_union_bools[SCR_UNION_BOOL_TAGS][2] = {
 ScrUnion *scr_union_new_bool(uint32_t tag, bool v) {
   if (tag < SCR_UNION_BOOL_TAGS) return &scr_union_bools[tag][v ? 1 : 0];
   ScrUnion *u = scr_union_alloc(tag);
+#ifdef SCR_FALLIBLE_OOM
+  if (!u) return NULL;
+#endif
   u->slot = v ? 1 : 0;
   return u;
 }
@@ -84,6 +93,12 @@ ScrUnion *scr_union_new_bool(uint32_t tag, bool v) {
 ScrUnion *scr_union_new_ref(uint32_t tag, void *v, void *(*retain)(void *),
                              void (*release)(void *), ScrTraceFn trace) {
   ScrUnion *u = scr_union_alloc(tag);
+#ifdef SCR_FALLIBLE_OOM
+  if (!u) {
+    if (release) release(v);
+    return NULL;
+  }
+#endif
   memcpy(&u->slot, &v, sizeof v); /* ownership of v moves in (+1 arrived) */
   u->arm_retain = retain;
   u->arm_release = release;

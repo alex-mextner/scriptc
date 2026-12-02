@@ -407,16 +407,20 @@ void scr_jb_init(ScrJsonBuf *b) {
   b->seen_cap = 0;
 }
 
-static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
-  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) scr_json_oom();
+static bool scr_jb_grow(ScrJsonBuf *b, size_t need) {
+#ifdef SCR_FALLIBLE_OOM
+  if (scr_exc_pending()) return false;
+#endif
+  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) SCR_OOM_RET(false);
   size_t required = b->len + need;
-  if (required <= b->cap) return;
+  if (required <= b->cap) return true;
   if (!b->data) { /* first allocation: len == 0 */
     size_t cap = scr_jb_hint >= need ? scr_jb_hint : need;
     ScrStr *s = scr_str_alloc_raw(0, cap);
+    if (!s) return false;
     b->data = s->data;
     b->cap = s->cap; /* a reused spare block may be larger */
-    return;
+    return true;
   }
   size_t cap = b->cap;
   while (cap < required) {
@@ -427,8 +431,10 @@ static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
     cap *= 2;
   }
   ScrStr *s = scr_str_regrow(SCR_JB_STR(b), cap);
+  if (!s) return false;
   b->data = s->data;
   b->cap = cap;
+  return true;
 }
 
 /* Abandon a buffer (parser error paths). */
@@ -441,7 +447,7 @@ static void scr_jb_dispose(ScrJsonBuf *b) {
 void scr_jb_abandon(ScrJsonBuf *b) { scr_jb_dispose(b); }
 
 void scr_jb_putc(ScrJsonBuf *b, char c) {
-  scr_jb_grow(b, 1);
+  if (!scr_jb_grow(b, 1)) return;
   b->data[b->len++] = c;
 }
 
@@ -450,7 +456,7 @@ void scr_jb_putc(ScrJsonBuf *b, char c) {
 static __attribute__((noinline, cold)) void scr_jb_write_lead_ed(ScrJsonBuf *b, const char *s,
                                                                  size_t n) {
   bool joins = scr_wtf8_joins(b->data, b->len, s, n);
-  scr_jb_grow(b, n);
+  if (!scr_jb_grow(b, n)) return;
   memcpy(b->data + b->len, s, n);
   if (!joins) {
     b->len += n;
@@ -466,14 +472,14 @@ void scr_jb_write(ScrJsonBuf *b, const char *s, size_t n) {
     scr_jb_write_lead_ed(b, s, n);
     return;
   }
-  scr_jb_grow(b, n);
+  if (!scr_jb_grow(b, n)) return;
   memcpy(b->data + b->len, s, n);
   b->len += n;
 }
 
 void scr_jb_write_utf8(ScrJsonBuf *b, const char *s, size_t n) {
   if (n == 0) return;
-  scr_jb_grow(b, n);
+  if (!scr_jb_grow(b, n)) return;
   memcpy(b->data + b->len, s, n);
   b->len += n;
 }
@@ -487,7 +493,7 @@ void scr_jb_puts(ScrJsonBuf *b, const char *s) { scr_jb_write(b, s, strlen(s)); 
 void scr_jb_put_number(ScrJsonBuf *b, double v) {
   /* scr_f64_to_str writes at most 31 ASCII bytes and a NUL into the
    * buffer's spare capacity; the NUL is not counted. */
-  scr_jb_grow(b, 32);
+  if (!scr_jb_grow(b, 32)) return;
   b->len += scr_f64_to_str(v, b->data + b->len);
 }
 
@@ -572,11 +578,11 @@ static size_t scr_json_plain_bytes(const char *data, size_t len) {
 static inline __attribute__((always_inline)) void scr_jb_put_json_chars(ScrJsonBuf *b,
                                                                       const char *data,
                                                                       size_t len, bool quoted) {
-  if (len > SIZE_MAX - 2) scr_json_oom();
+  if (len > SIZE_MAX - 2) SCR_OOM_RET_VOID();
   size_t run = scr_json_plain_bytes(data, len);
   /* The overwhelmingly common unescaped string needs one capacity check,
    * including both quotes, and no per-byte builder calls. */
-  scr_jb_grow(b, run + 2);
+  if (!scr_jb_grow(b, run + 2)) return;
   if (quoted) b->data[b->len++] = '"';
   if (run) memcpy(b->data + b->len, data, run);
   b->len += run;
@@ -602,8 +608,8 @@ static inline __attribute__((always_inline)) void scr_jb_put_json_chars(ScrJsonB
     }
     }
     run = scr_json_plain_bytes(data + i, len - i);
-    if (run > SIZE_MAX - count) scr_json_oom();
-    scr_jb_grow(b, count + run);
+    if (run > SIZE_MAX - count) SCR_OOM_RET_VOID();
+    if (!scr_jb_grow(b, count + run)) return;
     memcpy(b->data + b->len, escaped, count);
     b->len += count;
     if (run) memcpy(b->data + b->len, data + i, run);
@@ -611,7 +617,7 @@ static inline __attribute__((always_inline)) void scr_jb_put_json_chars(ScrJsonB
     i += run;
   }
   if (quoted) {
-    scr_jb_grow(b, 1);
+    if (!scr_jb_grow(b, 1)) return;
     b->data[b->len++] = '"';
   }
 }
@@ -670,6 +676,12 @@ static __attribute__((noinline, cold)) ScrStr *scr_jb_hint_grow(ScrStr *s) {
 }
 
 ScrStr *scr_jb_finish(ScrJsonBuf *b) {
+#ifdef SCR_FALLIBLE_OOM
+  if (scr_exc_pending()) {
+    scr_jb_dispose(b);
+    return NULL;
+  }
+#endif
   free(b->seen);
   b->seen = NULL;
   b->seen_len = 0;
@@ -688,9 +700,9 @@ ScrStr *scr_jb_finish(ScrJsonBuf *b) {
 /* Write newline and a repeated gap with one reservation. Copies never
  * overlap: each doubling reads only the already initialized prefix. */
 static void scr_jb_indent(ScrJsonBuf *b, const char *gap, size_t gap_len, size_t depth) {
-  if (gap_len && depth > (SIZE_MAX - 1) / gap_len) scr_json_oom();
+  if (gap_len && depth > (SIZE_MAX - 1) / gap_len) SCR_OOM_RET_VOID();
   size_t count = gap_len * depth;
-  scr_jb_grow(b, count + 1);
+  if (!scr_jb_grow(b, count + 1)) return;
   b->data[b->len++] = '\n';
   if (!count) return;
   memcpy(b->data + b->len, gap, gap_len);

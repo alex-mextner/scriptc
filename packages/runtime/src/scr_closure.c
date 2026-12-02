@@ -72,6 +72,9 @@ static void scr_box_gcfree(void *o) {
 ScrBox *scr_box_new(ScrBoxKind kind) {
   static ScrCycType cyc_type = { &scr_box_trace, &scr_box_gcfree, SCR_CYC_KIND_BOX };
   ScrBox *b = scr_cyc_alloc_inline(sizeof(ScrBox), &cyc_type);
+#ifdef SCR_FALLIBLE_OOM
+  if (!b) return NULL;
+#endif
   b->rc = 1;
   b->kind = kind;
 #ifdef SCR_RC_AUDIT
@@ -83,6 +86,9 @@ ScrBox *scr_box_new(ScrBoxKind kind) {
 ScrBox *scr_box_new_obj(void *(*retain)(void *), void (*release)(void *),
                          ScrTraceFn trace) {
   ScrBox *b = scr_box_new(SCR_BOX_OBJ);
+#ifdef SCR_FALLIBLE_OOM
+  if (!b) return NULL;
+#endif
   b->obj_retain = retain;
   b->obj_release = release;
   b->obj_trace = trace;
@@ -188,6 +194,9 @@ static void scr_closure_gcfree(void *o) {
 ScrClosure *scr_closure_new(void *fn, size_t ncaps) {
   static ScrCycType cyc_type = { &scr_closure_trace, &scr_closure_gcfree, SCR_CYC_KIND_CLOSURE };
   ScrClosure *c = scr_cyc_alloc_inline(sizeof(ScrClosure) + ncaps * sizeof(ScrBox *), &cyc_type);
+#ifdef SCR_FALLIBLE_OOM
+  if (!c) return NULL;
+#endif
   c->rc = 1;
   c->fn = fn;
   c->ncaps = ncaps;
@@ -238,6 +247,9 @@ ScrClosure *scr_closure_new_values(void *fn, size_t ncaps, const ScrClosureValue
   static ScrCycType cyc_type = { &scr_closure_values_trace, &scr_closure_values_gcfree,
                                  SCR_CYC_KIND_CLOSURE };
   ScrClosure *c = scr_cyc_alloc_inline(size, &cyc_type);
+#ifdef SCR_FALLIBLE_OOM
+  if (!c) return NULL;
+#endif
   c->rc = 1;
   c->fn = fn;
   c->ncaps = ncaps;

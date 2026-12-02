@@ -1066,13 +1066,17 @@ export function emitStringExpr(
         host.declare(`declare ptr @scr_str_concat_f64(ptr, double)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${x.name})`);
-        return host.own({ name: t, type: e.type });
+        const out = host.own({ name: t, type: e.type });
+        if (host.wasmFreestanding) host.emitPendingCheck();
+        return out;
       }
       const [r] = emitStringInputs(host, [e.right]);
       host.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_str_concat(ptr ${l.name}, ptr ${r!.name})`);
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "strEq": {
       // `s.charAt(i) === "c"` (and `s[i]`, which lowers to charAt) for a
@@ -1249,7 +1253,9 @@ export function emitStringExpr(
       } else {
         throw new LlvmUnsupportedError(`toString:${v.type.kind}`, e.loc);
       }
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "strIntrinsic":
       return host.emitStrIntrinsic(e);
@@ -1260,7 +1266,9 @@ export function emitStringExpr(
       host.declare("declare ptr @scr_regex_literal(ptr)");
       const value = B.tmp();
       B.line(`${value} = call ptr @scr_regex_literal(ptr ${template})`);
-      return host.own({ name: value, type: e.type });
+      const out = host.own({ name: value, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "templateStrings": {
       // One immortal static string array per template SITE (the key);
@@ -1564,7 +1572,9 @@ export function emitContainerExpr(
             ? `${arr} = call ptr @scr_arr_new_small(i32 ${kind})`
             : `${arr} = call ptr @scr_arr_new(i32 ${kind}, ${host.sizeType} ${capacity})`,
         );
-        return host.own({ name: arr, type: e.type });
+        const out = host.own({ name: arr, type: e.type });
+        if (host.wasmFreestanding) host.emitPendingCheck();
+        return out;
       }
       const int32 = host.int32Allocations.has(e);
       if (int32) {
@@ -1612,6 +1622,7 @@ export function emitContainerExpr(
           );
       }
       const out = host.own({ name: arr, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
       const acc: ArrayAccess = int32 ? "i32" : elemAccess(elem);
       let pending: LlValue[] = [];
       let buffer: string | undefined;
@@ -1636,6 +1647,7 @@ export function emitContainerExpr(
           B.line(
             `call void @scr_arr_reserve_spread(ptr ${arr}, ptr ${v.name}, ${host.sizeType} ${plain})`,
           );
+          if (host.wasmFreestanding) host.emitPendingCheck();
           // A literal with spreads is never an int32 allocation.
           host.emitArrayCopyLoop(arr, v.name, runtimeAccess(acc));
           continue;
@@ -1653,6 +1665,7 @@ export function emitContainerExpr(
           B.line(
             `${B.tmp()} = call double @scr_arr_push_many(ptr ${arr}, ${host.sizeType} ${run.length}, ptr ${data})`,
           );
+          if (host.wasmFreestanding) host.emitPendingCheck();
           i += run.length - 1;
           continue;
         }
@@ -1674,9 +1687,11 @@ export function emitContainerExpr(
       const n = host.emitExpr(e.length);
       const arr = B.tmp();
       B.line(`${arr} = ${arrNewCall(host.shapeHost, elem, "0")}`);
+      const out = host.own({ name: arr, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
       host.declare(`declare void @scr_arr_reserve_len(ptr, double)`);
       B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
-      const out = host.own({ name: arr, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
       const acc = elemAccess(elem);
       let fill = acc === "f64" ? f64Lit(0) : acc === "bool" ? "false" : "null";
       if (elem.kind === "union") {
@@ -1834,7 +1849,9 @@ export function emitContainerExpr(
         host.declare(`declare ptr @scr_bytes_new(i32, double)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_bytes_new(i32 ${kind}, double ${f64Lit(0)})`);
-        return host.own({ name: t, type: e.type });
+        const out = host.own({ name: t, type: e.type });
+        if (host.wasmFreestanding) host.emitPendingCheck();
+        return out;
       }
       const src = host.emitExpr(e.source);
       const t = B.tmp();
@@ -1848,7 +1865,9 @@ export function emitContainerExpr(
       if (e.source.type.kind === "bytes") {
         host.declare(`declare ptr @scr_bytes_convert(i32, ptr)`);
         B.line(`${t} = call ptr @scr_bytes_convert(i32 ${kind}, ptr ${src.name})`);
-        return host.own({ name: t, type: e.type });
+        const out = host.own({ name: t, type: e.type });
+        if (host.wasmFreestanding) host.emitPendingCheck();
+        return out;
       }
       if (e.source.type.kind === "dyn") {
         host.declare(`declare ptr @scr_bytes_from_dyn(i32, ptr, i1 zeroext)`);
@@ -1862,7 +1881,9 @@ export function emitContainerExpr(
       if (e.source.type.kind === "array") {
         host.declare(`declare ptr @scr_bytes_from_arr(i32, ptr)`);
         B.line(`${t} = call ptr @scr_bytes_from_arr(i32 ${kind}, ptr ${src.name})`);
-        return host.own({ name: t, type: e.type });
+        const out = host.own({ name: t, type: e.type });
+        if (host.wasmFreestanding) host.emitPendingCheck();
+        return out;
       }
       throw new InternalCompilerError(
         `llvm emitter bug: bytesNew source of kind ${e.source.type.kind}`,
@@ -1972,8 +1993,9 @@ export function emitRecordExpr(
       const rec = B.tmp();
       B.line(`${rec} = call ptr @${host.allocSym(mangleRecordNew(shapeId), e)}()`);
       const out = host.own({ name: rec, type: e.type });
-      // A full step region ends the step (lent-region.ts).
-      if (host.lentSite(e)) host.emitPendingCheck();
+      // A full step region ends the step (lent-region.ts); freestanding wasm32
+      // raises a catchable out-of-memory error when allocation returns NULL.
+      if (host.lentSite(e) || host.wasmFreestanding) host.emitPendingCheck();
       // A null-prototype record: SCR_MAP_NULL_PROTO on the fresh map.
       if (e.nullProto) B.line(`store i8 1, ptr ${host.recordMapFlagsPtr(rec, shapeId)}`);
       emitRecordLitFields(host, e, rec);
@@ -1987,6 +2009,7 @@ export function emitRecordExpr(
       const rec = B.tmp();
       B.line(`${rec} = call ptr @${mangleRecordClone(e.type.shapeId)}(ptr ${source.name})`);
       const out = host.own({ name: rec, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
       for (const f of e.overrides) {
         const v = host.emitFieldValue(f.value, host.recordFieldInline(e.type.shapeId, f.name));
         const { ptr, type, inline } = host.recordFieldPtr(rec, e.type.shapeId, f.name);

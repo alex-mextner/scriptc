@@ -284,4 +284,38 @@ describe("emitted object allocation", () => {
       "  %t1 = load ptr, ptr @scr_weak_dispose_hook",
     ]);
   });
+
+  test("fallible out-of-line allocation returns null after raising scr_throw_oom instead of trapping", () => {
+    const h: AllocHost & { decls: Set<string>; oom: boolean } = {
+      ...host(false),
+      sizeType: "i32",
+      fallibleAlloc: true,
+    };
+    const plain = emitObjectAlloc(h, "24", null);
+    expectSingleDefinitions(plain);
+    expect(plain).toEqual([
+      "  %o = call ptr @scr_rt_calloc(i32 24)",
+      "  %isnull = icmp eq ptr %o, null",
+      "  br i1 %isnull, label %oom, label %ok",
+      "oom:",
+      "  call void @scr_throw_oom()",
+      "  ret ptr null",
+      "ok:",
+      "  call void @scr_obj_alloc_note()",
+    ]);
+    expect(h.oom).toBe(false);
+    expect(h.decls.has("declare void @scr_throw_oom()")).toBe(true);
+
+    const cyc = emitObjectAlloc(h, "24", { type: "@ty" });
+    expectSingleDefinitions(cyc);
+    expect(cyc).toEqual([
+      "  %o = call ptr @scr_cyc_alloc(i32 24, ptr @ty)",
+      "  %isnull = icmp eq ptr %o, null",
+      "  br i1 %isnull, label %oom, label %ok",
+      "oom:",
+      "  ret ptr null",
+      "ok:",
+      "  call void @scr_obj_alloc_note()",
+    ]);
+  });
 });
