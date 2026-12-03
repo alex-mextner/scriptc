@@ -2154,6 +2154,7 @@ static ScrStr *scr_bytes_decode_utf8_options(const uint8_t *in, size_t n, bool f
   if (fatal) { scr_td_invalid("utf-8"); return NULL; }
   size_t length = scr_bytes_utf8_repair(in, n, prefix, next, NULL);
   ScrStr *s = scr_str_alloc_raw(length, length);
+  if (!s) return NULL;
   scr_bytes_utf8_repair(in, n, prefix, next, s->data);
   s->data[length] = '\0';
   return s;
@@ -2187,6 +2188,7 @@ ScrStr *scr_str_adopt_utf8_lossy(ScrStr *raw, size_t ascii) {
   next += ascii;
   size_t length = scr_bytes_utf8_repair(in, n, prefix, next, NULL);
   ScrStr *s = scr_str_alloc_raw(length, length);
+  if (!s) { scr_str_release(raw); return NULL; }
   scr_bytes_utf8_repair(in, n, prefix, next, s->data);
   s->data[length] = '\0';
   scr_str_release(raw);
@@ -2512,6 +2514,7 @@ static ScrStr *scr_bytes_encode_b64(const uint8_t *in, size_t n, bool url) {
   if (groups > (SIZE_MAX - suffix) / 4) scr_bytes_oom();
   size_t outlen = groups * 4 + suffix;
   ScrStr *s = scr_str_alloc_raw(outlen, outlen);
+  if (!s) return NULL;
   char *out = s->data;
   size_t i = 0, o = 0;
   for (; i < groups * 3; i += 3) {
@@ -3476,6 +3479,7 @@ static ScrStr *scr_bytes_decode_utf16le(const uint8_t *in, size_t n) {
   size_t units = n / 2;
   if (units > SIZE_MAX / 3) scr_bytes_oom();
   ScrStr *s = scr_str_alloc_raw(0, units * 3);
+  if (!s) return NULL;
   uint8_t *out = (uint8_t *)s->data;
   size_t o = 0, u = 0;
   while (u < units) {
@@ -3590,6 +3594,7 @@ static ScrStr *scr_bytes_latin1_text(const uint8_t *in, size_t n) {
   size_t high = scr_bytes_count_high(in, n);
   if (n > SIZE_MAX - high) scr_bytes_oom();
   ScrStr *s = scr_str_alloc_raw(n + high, n + high);
+  if (!s) return NULL;
   uint8_t *out = (uint8_t *)s->data;
   if (high == 0) {
     memcpy(out, in, n);
@@ -3631,6 +3636,7 @@ ScrStr *scr_bytes_to_str(const ScrBytes *b, const ScrStr *enc) {
   if (scr_enc_is(enc, "hex")) {
     if (n > SIZE_MAX / 2) scr_bytes_oom();
     ScrStr *s = scr_str_alloc_raw(n * 2, n * 2);
+    if (!s) return NULL;
     char *out = s->data;
     for (size_t i = 0; i < n; i++) {
       out[i * 2] = scr_hex_digits[in[i] >> 4];
@@ -3646,6 +3652,7 @@ ScrStr *scr_bytes_to_str(const ScrBytes *b, const ScrStr *enc) {
   if (scr_enc_is(enc, "ascii")) {
     /* Node's ascii decode masks the high bit: byte & 0x7f. */
     ScrStr *s = scr_str_alloc_raw(n, n);
+    if (!s) return NULL;
     for (size_t i = 0; i < n; i++) s->data[i] = (char)(in[i] & 0x7f);
     s->data[n] = '\0';
     return s;

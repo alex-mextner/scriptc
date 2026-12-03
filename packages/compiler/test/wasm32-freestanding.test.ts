@@ -1181,6 +1181,29 @@ export function testStringGrowOom(): number {
   return 1;
 }
 
+export function testStringJoinOom(): number {
+  // Exercise scr_arr_join_str on an array whose joined length exceeds the 40-page memory ceiling,
+  // with live reference-counted tuple arrays in scope so unwinding exercises ScrArrOps release.
+  const guards: Array<[number, string]> = [
+    [1, "alpha"],
+    [2, "beta"],
+  ];
+  const chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const parts: string[] = [];
+  for (let i = 0; i < 40000; i++) parts.push(chunk);
+  let caught = 0;
+  try {
+    const joined = parts.join("");
+    if (joined.length > 0) return -602;
+  } catch (e) {
+    if (!(e instanceof RangeError)) return -10;
+    caught = verifyOomRangeError(e);
+  }
+  if (caught !== 1) return caught - 600;
+  if (guards.length !== 2 || guards[0]![0] !== 1 || guards[1]![1] !== "beta") return -601;
+  return 1;
+}
+
 export function testRecoverAfterOom(): number {
   // Reclaimed memory from earlier caught OOMs must support ordinary allocations again.
   const b = new Uint8Array(256);
@@ -1255,6 +1278,7 @@ export function pureGuardedDvRead(rawOff: number): number {
         testClassOom: () => number;
         testCycleClassOom: () => number;
         testStringGrowOom: () => number;
+        testStringJoinOom: () => number;
         testRecoverAfterOom: () => number;
         pureNoAllocHotLoop: (n: number) => number;
       };
@@ -1266,10 +1290,11 @@ export function pureGuardedDvRead(rawOff: number): number {
       expect(exp.testClassOom()).toBe(1);
       expect(exp.testCycleClassOom()).toBe(1);
       expect(exp.testStringGrowOom()).toBe(1);
+      expect(exp.testStringJoinOom()).toBe(1);
       // Repeat OOM check to verify the immortal OOM singleton is reusable.
       expect(exp.testBytesOom()).toBe(1);
-      // Verify full recovery and intact persistent state: 10 + 20 + 123 + 33 + 8 = 194.
-      expect(exp.testRecoverAfterOom()).toBe(194);
+      // Verify full recovery and intact persistent state: 10 + 20 + 123 + 33 + 9 = 195.
+      expect(exp.testRecoverAfterOom()).toBe(195);
       // Verify hot loop works cleanly alongside intact memory.
       expect(exp.pureNoAllocHotLoop(8)).toBe((11 + 22 + 33 + 44) * 2);
     } finally {

@@ -231,6 +231,7 @@ ScrStr *scr_sym_to_string(ScrSym *s) {
   size_t dlen = s->desc ? s->desc->len : 0;
   size_t len = 7 + dlen + 1; /* "Symbol(" + desc + ")" */
   ScrStr *out = scr_str_alloc_raw(len, len);
+  if (!out) return NULL;
   memcpy(out->data, "Symbol(", 7);
   if (dlen > 0) memcpy(out->data + 7, s->desc->data, dlen);
   out->data[7 + dlen] = ')';

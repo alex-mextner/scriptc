@@ -1082,6 +1082,7 @@ ScrStr *scr_str_concat_parts(ScrStr *const *parts, size_t count) {
   }
   if (nonempty == 1) return scr_str_retain(only);
   ScrStr *out = scr_str_alloc_raw(len, len);
+  if (!out) return NULL;
   size_t offset = 0;
   bool ascii = true;
   for (size_t i = 0; i < count; i++) {
@@ -3040,6 +3041,7 @@ static ScrStr *scr_str_split_piece(const char *bytes, size_t len, ScrStr **scrat
     piece->ascii = ascii;
   } else {
     ScrStr *fresh = scr_str_alloc_raw(len, len < 64 ? 64 : len);
+    if (!fresh) return NULL;
     memcpy(fresh->data, bytes, len);
     fresh->data[len] = '\0';
     fresh->ascii = ascii;
@@ -3246,6 +3248,7 @@ ScrStr *scr_str_replace_bytes(ScrStr *s, const char *pat, size_t plen, ScrStr *r
   size_t cap = s->len + (grow < 64 ? 4 * grow : grow) + 16;
   if (cap > SCR_STR_MAX_CAP) cap = SCR_STR_MAX_CAP;
   ScrStr *out = scr_str_alloc_raw(0, cap);
+  if (!out) return NULL;
   cap = out->cap;
   size_t used = 0;
   const char *from = s->data;
@@ -3261,7 +3264,12 @@ ScrStr *scr_str_replace_bytes(ScrStr *s, const char *pat, size_t plen, ScrStr *r
                                                                  : cap * 2;
       if (want > SCR_STR_MAX_CAP) want = SCR_STR_MAX_CAP;
       out->len = used;
-      out = scr_str_regrow(out, want);
+      ScrStr *grown = scr_str_regrow(out, want);
+      if (!grown) {
+        scr_str_release(out);
+        return NULL;
+      }
+      out = grown;
       cap = want;
     }
     scr_copy_bytes(out->data + used, from, gap);
@@ -4055,6 +4063,7 @@ static ScrStr *scr_encode_uri_impl(ScrStr *s, bool keep_reserved) {
   for (size_t i = 0; i < n; i++) out_len += scr_uri_unescaped(b[i], keep_reserved) ? 1 : 3;
   if (out_len == n) return scr_str_retain(s); /* nothing escapes — share */
   ScrStr *out = scr_str_alloc_raw(out_len, out_len);
+  if (!out) return NULL;
   static const char hex[] = "0123456789ABCDEF";
   char *w = out->data;
   for (size_t i = 0; i < n; i++) {
@@ -4238,6 +4247,7 @@ ScrStr *scr_str_encode_uri_component(ScrStr *s) {
   }
   static const char hex[] = "0123456789ABCDEF";
   ScrStr *out = scr_str_alloc_raw(s->len + extra, s->len + extra);
+  if (!out) return NULL;
   char *w = out->data;
   for (size_t i = 0; i < s->len; i++) {
     unsigned char c = (unsigned char)s->data[i];
@@ -4398,6 +4408,7 @@ static int scr_uri_hex_byte(const char *p, size_t rem) {
 static ScrStr *scr_str_decode_uri_try(ScrStr *s, bool reserved) {
   /* Decoding only ever shrinks (%XX → 1 byte), so len is a safe cap. */
   ScrStr *out = scr_str_alloc_raw(0, s->len);
+  if (!out) return NULL;
   size_t w = 0;
   const char *p = s->data;
   size_t n = s->len, i = 0;
@@ -4455,14 +4466,14 @@ ScrStr *scr_str_decode_uri_component_try(ScrStr *s) {
 
 ScrStr *scr_str_decode_uri(ScrStr *s) {
   ScrStr *out = scr_str_decode_uri_try(s, true);
-  if (!out) scr_uri_malformed();
+  if (!out && !scr_exc_pending()) scr_uri_malformed();
   return out;
 }
 
 ScrStr *scr_str_decode_uri_component(ScrStr *s) {
   ScrStr *out = scr_str_decode_uri_component_try(s);
   if (!out) {
-    scr_uri_malformed();
+    if (!scr_exc_pending()) scr_uri_malformed();
     return NULL;
   }
   return out;

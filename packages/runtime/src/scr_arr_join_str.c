@@ -74,7 +74,7 @@ ScrStr *scr_arr_join_str(ScrArr *a, ScrStr *sep) {
   const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
   const uint64_t *slots = a->data;
   size_t n = a->len, sep_len = sep->len;
-  if (n > 1 && sep_len > limit / (n - 1)) scr_trap("scriptc: out of memory\n");
+  if (n > 1 && sep_len > limit / (n - 1)) SCR_OOM_RET(NULL);
   size_t total = n > 1 ? (n - 1) * sep_len : 0, carries = 0;
   size_t facts = n > 1 ? scr_join_cap_word(sep) : SCR_STR_ASCII_BIT;
   for (size_t i = 0; i < n; i++) {
@@ -85,7 +85,7 @@ ScrStr *scr_arr_join_str(ScrArr *a, ScrStr *sep) {
       facts &= scr_join_cap_word(s);
     }
   }
-  if (carries || total > limit) scr_trap("scriptc: out of memory\n");
+  if (carries || total > limit) SCR_OOM_RET(NULL);
   bool ascii = (facts & SCR_STR_ASCII_BIT) != 0, lead_low = false;
   if (!ascii && __builtin_expect(scr_wtf8_any(), 0)) {
     lead_low = n > 1 && scr_wtf8_low_at(sep->data);
@@ -95,6 +95,7 @@ ScrStr *scr_arr_join_str(ScrArr *a, ScrStr *sep) {
     }
   }
   ScrStr *out = scr_str_alloc_raw(total, total);
+  if (!out) return NULL;
   char *header = (char *)out + offsetof(ScrStr, len);
   char saved[offsetof(ScrStr, data) - offsetof(ScrStr, len)];
   memcpy(saved, header, sizeof saved);

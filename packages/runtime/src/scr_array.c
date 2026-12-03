@@ -3928,11 +3928,6 @@ bool scr_arr_includes_ref(ScrArr *a, void *v) {
 
 /* ── join ──────────────────────────────────────────────────────────────── */
 
-static size_t scr_join_size(size_t len, size_t extra) {
-  if (extra > SIZE_MAX - sizeof(ScrStr) - 1 - len) scr_arr_oom();
-  return len + extra;
-}
-
 /* The builder owns the final string allocation throughout construction.
  * It has no aliases or index-cache entries, and no user callbacks run while
  * appending primitive array values. Finish by publishing the terminator. */
@@ -6126,16 +6121,20 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
    * Numeric formatting stays single-pass rather than formatting twice. */
   if (a->elem == SCR_ELEM_STR) {
     const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
-    if (a->len > 1 && sep->len > limit / (a->len - 1)) scr_arr_oom();
+    if (a->len > 1 && sep->len > limit / (a->len - 1)) SCR_OOM_RET(NULL);
     cap = a->len > 1 ? (a->len - 1) * sep->len : 0;
     for (size_t i = 0; i < a->len; i++) {
       uint64_t slot;
       if (scr_arr_state_at(a, i, &slot) != SCR_ARR_VALUE) continue;
       const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(slot);
-      if (s) cap = scr_join_size(cap, s->len);
+      if (s) {
+        if (s->len > limit - cap) SCR_OOM_RET(NULL);
+        cap += s->len;
+      }
     }
   }
   ScrStr *out = scr_str_alloc_raw(0, cap);
+  if (!out) return NULL;
   /* Only a piece starting with a lone low surrogate can complete a pair
    * across its seam; the finished string then needs fusing. */
   bool lone = scr_wtf8_any();
@@ -6144,7 +6143,10 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
    * the indices past its new end empty. */
   size_t length = a->len;
   for (size_t i = 0; i < length; i++) {
-    if (i > 0) scr_join_append(&out, sep->data, sep->len);
+    if (i > 0 && !scr_join_append(&out, sep->data, sep->len)) {
+      scr_str_release(out);
+      return NULL;
+    }
     if (i >= a->len) continue;
     uint64_t slot;
     uint8_t state = scr_arr_state_at(a, i, &slot);
@@ -6158,8 +6160,12 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
       ScrStr *text = scr_arr_foreign_ops()->to_string(value);
       scr_dyn_release(value);
       if (!text) break;
-      scr_join_append(&out, text->data, text->len);
+      bool appended = scr_join_append(&out, text->data, text->len);
       scr_str_release(text);
+      if (!appended) {
+        scr_str_release(out);
+        return NULL;
+      }
       continue;
     }
     if (state != SCR_ARR_VALUE) continue;
@@ -6167,18 +6173,26 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
       case SCR_ELEM_F64: {
         char nb[32];
         size_t n = scr_f64_to_str(scr_slot_to_f64(slot), nb);
-        scr_join_append(&out, nb, n);
+        if (!scr_join_append(&out, nb, n)) {
+          scr_str_release(out);
+          return NULL;
+        }
         break;
       }
       case SCR_ELEM_BOOL:
-        if (slot != 0) scr_join_append(&out, "true", 4);
-        else scr_join_append(&out, "false", 5);
+        if (!(slot != 0 ? scr_join_append(&out, "true", 4) : scr_join_append(&out, "false", 5))) {
+          scr_str_release(out);
+          return NULL;
+        }
         break;
       case SCR_ELEM_STR: {
         const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(slot);
         if (!s) break;
         if (lone) lead_low |= scr_wtf8_low_at(s->data);
-        scr_join_append(&out, s->data, s->len);
+        if (!scr_join_append(&out, s->data, s->len)) {
+          scr_str_release(out);
+          return NULL;
+        }
         break;
       }
       case SCR_ELEM_ARR:
@@ -6201,17 +6215,24 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
  * SCR_ELEM_STR; borrows both; +1 result. Never throws. */
 ScrStr *scr_str_raw(ScrArr *raw, ScrArr *subs) {
   ScrStr *out = scr_str_alloc_raw(0, 64);
+  if (!out) return NULL;
   for (size_t i = 0; i < raw->len; i++) {
     uint64_t raw_slot;
     if (scr_arr_slot_at(raw, i, &raw_slot)) {
       const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(raw_slot);
-      if (s) scr_join_append(&out, s->data, s->len);
+      if (s && !scr_join_append(&out, s->data, s->len)) {
+        scr_str_release(out);
+        return NULL;
+      }
     }
     if (i + 1 < raw->len && i < subs->len) {
       uint64_t sub_slot;
       if (scr_arr_slot_at(subs, i, &sub_slot)) {
         const ScrStr *v = (const ScrStr *)scr_slot_to_ptr(sub_slot);
-        if (v) scr_join_append(&out, v->data, v->len);
+        if (v && !scr_join_append(&out, v->data, v->len)) {
+          scr_str_release(out);
+          return NULL;
+        }
       }
     }
   }
